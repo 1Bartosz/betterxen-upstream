@@ -296,6 +296,13 @@ HRESULT BxShaderGate::admit(const char* pso_kind, const char* stage, const D3D12
             return S_OK;
         }
         default:
+            // A container with a DXIL part that the classifier cannot call executable DXIL:
+            // the measured case is a header-only program (a `NOBC` payload, no bitcode), which
+            // D3DMetal crashes on in CreatePipelineState instead of failing. Refuse it.
+            if (info.dxil_chunk_size != 0) {
+                log_gate(pso_kind, stage, len, &info, &constraints, "reject_unclassified_dxil", E_NOTIMPL);
+                return E_NOTIMPL;
+            }
             log_gate(pso_kind, stage, len, &info, &constraints, "pass_original", S_OK);
             return S_OK;
     }

@@ -176,6 +176,9 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_wait_frame_event_x(void* self, UINT typ
 D3D12_CPU_DESCRIPTOR_HANDLE bx_xbox_host_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE title);
 D3D12_GPU_DESCRIPTOR_HANDLE bx_xbox_host_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE title);
 D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title);
+/* True, with the host address in *host, when `title` lies in memory this layer has a host buffer
+ * for; false (and *host untouched) otherwise. */
+bool bx_xbox_try_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, D3D12_GPU_VIRTUAL_ADDRESS* host);
 UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type);
 void bx_xbox_descriptor_heap_forget(IUnknown* host);
 /* Records title-visible memory (from XMemAlloc) for a host resource; freed when it is released. */
@@ -289,6 +292,38 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource3(void* self, 
                                                                     D3D12_BARRIER_LAYOUT layout, const D3D12_CLEAR_VALUE* clear,
                                                                     ID3D12ProtectedResourceSession* session, UINT32 formats,
                                                                     DXGI_FORMAT* castable, REFIID riid, void** ppv);
+
+/* Creates an unordered-access view on the host, or a null view (logged as unimplemented) when the
+ * resource is a depth-stencil texture, which the host cannot give one (console_formats.cpp). */
+void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12Resource* counter,
+                             const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE host_dest,
+                             const char* method);
+
+/* Entry points that only translate console-only formats before the host call (console_formats.cpp). */
+D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_allocation_info(void* self, UINT mask, UINT count,
+                                                                                             const D3D12_RESOURCE_DESC* descs);
+D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_allocation_info1(
+    void* self, UINT mask, UINT count, const D3D12_RESOURCE_DESC* descs, D3D12_RESOURCE_ALLOCATION_INFO1* each);
+D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_allocation_info2(
+    void* self, UINT mask, UINT count, const D3D12_RESOURCE_DESC1* descs, D3D12_RESOURCE_ALLOCATION_INFO1* each);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_placed_resource(void* self, ID3D12Heap* heap, UINT64 offset,
+                                                                const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+                                                                const D3D12_CLEAR_VALUE* clear, REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_reserved_resource(void* self, const D3D12_RESOURCE_DESC* desc,
+                                                                  D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear,
+                                                                  REFIID riid, void** ppv);
+void STDMETHODCALLTYPE bx_xbox_device_create_shader_resource_view(void* self, ID3D12Resource* resource,
+                                                                  const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                                                                  D3D12_CPU_DESCRIPTOR_HANDLE dest);
+void STDMETHODCALLTYPE bx_xbox_device_create_unordered_access_view(void* self, ID3D12Resource* resource, ID3D12Resource* counter,
+                                                                   const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                                                   D3D12_CPU_DESCRIPTOR_HANDLE dest);
+void STDMETHODCALLTYPE bx_xbox_device_create_render_target_view(void* self, ID3D12Resource* resource,
+                                                                const D3D12_RENDER_TARGET_VIEW_DESC* desc,
+                                                                D3D12_CPU_DESCRIPTOR_HANDLE dest);
+void STDMETHODCALLTYPE bx_xbox_device_create_depth_stencil_view(void* self, ID3D12Resource* resource,
+                                                                const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
+                                                                D3D12_CPU_DESCRIPTOR_HANDLE dest);
 
 /* Descriptor heaps with title-visible storage (descriptor_heaps.cpp). */
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_descriptor_heap(void* self, const D3D12_DESCRIPTOR_HEAP_DESC* desc,

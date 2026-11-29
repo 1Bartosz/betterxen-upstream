@@ -56,6 +56,10 @@ struct Request {
     ID3D12Resource* resource = nullptr;
     UINT64 resource_offset = 0;
     DWORD output_size = 0;   // compression_zlib: bytes the stream inflates to at `destination`
+    // Xbox physical-page destination: the span of xmem.dll pages this request writes through,
+    // mapped when it was enqueued and unmapped once it has been fulfilled (0 when unused).
+    void* page_span = nullptr;
+    ULONG_PTR page_span_count = 0;
 };
 
 inline constexpr UINT compression_none = 0;

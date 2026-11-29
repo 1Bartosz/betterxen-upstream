@@ -106,6 +106,7 @@ CUSTOM = {
                             "CopyTextureRegion": "bx_xbox_list_copy_texture_region",
                             "OMSetRenderTargets": "bx_xbox_list_om_set_render_targets",
                             "IASetVertexBuffers": "bx_xbox_list_ia_set_vertex_buffers",
+                            "IASetPrimitiveTopology": "bx_xbox_list_ia_set_primitive_topology",
                             "IASetIndexBuffer": "bx_xbox_list_ia_set_index_buffer",
                             "SetPipelineState": "bx_xbox_list_set_pipeline_state",
                             "Reset": "bx_xbox_list_reset",

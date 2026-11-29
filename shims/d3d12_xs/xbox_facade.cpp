@@ -218,6 +218,7 @@ ULONG STDMETHODCALLTYPE bx_xbox_release(void* self) {
     if (object->iface == &bx_xbox_GraphicsCommandList) {
         bx_xbox_list_forget(object->host);
         bx_xbox_gpu_writes_reset(object->host);
+        bx_xbox_bound_memory_reset(object->host);
     }
     object->host->Release();
     delete object;

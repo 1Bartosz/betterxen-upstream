@@ -22,6 +22,8 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <vector>
+#include <unordered_map>
 
 extern "C" __declspec(dllimport) VOID WINAPI XMemFree(PVOID address, ULONGLONG attributes);
 
@@ -258,6 +260,106 @@ bool bx_xbox_try_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, D3D12_GPU_VIRTUAL_
         }
     }
     return false;
+}
+
+/*
+ * Title memory bound as index or vertex data.
+ *
+ * On the console a GPU virtual address is the title's own address and the GPU reads the memory
+ * when the commands execute. A title therefore binds index and vertex data that it keeps in
+ * plain memory, with no Direct3D resource, and may still be writing it after it has recorded the
+ * draw. Here such a range gets a CPU-writable host buffer of its own (once: later ranges inside
+ * it reuse it; like the other implicit shadows it lives for the rest of the process), and every
+ * range bound on a list is copied from the title memory to its host buffer when that list is
+ * submitted. A range inside a buffer this layer already has is refreshed the same way.
+ */
+namespace {
+
+constexpr UINT64 kMaxBoundBytes = 256ull << 20;   // refuse absurd sizes instead of allocating them
+
+struct BoundRange {
+    uint64_t va, size;
+};
+std::mutex g_bound_lock;
+std::unordered_map<const void*, std::vector<BoundRange>> g_bound;   // host list -> ranges bound since its reset
+
+// The index of a buffer shadow that holds the whole range, or SIZE_MAX. g_lock must be held.
+size_t buffer_holding_locked(uint64_t va, uint64_t size) {
+    for (size_t i = 0; i < g_count; ++i) {
+        const Shadow& s = g_shadows[i];
+        if (s.buffer && va >= s.title_va && va + size <= s.title_va + s.size) return i;
+    }
+    return SIZE_MAX;
+}
+
+} // namespace
+
+bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size,
+                               D3D12_GPU_VIRTUAL_ADDRESS* host) {
+    if (!list || !title || !size || size > kMaxBoundBytes) return false;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        const size_t i = buffer_holding_locked(title, size);
+        if (i != SIZE_MAX) {
+            *host = g_shadows[i].host->GetGPUVirtualAddress() + (title - g_shadows[i].title_va);
+            found = true;
+        }
+    }
+    if (!found) {
+        if (!readable(reinterpret_cast<const void*>(title), size)) return false;
+        ID3D12Device* device = nullptr;
+        if (FAILED(list->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device) return false;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = size;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ID3D12Resource* resource = nullptr;
+        const HRESULT hr = make_shadow(device, title, desc, "host buffer for bound title memory", &resource);
+        device->Release();
+        if (FAILED(hr) || !resource) return false;
+        *host = resource->GetGPUVirtualAddress();
+    }
+    std::lock_guard<std::mutex> guard(g_bound_lock);
+    std::vector<BoundRange>& ranges = g_bound[list];
+    for (const BoundRange& r : ranges) {
+        if (title >= r.va && title + size <= r.va + r.size) return true;   // already recorded
+    }
+    ranges.push_back({title, size});
+    return true;
+}
+
+void bx_xbox_bound_memory_reset(IUnknown* host_list) {
+    std::lock_guard<std::mutex> guard(g_bound_lock);
+    g_bound.erase(host_list);
+}
+
+void bx_xbox_refresh_bound_memory(ID3D12CommandList* const* host_lists, UINT count) {
+    std::vector<BoundRange> ranges;
+    {
+        std::lock_guard<std::mutex> guard(g_bound_lock);
+        for (UINT i = 0; i < count; ++i) {
+            auto it = g_bound.find(host_lists[i]);
+            if (it == g_bound.end()) continue;
+            for (const BoundRange& r : it->second) {
+                bool covered = false;
+                for (const BoundRange& have : ranges) covered = covered || (r.va >= have.va && r.va + r.size <= have.va + have.size);
+                if (!covered) ranges.push_back(r);
+            }
+        }
+    }
+    for (const BoundRange& r : ranges) {
+        if (!readable(reinterpret_cast<const void*>(r.va), r.size)) continue;   // freed since it was bound
+        std::lock_guard<std::mutex> guard(g_lock);
+        const size_t i = buffer_holding_locked(r.va, r.size);
+        if (i == SIZE_MAX) continue;
+        const uint64_t begin = r.va - g_shadows[i].title_va;
+        copy_buffer(g_shadows[i], true, begin, begin + r.size);
+    }
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title) {

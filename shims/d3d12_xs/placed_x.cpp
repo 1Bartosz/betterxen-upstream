@@ -248,6 +248,18 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Reso
                             bx_xbox_host_cpu_handle(dest), "CreatePlacedUnorderedAccessViewX");
 }
 
+bool bx_xbox_try_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, D3D12_GPU_VIRTUAL_ADDRESS* host) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    for (size_t i = 0; i < g_count; ++i) {
+        const Shadow& s = g_shadows[i];
+        if (title >= s.title_va && title < s.title_va + s.size) {
+            *host = s.host->GetGPUVirtualAddress() + (title - s.title_va);
+            return true;
+        }
+    }
+    return false;
+}
+
 D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title) {
     if (!title) return title;
     std::lock_guard<std::mutex> guard(g_lock);

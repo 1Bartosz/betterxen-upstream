@@ -200,6 +200,12 @@ HRESULT create_compute(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc
     return bx_xbox_wrap_result(hr, riid, ppv);
 }
 
+/* The console's pipeline topology types for rectangle and quad lists
+   (D3D12XBOX_PRIMITIVE_TOPOLOGY_TYPE_RECT = 19, _QUAD = 32) are drawn with triangles on the host. */
+D3D12_PRIMITIVE_TOPOLOGY_TYPE host_topology_type(D3D12_PRIMITIVE_TOPOLOGY_TYPE type) {
+    return type > D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE : type;
+}
+
 HRESULT create_graphics(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
     if (!desc || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
@@ -212,8 +218,11 @@ HRESULT create_graphics(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* de
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "DS", desc->DS, admitted.DS);
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "HS", desc->HS, admitted.HS);
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "GS", desc->GS, admitted.GS);
+    admitted.PrimitiveTopologyType = host_topology_type(desc->PrimitiveTopologyType);
     if (SUCCEEDED(hr)) hr = device->CreateGraphicsPipelineState(&admitted, riid, ppv);
     if (FAILED(hr)) return refused(device, hr, "graphics", riid, ppv);
+    bx_xbox_rect_pipeline_created(static_cast<ID3D12PipelineState*>(*ppv), desc->InputLayout.pInputElementDescs,
+                                  desc->InputLayout.NumElements);
     return bx_xbox_wrap_result(hr, riid, ppv);
 }
 
@@ -247,10 +256,23 @@ HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, 
         hr = gate.admit("stream", names[i], in, out);
         if (SUCCEEDED(hr)) std::memcpy(&stream[offsets[i]], &out, sizeof(out));
     }
+    const size_t topology_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY);
+    if (topology_at != SIZE_MAX) {
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE type{};
+        std::memcpy(&type, &stream[topology_at], sizeof(type));
+        type = host_topology_type(type);
+        std::memcpy(&stream[topology_at], &type, sizeof(type));
+    }
     D3D12_PIPELINE_STATE_STREAM_DESC admitted = *desc;
     admitted.pPipelineStateSubobjectStream = stream.data();
     if (SUCCEEDED(hr)) hr = device->CreatePipelineState(&admitted, riid, ppv);
     if (FAILED(hr)) return refused(device, hr, "stream", riid, ppv);
+    {
+        D3D12_INPUT_LAYOUT_DESC layout{};
+        const size_t layout_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT);
+        if (layout_at != SIZE_MAX) std::memcpy(&layout, &stream[layout_at], sizeof(layout));
+        bx_xbox_rect_pipeline_created(static_cast<ID3D12PipelineState*>(*ppv), layout.pInputElementDescs, layout.NumElements);
+    }
     return bx_xbox_wrap_result(hr, riid, ppv);
 }
 
@@ -274,11 +296,18 @@ void bx_xbox_pipeline_forget(IUnknown* host) {
 }
 
 void bx_xbox_list_forget(IUnknown* host) {
+    bx_xbox_rect_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     std::lock_guard<std::mutex> guard(g_lock);
     erase(g_lists, g_list_count, static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
 }
 
 extern "C" {
+
+void STDMETHODCALLTYPE bx_xbox_list_ia_set_primitive_topology(void* self, D3D12_PRIMITIVE_TOPOLOGY topology) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "IASetPrimitiveTopology");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    list->IASetPrimitiveTopology(bx_xbox_rect_note_topology(list, topology));
+}
 
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_compute_pipeline_state(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
                                                                        REFIID riid, void** ppv) {
@@ -314,6 +343,7 @@ void STDMETHODCALLTYPE bx_xbox_list_set_pipeline_state(void* self, ID3D12Pipelin
     bool is_null = false;
     ID3D12PipelineState* host = host_pipeline(pso, &is_null);
     set_list_null(list, is_null);
+    bx_xbox_rect_note_pipeline(list, host);
     if (!is_null) list->SetPipelineState(host);
 }
 
@@ -325,6 +355,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator*
     set_list_null(list, is_null);
     bx_xbox_gpu_writes_reset(list);
     bx_xbox_bound_memory_reset(list);
+    bx_xbox_rect_list_reset(list, host);
     return list->Reset(bx_xbox_unwrap_as(allocator), host);
 }
 
@@ -332,16 +363,22 @@ void STDMETHODCALLTYPE bx_xbox_list_draw_instanced(void* self, UINT vertices, UI
                                                    UINT first_instance) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "DrawInstanced");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (!list_skips(list, "DrawInstanced")) list->DrawInstanced(vertices, instances, first_vertex, first_instance);
+    if (list_skips(list, "DrawInstanced")) return;
+    if (!bx_xbox_draw_rect_list(list, vertices, instances, first_vertex, first_instance)) {
+        list->DrawInstanced(vertices, instances, first_vertex, first_instance);
+    }
 }
 
 void STDMETHODCALLTYPE bx_xbox_list_draw_indexed_instanced(void* self, UINT indices, UINT instances, UINT first_index,
                                                            INT base_vertex, UINT first_instance) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "DrawIndexedInstanced");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (!list_skips(list, "DrawIndexedInstanced")) {
-        list->DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
+    if (list_skips(list, "DrawIndexedInstanced")) return;
+    if (bx_xbox_rect_list_bound(list)) {
+        BX_STUB_LOG("d3d12_xs.dll", "DrawIndexedInstanced(rectangle list)");
+        return;
     }
+    list->DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
 }
 
 void STDMETHODCALLTYPE bx_xbox_list_dispatch(void* self, UINT x, UINT y, UINT z) {

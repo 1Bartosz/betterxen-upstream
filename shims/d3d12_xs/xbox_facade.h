@@ -333,6 +333,19 @@ void STDMETHODCALLTYPE bx_xbox_device_create_depth_stencil_view(void* self, ID3D
                                                                 const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                                                                 D3D12_CPU_DESCRIPTOR_HANDLE dest);
 
+/* Console rectangle lists (rect_list.cpp). */
+void bx_xbox_rect_pipeline_created(ID3D12PipelineState* host, const D3D12_INPUT_ELEMENT_DESC* elements, UINT count);
+D3D12_PRIMITIVE_TOPOLOGY bx_xbox_rect_note_topology(ID3D12GraphicsCommandList* list, D3D12_PRIMITIVE_TOPOLOGY topology);
+void bx_xbox_rect_note_vertex_buffers(ID3D12GraphicsCommandList* list, UINT start, UINT count,
+                                      const D3D12_VERTEX_BUFFER_VIEW* views);
+void bx_xbox_rect_note_pipeline(ID3D12GraphicsCommandList* list, ID3D12PipelineState* host);
+void bx_xbox_rect_list_reset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* host);
+void bx_xbox_rect_list_forget(ID3D12GraphicsCommandList* list);
+bool bx_xbox_rect_list_bound(ID3D12GraphicsCommandList* list);
+bool bx_xbox_draw_rect_list(ID3D12GraphicsCommandList* list, UINT vertices, UINT instances, UINT first_vertex,
+                            UINT first_instance);
+extern "C" void STDMETHODCALLTYPE bx_xbox_list_ia_set_primitive_topology(void* self, D3D12_PRIMITIVE_TOPOLOGY topology);
+
 /* Descriptor heaps with title-visible storage (descriptor_heaps.cpp). */
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_descriptor_heap(void* self, const D3D12_DESCRIPTOR_HEAP_DESC* desc,
                                                                 REFIID riid, void** ppv);

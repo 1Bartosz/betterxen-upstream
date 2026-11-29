@@ -25,7 +25,8 @@
  *
  * Function prototypes below mirror the in-tree shim sources and abi/defs; this
  * fixture deliberately invents no console structure layouts. The xg_xs
- * descriptor and vtable are BetterXen's own, from shims/xg_xs/xg_texture.h.
+ * descriptor and method order are the documented XG contract recorded in
+ * shims/xg_xs/xg_xbox.cpp (derived facts, no header text).
  */
 #include <windows.h>
 #include <unknwn.h>
@@ -33,6 +34,7 @@
 #include <immintrin.h>
 
 #include <cstdarg>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -41,7 +43,6 @@
 #include "bx_config.h"
 #include "bx_log.h"
 #include "bx_xmem_internal.h"
-#include "xg_texture.h"
 
 #define BX_IMPORT __declspec(dllimport)
 
@@ -54,7 +55,8 @@ BX_IMPORT uint64_t bx_veh_get_clwb_trap_count(void);
 BX_IMPORT PVOID WINAPI XMemAlloc(SIZE_T size, uint64_t attributes);
 BX_IMPORT VOID WINAPI XMemFree(PVOID address, uint64_t attributes);
 BX_IMPORT BOOL WINAPI XMemTransferMemory(PVOID dst, LPCVOID src, SIZE_T bytes, uint64_t flags);
-BX_IMPORT PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, DWORD protect);
+BX_IMPORT PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint64_t xmem_flags,
+                                         DWORD protect);
 BX_IMPORT SIZE_T WINAPI XMemVirtualQuery(LPCVOID address, PMEMORY_BASIC_INFORMATION buf, SIZE_T len);
 
 /* xgameruntime.dll */
@@ -96,10 +98,31 @@ BX_IMPORT HRESULT WINAPI XDspDisconnect(void* handle);
 /* GameInput.dll (ordinal 1) */
 BX_IMPORT HRESULT WINAPI GameInputCreate(void** out_game_input);
 
-/* xg_xs.dll is declared by "xg_texture.h". */
+/* xg_xs.dll: the documented XG_RESOURCE_DESC (56 bytes) and XGTextureAddressComputer, whose
+   methods are AddRef, Release, GetResourceLayout, GetResourceSizeBytes,
+   GetResourceBaseAlignmentBytes, GetMipLevelOffsetBytes, ... (no IUnknown QueryInterface). */
+struct XgResourceDesc {
+    uint32_t Dimension;
+    UINT64 Alignment;
+    UINT64 Width;
+    UINT Height;
+    UINT16 DepthOrArraySize;
+    UINT16 MipLevels;
+    uint32_t Format;
+    UINT SampleCount;
+    UINT SampleQuality;
+    uint32_t Layout;
+    uint32_t MiscFlags;
+};
+BX_IMPORT HRESULT WINAPI XGCreateTextureComputer(const XgResourceDesc* desc, void** computer);
+BX_IMPORT HRESULT WINAPI XGSuggestSwizzleMode(const XgResourceDesc* desc, uint32_t flags, uint32_t* layout);
 
 /* d3d12_xs.dll (D3D12SerializeVersionedRootSignature is declared by <d3d12.h>) */
-BX_IMPORT HRESULT WINAPI D3D12XboxCreateDevice(PVOID params, REFIID riid, void** ppv);
+BX_IMPORT HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID riid, void** ppv);
+
+/* D3D12XboxCreateDevice requires a D3D12XBOX_CREATE_DEVICE_PARAMETERS block (80 bytes on Xbox
+   Series); a zeroed one asks for defaults. Only its Version field is read by the shim. */
+alignas(8) static const unsigned char kCreateParams[80] = {};
 } // extern "C"
 
 namespace {
@@ -437,7 +460,7 @@ void stage_xmem(const bx_runtime_config_t* cfg) {
     std::memset(dst, 0, kHeapBytes);
     bool transfer_ok = XMemTransferMemory(dst, src, kHeapBytes, 0) && std::memcmp(src, dst, kHeapBytes) == 0;
 
-    auto* vmem = static_cast<uint8_t*>(XMemVirtualAlloc(nullptr, kVirtualBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    auto* vmem = static_cast<uint8_t*>(XMemVirtualAlloc(nullptr, kVirtualBytes, MEM_COMMIT | MEM_RESERVE, 0x1 /* XMEM_CPU */, PAGE_READWRITE));
     bool virtual_ok = false;
     if (vmem) {
         vmem[0] = 0xA5;
@@ -649,25 +672,34 @@ void stage_acphal_heap() {
 
 /* ---- Stage 13: xg_xs ---------------------------------------------------------------------- */
 
+static_assert(sizeof(XgResourceDesc) == 56 && offsetof(XgResourceDesc, Alignment) == 8, "XG_RESOURCE_DESC");
+constexpr uint32_t kXgTexture2D = 3;              // XG_RESOURCE_DIMENSION_TEXTURE2D
+constexpr uint32_t kXgLayoutSwizzleLinear = 0x100; // XG_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR
+enum : int { kXgAddRef = 0, kXgRelease = 1, kXgSizeBytes = 3, kXgBaseAlignment = 4, kXgMipOffset = 5 };
+
+template <typename Fn>
+Fn xg_slot(void* computer, int slot) {
+    return reinterpret_cast<Fn>((*static_cast<void* const* const*>(computer))[slot]);
+}
+
 /*
- * 100x50 R8G8B8A8 with two mips, so both public D3D12 alignments matter. By hand:
- *   mip 0: 100 * 4 = 400 bytes per row, pitch 512 (256-byte pitch alignment);
- *          ends at 49 * 512 + 400 = 25488.
- *   mip 1: starts at the next 512 boundary, 25600; 50 * 4 = 200 bytes per row,
- *          pitch 256; ends at 25600 + 24 * 256 + 200 = 31944.
- *   total: 31944 rounded up to 512 = 32256.
+ * 100x50 R8G8B8A8 with two mips under BetterXen's linear rule (shims/xg_xs/xg_xbox.cpp: rows aligned
+ * to 256 bytes, mips to 512, the resource to 64 KiB). By hand:
+ *   mip 0: 100 * 4 = 400 bytes per row, pitch 512; 50 rows = 25600 bytes at offset 0.
+ *   mip 1: offset 25600 (already 512-aligned); 50 * 4 = 200 bytes per row, pitch 256;
+ *          25 rows = 6400 bytes, ending at 32000.
+ *   resource: 32000 rounded up to 64 KiB = 65536, base alignment 65536.
  */
 void* stage_xg_texture_computer() {
     begin_stage("xg_xs_texture_computer");
-    bx_xg_resource_desc desc = {};
-    desc.dimension = BX_XG_DIMENSION_TEXTURE2D;
-    desc.width = 100;
-    desc.height = 50;
-    desc.depth_or_array_size = 1;
-    desc.mip_levels = 2;
-    desc.format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    desc.sample_desc.count = 1;
-    desc.layout = BX_XG_LAYOUT_LINEAR;
+    XgResourceDesc desc = {};
+    desc.Dimension = kXgTexture2D;
+    desc.Width = 100;
+    desc.Height = 50;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 2;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleCount = 1;
 
     void* object = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD));
     HRESULT hr = XGCreateTextureComputer(&desc, &object);
@@ -676,41 +708,41 @@ void* stage_xg_texture_computer() {
                    static_cast<unsigned long>(hr), object);
         return nullptr;
     }
-
-    auto* computer = static_cast<bx_xg_texture_computer*>(object);
-    bx_xg_placed_footprint mips[2] = {};
-    uint32_t rows[2] = {};
-    uint64_t row_bytes[2] = {};
-    uint64_t total = 0;
-    hr = computer->lpVtbl->GetResourceLayout(computer, 0, 2, 0, mips, rows, row_bytes, &total);
-    auto shape_is = [](const bx_xg_subresource_footprint& f, uint32_t width, uint32_t height, uint32_t pitch) {
-        return f.format == DXGI_FORMAT_R8G8B8A8_UNORM && f.width == width && f.height == height && f.depth == 1 &&
-               f.row_pitch == pitch;
-    };
-    const bool mip0 = mips[0].offset == 0 && shape_is(mips[0].footprint, 100, 50, 512) && mips[0].copy_end == 25488 &&
-                      rows[0] == 50 && row_bytes[0] == 400;
-    const bool mip1 = mips[1].offset == 25600 && shape_is(mips[1].footprint, 50, 25, 256) && mips[1].copy_end == 31944 &&
-                      rows[1] == 25 && row_bytes[1] == 200;
-    if (hr == S_OK && mip0 && mip1 && total == 32256) {
+    using U64Fn = UINT64(WINAPI*)(void*);
+    using MipFn = UINT64(WINAPI*)(void*, UINT32, UINT32);
+    const UINT64 size = xg_slot<U64Fn>(object, kXgSizeBytes)(object);
+    const UINT64 alignment = xg_slot<U64Fn>(object, kXgBaseAlignment)(object);
+    const UINT64 mip0 = xg_slot<MipFn>(object, kXgMipOffset)(object, 0, 0);
+    const UINT64 mip1 = xg_slot<MipFn>(object, kXgMipOffset)(object, 0, 1);
+    if (size == 65536 && alignment == 65536 && mip0 == 0 && mip1 == 25600) {
         checkpoint("xg_xs_texture_computer", Status::Pass,
-                   "100x50 RGBA8 two-mip linear footprints and 32256 total bytes match hand-computed values");
+                   "100x50 RGBA8 two-mip linear layout matches hand-computed size, alignment and mip offsets");
     } else {
-        checkpoint("xg_xs_texture_computer", Status::Fail,
-                   "GetResourceLayout hr=0x%08lx mip0_ok=%d mip1_ok=%d total=%llu",
-                   static_cast<unsigned long>(hr), mip0, mip1, static_cast<unsigned long long>(total));
+        checkpoint("xg_xs_texture_computer", Status::Fail, "size=%llu alignment=%llu mip0=%llu mip1=%llu",
+                   static_cast<unsigned long long>(size), static_cast<unsigned long long>(alignment),
+                   static_cast<unsigned long long>(mip0), static_cast<unsigned long long>(mip1));
     }
     return object;
 }
 
 void* stage_xg_xs() {
     begin_stage("xg_xs_swizzle_mode");
-    /* D3D12_RESOURCE_DIMENSION_TEXTURE2D / DXGI_FORMAT_R8G8B8A8_UNORM, 256x256, 1 mip, 1 sample. */
-    uint32_t mode_a = XGSuggestSwizzleMode(D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, 1, 1, 1, 0);
-    uint32_t mode_b = XGSuggestSwizzleMode(D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, 1, 1, 1, 0);
-    if (mode_a == BX_XG_LAYOUT_LINEAR && mode_b == mode_a) {
-        checkpoint("xg_xs_swizzle_mode", Status::Pass, "XGSuggestSwizzleMode suggests linear and is deterministic (mode=%u)", mode_a);
+    XgResourceDesc desc = {};
+    desc.Dimension = kXgTexture2D;
+    desc.Width = 256;
+    desc.Height = 256;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleCount = 1;
+    uint32_t mode_a = 0, mode_b = 0;
+    const HRESULT hr_a = XGSuggestSwizzleMode(&desc, 0, &mode_a);
+    const HRESULT hr_b = XGSuggestSwizzleMode(&desc, 0, &mode_b);
+    if (hr_a == S_OK && hr_b == S_OK && mode_a == kXgLayoutSwizzleLinear && mode_b == mode_a) {
+        checkpoint("xg_xs_swizzle_mode", Status::Pass, "XGSuggestSwizzleMode suggests linear and is deterministic (layout=0x%x)", mode_a);
     } else {
-        checkpoint("xg_xs_swizzle_mode", Status::Fail, "XGSuggestSwizzleMode returned %u then %u, expected linear", mode_a, mode_b);
+        checkpoint("xg_xs_swizzle_mode", Status::Fail, "XGSuggestSwizzleMode hr=0x%08lx/0x%08lx layout=0x%x then 0x%x, expected linear",
+                   static_cast<unsigned long>(hr_a), static_cast<unsigned long>(hr_b), mode_a, mode_b);
     }
 
     return stage_xg_texture_computer();
@@ -751,7 +783,7 @@ void stage_d3d12_root_signature() {
 void* stage_d3d12_create_device() {
     begin_stage("d3d12xbox_create_device");
     void* device = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD));
-    HRESULT hr = D3D12XboxCreateDevice(nullptr, __uuidof(ID3D12Device), &device);
+    HRESULT hr = D3D12XboxCreateDevice(nullptr, kCreateParams, __uuidof(ID3D12Device), &device);
     if (device == reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD))) {
         checkpoint("d3d12xbox_create_device", Status::Fail, "D3D12XboxCreateDevice left the out pointer unwritten (hr=0x%08lx)",
                    static_cast<unsigned long>(hr));
@@ -870,8 +902,7 @@ int main(int argc, char** argv) {
     /* The fixture holds the only reference, so this Release must return 0. */
     ULONG texture_refs = 0;
     if (texture_computer) {
-        auto* computer = static_cast<bx_xg_texture_computer*>(texture_computer);
-        texture_refs = computer->lpVtbl->Release(computer);
+        texture_refs = xg_slot<ULONG(WINAPI*)(void*)>(texture_computer, kXgRelease)(texture_computer);
     }
     release_com(game_input);
     bool dsp_closed = true;
@@ -880,7 +911,8 @@ int main(int argc, char** argv) {
         dsp_closed = deact_hr == S_OK && XDspDisconnect(dsp) == S_OK;
     }
     bool apu_closed = apu_conn ? XApuDisconnect(apu_conn) == S_OK : true;
-    release_com(acp_hal);
+    /* IAcpHal is not COM: Release is its sixth slot and returns nothing. */
+    if (acp_hal) reinterpret_cast<void(WINAPI*)(void*)>((*static_cast<void* const* const*>(acp_hal))[5])(acp_hal);
     release_com(dstorage_factory);
     if (psm_constrained_reg) UnregisterAppConstrainedChangeNotification(psm_constrained_reg);
     if (psm_state_reg) UnregisterAppStateChangeNotification(psm_state_reg);

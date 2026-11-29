@@ -1,0 +1,3 @@
+add_executable(test_d3d12_committed_tile_size main.cpp)
+target_compile_definitions(test_d3d12_committed_tile_size PRIVATE WIDL_EXPLICIT_AGGREGATE_RETURNS)
+target_link_libraries(test_d3d12_committed_tile_size PRIVATE d3d12_xs xmem kernel32 uuid)

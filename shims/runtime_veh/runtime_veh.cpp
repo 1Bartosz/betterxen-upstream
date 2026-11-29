@@ -327,6 +327,65 @@ uint64_t clzero_loop_fast_path(CONTEXT& context) {
     return done;
 }
 
+// A title that flushes an address range with CLWB does it in a loop, and each iteration would
+// trap again: an exception round trip per 64 bytes, tens of thousands per second for as long as
+// the range lasts. CLWB writes a cache line back to memory and changes no register, flag or
+// memory content, so emulating it is skipping it, and skipping a whole range has the same result
+// as skipping its lines one by one. When the trapped CLWB has the form `clwb [reg]` (no index, no
+// displacement) and is followed by exactly
+//     add reg, 0x40 ; cmp reg, <reg64> ; jbe|jb <the clwb>
+// the pointer register is advanced here to the last value for which the loop would still have run
+// the CLWB, so the title's own add/cmp/jcc then leaves the loop. `length` is the decoded length
+// of the CLWB at RIP. Returns the number of iterations skipped (0 when the form does not match).
+uint64_t clwb_loop_fast_path(CONTEXT& context, size_t length) {
+    const auto* code = reinterpret_cast<const uint8_t*>(context.Rip);
+    MEMORY_BASIC_INFORMATION text{};
+    if (length < 4 || length > 5 || !VirtualQuery(code, &text, sizeof(text)) || text.State != MEM_COMMIT ||
+        reinterpret_cast<uintptr_t>(code) + length + 9 > reinterpret_cast<uintptr_t>(text.BaseAddress) + text.RegionSize) {
+        return 0;
+    }
+    // 66 [REX] 0F AE /6, ModRM mod=00 with a plain base register.
+    size_t i = 0;
+    if (code[i++] != 0x66) return 0;
+    uint8_t rex = 0;
+    if (length == 5) {
+        rex = code[i++];
+        if ((rex & 0xF0) != 0x40 || (rex & 0x02)) return 0;   // no index extension: there is no SIB byte
+    }
+    if (code[i] != 0x0F || code[i + 1] != 0xAE) return 0;
+    const uint8_t modrm = code[i + 2];
+    if ((modrm & 0xC0) != 0x00 || ((modrm >> 3) & 7) != 6) return 0;
+    const unsigned low = modrm & 7;
+    if (low == 4 || low == 5) return 0;                       // SIB or RIP-relative
+    const unsigned pointer = low | ((rex & 0x01) ? 8 : 0);
+    const uint8_t* next = code + length;
+    // add pointer, 0x40      REX.W [+B] 83 /0 ib
+    if (next[0] != (pointer >= 8 ? 0x49 : 0x48) || next[1] != 0x83 || next[2] != (0xC0 | low) || next[3] != 0x40) return 0;
+    // cmp pointer, limit     REX.W [+R] [+B] 39 /r, ModRM mod=11, rm = pointer, reg = limit
+    if ((next[4] & 0xFA) != 0x48 || next[5] != 0x39 || (next[6] & 0xC7) != (0xC0 | low)) return 0;
+    if (((next[4] & 0x01) != 0) != (pointer >= 8)) return 0;
+    const unsigned limit_reg = ((next[6] >> 3) & 7) | ((next[4] & 0x04) ? 8 : 0);
+    // jbe|jb back to the CLWB
+    const bool inclusive = next[7] == 0x76;
+    if (!inclusive && next[7] != 0x72) return 0;
+    if (next + 9 + static_cast<int8_t>(next[8]) != code) return 0;
+    if (limit_reg == pointer || pointer == 4 || limit_reg == 4) return 0;
+
+    DWORD64* registers = &context.Rax;   // Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8..R15
+    constexpr uint64_t line = 64;
+    const uint64_t current = registers[pointer];
+    const uint64_t limit = registers[limit_reg];
+    // The loop runs the CLWB again for pointer values current + 64k that are <= limit (jbe) or
+    // < limit (jb). `top` is the largest value that still runs.
+    if (!inclusive && limit == 0) return 0;
+    const uint64_t top = inclusive ? limit : limit - 1;
+    if (current > top || top - current < line) return 0;      // no further iteration
+    if (top > UINT64_MAX - line) return 0;                    // the title's add would wrap
+    const uint64_t skipped = (top - current) / line;
+    registers[pointer] = current + skipped * line;
+    return skipped;
+}
+
 bool apply_amd_instruction(const AmdInstruction& instruction, CONTEXT& context,
                            EXCEPTION_RECORD& exception) {
     switch (instruction.kind) {
@@ -1302,6 +1361,11 @@ LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
         if (len > 0) {
             uint64_t count = g_clwb_traps.fetch_add(1, std::memory_order_relaxed) + 1;
             log_sampled_trap("clwb_trapped", count, ep->ContextRecord->Rip, len);
+            static std::atomic<uint64_t> batched{0};
+            if (clwb_loop_fast_path(*ep->ContextRecord, len) && batched.fetch_add(1) == 0) {
+                bx_log_emit(BX_LOG_INFO, "runtime_veh", "clwb_loop",
+                            "CLWB range loop (add reg,0x40; cmp; jbe|jb) completed in one trap; later loops are not logged");
+            }
             ep->ContextRecord->Rip += len;
             return EXCEPTION_CONTINUE_EXECUTION;
         }

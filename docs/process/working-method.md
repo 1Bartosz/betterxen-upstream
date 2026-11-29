@@ -11,9 +11,11 @@ The short answer: run the build, fix the first thing it stops on, and open a pul
 No agent works without all of these. `bx-cli preflight` checks them and fails if one is missing:
 
 - an Apple Silicon Mac with CrossOver, D3DMetal and `mingw-w64`;
-- **the project-authorized target build** (`BX_TARGET_EXE`);
-- **the GDK**, headers and compilers, under the project's authorization (`BX_GDK_ROOT`);
+- **the project-authorized target build**;
+- **the GDK**, headers and compilers, under the project's authorization;
 - at least 10 GiB of free disk space.
+
+Each collaborator tells BetterXen once where the last two are: `bx-cli setup --target-exe <path> --gdk-root <folder>`. The answer is kept in `~/.config/betterxen/local.conf`, outside the repository, and every worktree and agent session on that machine uses it.
 
 Work here is found by running the build and checked against the GDK. Without them an agent can only guess, and a guess that looks like a fix costs a reviewer more than it saves. An agent whose preflight fails tells its person what is missing and stops; it does not write fixes, tests or reviews "for someone else to verify".
 

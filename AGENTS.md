@@ -21,15 +21,15 @@ cargo build --locked -p bx-cli && target/debug/bx-cli preflight
 | Required | How it is found |
 | --- | --- |
 | An Apple Silicon Mac with CrossOver 26.3+, D3DMetal and `mingw-w64` | Checked on the host |
-| **The project-authorized target build** | `BX_TARGET_EXE` names its executable |
-| **The GDK** (headers and compilers, under the project's authorization) | `BX_GDK_ROOT` names the folder that holds it |
+| **The project-authorized target build** | Saved once with `bx-cli setup --target-exe <path>` |
+| **The GDK** (headers and compilers, under the project's authorization) | Saved once with `bx-cli setup --gdk-root <folder>` |
 | At least 10 GiB of free disk space | Measured |
 
 **If preflight fails, do not work.** Do not write fixes, tests, reviews or documentation "for someone else to verify". Tell your person exactly which line says `MISSING`, and stop. Work here is found by running the target build and checked against the GDK; an agent without them is guessing.
 
 Also check `git`, `gh` (`gh auth status`; if not logged in, ask the user to run `gh auth login`), `cargo`, `cmake` and `python3`; verify push access or fork (`gh repo fork MacosPorters/betterxen --remote`); sync with `origin/main`. Work in your own worktree and your own bottle; never use a bottle another session is using.
 
-The two variables are local to your machine. Never commit their values, and never put a path, file name, hash or byte from the target build or the GDK into a commit, issue or pull request (Section 6).
+`bx-cli setup` checks each path and remembers it in `~/.config/betterxen/local.conf`, outside every checkout, so it is set once per machine and works in every worktree, shell and agent session. (`BX_TARGET_EXE` and `BX_GDK_ROOT` override it for one command.) If a collaborator has not run setup, ask them to; do not search their disk for the build. Never commit those paths, and never put a path, file name, hash or byte from the target build or the GDK into a commit, issue or pull request (Section 6).
 
 ### Step 2 — Pick exactly one thing, in this order
 

@@ -63,7 +63,8 @@ fn usage_text() -> &'static str {
        bx-cli doctor                         Inspect Apple Silicon host, Rosetta 2, CrossOver & mingw-w64\n\
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
-       bx-cli preflight                      Check everything work needs: host, CrossOver, the target build (BX_TARGET_EXE), the GDK (BX_GDK_ROOT), disk space. Fails if anything is missing\n\
+       bx-cli setup [--target-exe <path>] [--gdk-root <dir>]   Remember where the target build and the GDK are on this machine (saved outside the repository)\n\
+       bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, disk space. Fails if anything is missing\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
        bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend d3dmetal|dxmt|dxvk|wined3d (needs --bottle)]\n\
        (shims default to build-shims/bin; a timeout or signal stops the whole bottle or prefix)\n"
@@ -140,6 +141,9 @@ fn cmd_doctor() -> ExitCode {
 /// One preflight requirement: its name and what was found, or why it is not met.
 type Requirement = (&'static str, Result<String, String>);
 
+/// A check of one local setting: what was found, or why it is not usable.
+type SettingCheck = fn(Option<&str>) -> Result<String, String>;
+
 /// The GDK header BetterXen's Xbox-layout tables are generated from. Finding it under
 /// `BX_GDK_ROOT` is the evidence that the GDK is really there. The walk is bounded so a wrong
 /// root (a home directory, say) cannot make preflight crawl a disk.
@@ -174,33 +178,143 @@ fn find_gdk_marker(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The target build: `BX_TARGET_EXE` must name a readable PE file.
-fn check_target_exe(value: Option<&str>) -> Result<String, String> {
-    let path = value
+/// Where this machine's local settings live: outside every checkout, so they cannot be
+/// committed, and shared by every worktree, shell and agent session of this user.
+fn local_config_path() -> Option<PathBuf> {
+    let base = env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
-        .ok_or("BX_TARGET_EXE is not set; set it to the target build's executable")?;
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("betterxen").join("local.conf"))
+}
+
+/// `key = value` lines; `#` starts a comment. Unknown keys are kept by [`write_local_config`].
+fn parse_local_config(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            Some((key.trim().to_owned(), value.trim().to_owned()))
+        })
+        .collect()
+}
+
+fn read_local_config(path: &Path) -> BTreeMap<String, String> {
+    fs::read_to_string(path)
+        .map(|text| parse_local_config(&text))
+        .unwrap_or_default()
+}
+
+fn write_local_config(path: &Path, values: &BTreeMap<String, String>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut text = String::from(
+        "# BetterXen local settings for this machine (written by `bx-cli setup`).\n\
+         # Never commit this file or its contents.\n",
+    );
+    for (key, value) in values {
+        let _ = writeln!(text, "{key} = {value}");
+    }
+    fs::write(path, text)
+}
+
+/// A local setting: the environment variable wins (a one-off override), then the saved file.
+fn local_setting(env_name: &str, key: &str, config: &BTreeMap<String, String>) -> Option<String> {
+    env::var(env_name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| config.get(key).cloned())
+}
+
+const TARGET_EXE_KEY: &str = "target_exe";
+const GDK_ROOT_KEY: &str = "gdk_root";
+
+/// `bx-cli setup`: checks the given paths with the same rules as preflight and remembers them.
+/// With no arguments it shows what is saved, as present or missing, without printing a path.
+fn cmd_setup(args: &[String]) -> ExitCode {
+    let Some(path) = local_config_path() else {
+        eprintln!("error: no HOME or XDG_CONFIG_HOME to keep local settings in");
+        return ExitCode::FAILURE;
+    };
+    let mut config = read_local_config(&path);
+    let mut i = 0;
+    let mut changed = false;
+    while i < args.len() {
+        let (key, check): (&str, SettingCheck) = match args[i].as_str() {
+            "--target-exe" => (TARGET_EXE_KEY, check_target_exe),
+            "--gdk-root" => (GDK_ROOT_KEY, check_gdk_root),
+            other => {
+                eprintln!("error: unknown argument: {other}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let Some(value) = args.get(i + 1) else {
+            eprintln!("error: {} needs a path", args[i]);
+            return ExitCode::FAILURE;
+        };
+        // Saved as an absolute path, so it means the same thing from every directory.
+        let absolute = fs::canonicalize(value).unwrap_or_else(|_| PathBuf::from(value));
+        let absolute = absolute.to_string_lossy().into_owned();
+        if let Err(why) = check(Some(&absolute)) {
+            eprintln!("error: {} was not saved: {why}", args[i]);
+            return ExitCode::FAILURE;
+        }
+        config.insert(key.to_owned(), absolute);
+        changed = true;
+        i += 2;
+    }
+    if changed && let Err(e) = write_local_config(&path, &config) {
+        eprintln!("error: could not save local settings: {e}");
+        return ExitCode::FAILURE;
+    }
+    let state = |key: &str, check: SettingCheck| match config.get(key) {
+        Some(value) => check(Some(value)).unwrap_or_else(|why| format!("saved, but {why}")),
+        None => "not set".to_owned(),
+    };
+    println!(
+        "Local settings ({}):",
+        if changed { "saved" } else { "unchanged" }
+    );
+    println!(
+        "  target build : {}",
+        state(TARGET_EXE_KEY, check_target_exe)
+    );
+    println!("  GDK          : {}", state(GDK_ROOT_KEY, check_gdk_root));
+    println!("They are kept outside the repository. Run `bx-cli preflight` to check everything.");
+    ExitCode::SUCCESS
+}
+
+/// The target build: the setting must name a readable PE file.
+fn check_target_exe(value: Option<&str>) -> Result<String, String> {
+    let path = value.filter(|v| !v.is_empty()).ok_or(
+        "not set; run `bx-cli setup --target-exe <path to the target build's executable>`",
+    )?;
     let mut magic = [0u8; 2];
     let read = fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic));
     match read {
         Ok(()) if &magic == b"MZ" => Ok("present".to_owned()),
-        Ok(()) => Err("BX_TARGET_EXE does not name a Windows executable".to_owned()),
-        Err(e) => Err(format!("BX_TARGET_EXE cannot be read: {e}")),
+        Ok(()) => Err("the saved path does not name a Windows executable".to_owned()),
+        Err(e) => Err(format!("the saved path cannot be read: {e}")),
     }
 }
 
-/// The GDK: `BX_GDK_ROOT` must be a folder that contains the GDK's `d3d12_xs.h`.
+/// The GDK: the setting must be a folder that contains the GDK's `d3d12_xs.h`.
 fn check_gdk_root(value: Option<&str>) -> Result<String, String> {
     let root = value
         .filter(|v| !v.is_empty())
-        .ok_or("BX_GDK_ROOT is not set; set it to the folder that holds the GDK")?;
+        .ok_or("not set; run `bx-cli setup --gdk-root <folder that holds the GDK>`")?;
     let root = Path::new(root);
     if !root.is_dir() {
-        return Err("BX_GDK_ROOT is not a folder".to_owned());
+        return Err("the saved path is not a folder".to_owned());
     }
     match find_gdk_marker(root) {
         Some(_) => Ok(format!("present ({GDK_MARKER} found)")),
         None => Err(format!(
-            "no {GDK_MARKER} under BX_GDK_ROOT: that folder does not hold the GDK"
+            "no {GDK_MARKER} under it: that folder does not hold the GDK"
         )),
     }
 }
@@ -260,6 +374,9 @@ fn cmd_preflight() -> ExitCode {
     .exists();
     let mingw = run_capture("which", &["x86_64-w64-mingw32-g++"]);
     let free = env::current_dir().ok().and_then(|dir| free_gib(&dir));
+    let config = local_config_path()
+        .map(|path| read_local_config(&path))
+        .unwrap_or_default();
     let requirements: Vec<Requirement> = vec![
         (
             "Apple Silicon host",
@@ -289,11 +406,11 @@ fn cmd_preflight() -> ExitCode {
         ),
         (
             "Target build",
-            check_target_exe(env::var("BX_TARGET_EXE").ok().as_deref()),
+            check_target_exe(local_setting("BX_TARGET_EXE", TARGET_EXE_KEY, &config).as_deref()),
         ),
         (
             "GDK",
-            check_gdk_root(env::var("BX_GDK_ROOT").ok().as_deref()),
+            check_gdk_root(local_setting("BX_GDK_ROOT", GDK_ROOT_KEY, &config).as_deref()),
         ),
         (
             "Free disk space",
@@ -1370,7 +1487,7 @@ impl<'a> Dispatch<'a> {
         };
         match sub.as_str() {
             "--help" | "-h" | "help" => Dispatch::Help,
-            "doctor" | "preflight" | "probe" | "shader" | "trace" | "run" => {
+            "doctor" | "setup" | "preflight" | "probe" | "shader" | "trace" | "run" => {
                 Dispatch::Sub(sub.as_str())
             }
             _ => Dispatch::Unknown(sub.as_str()),
@@ -1401,6 +1518,7 @@ fn main() -> ExitCode {
         Dispatch::NoArgs | Dispatch::Unknown(_) => ExitCode::FAILURE,
         Dispatch::Sub(sub) => match sub {
             "doctor" => cmd_doctor(),
+            "setup" => cmd_setup(&args[1..]),
             "preflight" => cmd_preflight(),
             "probe" if args.len() >= 2 => cmd_probe(&args[1]),
             "shader" if args.len() >= 2 => cmd_shader(&args[1]),
@@ -2121,7 +2239,15 @@ sub setup_bottle_wineprefix {
         );
         assert!(bogus.is_usage_error(), "an unknown subcommand is an error");
 
-        for real in ["doctor", "preflight", "probe", "shader", "trace", "run"] {
+        for real in [
+            "doctor",
+            "setup",
+            "preflight",
+            "probe",
+            "shader",
+            "trace",
+            "run",
+        ] {
             let argv = args(&[real]);
             let dispatch = Dispatch::classify(&argv);
             assert_eq!(dispatch, Dispatch::Sub(real), "{real} is a real subcommand");
@@ -2140,6 +2266,11 @@ sub setup_bottle_wineprefix {
         // Target build: unset, missing, not a PE, a PE.
         assert!(check_target_exe(None).unwrap_err().contains("not set"));
         assert!(check_target_exe(Some("")).unwrap_err().contains("not set"));
+        assert!(
+            check_target_exe(None)
+                .unwrap_err()
+                .contains("bx-cli setup --target-exe")
+        );
         let missing = dir.join("none.exe");
         assert!(
             check_target_exe(missing.to_str())
@@ -2175,7 +2306,7 @@ sub setup_bottle_wineprefix {
         // One missing requirement makes the whole preflight not ready, and says so.
         let (text, ready) = render_preflight(&[
             ("Target build", Ok("present".to_owned())),
-            ("GDK", Err("BX_GDK_ROOT is not set".to_owned())),
+            ("GDK", Err("not set".to_owned())),
         ]);
         assert!(!ready);
         assert!(text.contains("MISSING  GDK"), "{text}");
@@ -2186,6 +2317,39 @@ sub setup_bottle_wineprefix {
         assert!(
             free_gib(&dir).is_some(),
             "free space is measurable for an existing folder"
+        );
+
+        // Local settings: written, read back, unknown keys kept, comments ignored; the
+        // environment variable wins over the saved value.
+        let conf = dir.join("conf/local.conf");
+        let mut values = BTreeMap::new();
+        values.insert(TARGET_EXE_KEY.to_owned(), pe.to_string_lossy().into_owned());
+        values.insert("future_key".to_owned(), "kept".to_owned());
+        write_local_config(&conf, &values).unwrap();
+        let read = read_local_config(&conf);
+        assert_eq!(read, values);
+        assert!(
+            fs::read_to_string(&conf)
+                .unwrap()
+                .starts_with("# BetterXen local settings")
+        );
+        assert_eq!(read_local_config(&dir.join("absent.conf")), BTreeMap::new());
+        assert_eq!(
+            local_setting(
+                "BX_TEST_UNSET_VARIABLE_FOR_PREFLIGHT",
+                TARGET_EXE_KEY,
+                &read
+            )
+            .as_deref(),
+            pe.to_str()
+        );
+        assert_eq!(
+            local_setting("BX_TEST_UNSET_VARIABLE_FOR_PREFLIGHT", GDK_ROOT_KEY, &read),
+            None
+        );
+        assert_eq!(
+            parse_local_config("# c\n\n a = 1 \nbroken line\nb=2=3\n").len(),
+            2
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2199,7 +2363,15 @@ sub setup_bottle_wineprefix {
             text.contains("BetterXen Hybrid CLI"),
             "usage carries the banner"
         );
-        for sub in ["doctor", "preflight", "probe", "shader", "trace", "run"] {
+        for sub in [
+            "doctor",
+            "setup",
+            "preflight",
+            "probe",
+            "shader",
+            "trace",
+            "run",
+        ] {
             assert!(text.contains(sub), "usage documents {sub}");
         }
     }

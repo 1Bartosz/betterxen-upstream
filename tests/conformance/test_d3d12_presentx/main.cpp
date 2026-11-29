@@ -42,7 +42,10 @@
 #include "bx_log.h"
 #include "presentx.h"
 
-extern "C" __declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(PVOID params, REFIID riid, void** ppv);
+// The documented four parameters: adapter, D3D12XBOX_CREATE_DEVICE_PARAMETERS, riid, device. A zeroed
+// block (Version 0) keeps the PC-layout proxy this test is written against (ADR 0009).
+extern "C" __declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID riid, void** ppv);
+alignas(8) static const unsigned char kPcLayoutParams[80] = {};
 
 namespace {
 
@@ -651,7 +654,7 @@ int main(int argc, char** argv) {
     /* --- Device, queue, window ----------------------------------------------------------------- */
     g_stage = kSetup;
     ID3D12Device* device = nullptr;
-    HRESULT hr = D3D12XboxCreateDevice(nullptr, __uuidof(ID3D12Device), reinterpret_cast<void**>(&device));
+    HRESULT hr = D3D12XboxCreateDevice(nullptr, kPcLayoutParams, __uuidof(ID3D12Device), reinterpret_cast<void**>(&device));
     REQUIRE(hr == S_OK && device, "D3D12XboxCreateDevice hr=0x%08lx", ul(hr));
     D3D12_COMMAND_QUEUE_DESC queue_desc = {};
     ID3D12CommandQueue* queue = nullptr;

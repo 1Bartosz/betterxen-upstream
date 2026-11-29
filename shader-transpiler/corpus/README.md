@@ -25,9 +25,11 @@ The console compilers come from authorized GDK material and run on BetterXen's o
 Their outputs stay in `target/shader-corpus/` (git-ignored) and are never committed. Run the
 compilers in a scratch bottle, never in a title's bottle.
 
-The layout facts below are derived from those outputs and **are** published in this file. Whether
-that is covered, and what it means for the clean-room rule on `shader-transpiler/`, is a
-maintainer decision that this pull request waits for (#650, review point 1).
+The layout facts below are derived from those outputs and **are** published in this file. On
+2026-11-29 the repository owner reported that the team had approved publishing them, and decided
+that BetterXen is no longer a clean-room project ([CONTRIBUTING](../../CONTRIBUTING.md), #650):
+contributors may use the GDK compilers and read this file. The compilers, their outputs and the
+GDK itself are still never committed.
 
 ## Reproducibility
 

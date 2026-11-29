@@ -279,12 +279,72 @@ bool zero_guest_cache_line(uint64_t address, EXCEPTION_RECORD& exception) {
     return false;
 }
 
+// A title that zeroes memory with CLZERO does it in a loop, and each iteration would trap again
+// (an exception round trip per 64 bytes: seconds per 100 MB). When the trapped CLZERO is followed
+// by exactly
+//     add rax, 0x40 ; cmp rax, <reg64> ; jb <the clzero>
+// the remaining iterations are done here: every further line below the limit is zeroed and RAX is
+// left at the last one, so the title's own add/cmp/jb then leaves the loop. The range is zeroed
+// region by region and stops early at memory that is not committed and writable, where the
+// title's next CLZERO traps as before. Returns the number of extra lines zeroed.
+uint64_t clzero_loop_fast_path(CONTEXT& context) {
+    const auto* code = reinterpret_cast<const uint8_t*>(context.Rip);
+    MEMORY_BASIC_INFORMATION text{};
+    if (!VirtualQuery(code, &text, sizeof(text)) || text.State != MEM_COMMIT ||
+        reinterpret_cast<uintptr_t>(code) + 12 > reinterpret_cast<uintptr_t>(text.BaseAddress) + text.RegionSize) {
+        return 0;
+    }
+    if (code[0] != 0x0F || code[1] != 0x01 || code[2] != 0xFC) return 0;                      // clzero
+    if (code[3] != 0x48 || code[4] != 0x83 || code[5] != 0xC0 || code[6] != 0x40) return 0;   // add rax, 0x40
+    if ((code[7] != 0x48 && code[7] != 0x4C) || code[8] != 0x39 || (code[9] & 0xC7) != 0xC0) return 0;   // cmp rax, r64
+    if (code[10] != 0x72 || code[11] != 0xF4) return 0;                                        // jb -12
+    const unsigned reg = ((code[9] >> 3) & 7) | (code[7] == 0x4C ? 8 : 0);
+    const DWORD64* registers = &context.Rax;   // Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8..R15
+    const uint64_t limit = registers[reg];
+    constexpr uint64_t line = 64;
+    uint64_t next = context.Rax + line;
+    if (reg == 0 || next >= limit || limit - next > (1ull << 32)) return 0;
+    const uint64_t last = next + ((limit - 1 - next) / line) * line;   // largest next + 64k below limit
+    constexpr DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    uint64_t done = 0;
+    while (next <= last) {
+        const uint64_t start = next & ~(line - 1);
+        MEMORY_BASIC_INFORMATION page{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(start), &page, sizeof(page)) || page.State != MEM_COMMIT ||
+            !(page.Protect & writable) || (page.Protect & PAGE_GUARD)) {
+            break;
+        }
+        const uint64_t region_end = reinterpret_cast<uintptr_t>(page.BaseAddress) + page.RegionSize;
+        uint64_t lines = (last - next) / line + 1;
+        const uint64_t fit = (region_end - start) / line;
+        if (fit == 0) break;
+        if (lines > fit) lines = fit;
+        std::memset(reinterpret_cast<void*>(start), 0, static_cast<size_t>(lines * line));
+        context.Rax = next + (lines - 1) * line;
+        next += lines * line;
+        done += lines;
+    }
+    return done;
+}
+
 bool apply_amd_instruction(const AmdInstruction& instruction, CONTEXT& context,
                            EXCEPTION_RECORD& exception) {
     switch (instruction.kind) {
-    case kClzero:
-        return zero_guest_cache_line(instruction.address32 ? static_cast<uint32_t>(context.Rax)
-                                                           : context.Rax, exception);
+    case kClzero: {
+        if (!zero_guest_cache_line(instruction.address32 ? static_cast<uint32_t>(context.Rax) : context.Rax,
+                                   exception)) {
+            return false;
+        }
+        if (!instruction.address32) {
+            static std::atomic<uint64_t> batched{0};
+            const uint64_t lines = clzero_loop_fast_path(context);
+            if (lines && batched.fetch_add(1) == 0) {
+                bx_log_emit(BX_LOG_INFO, "runtime_veh", "clzero_loop",
+                            "CLZERO loop (add rax,0x40; cmp; jb) completed in one trap; later loops are not logged");
+            }
+        }
+        return true;
+    }
     case kMonitorx:
         // There is no host monitor state. MWAITX may complete immediately.
         return true;

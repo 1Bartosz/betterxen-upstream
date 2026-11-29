@@ -199,6 +199,134 @@ void CALLBACK record_order(void* context, bool canceled) {
     else if (slot == 1) record.second = 2;
 }
 
+// XAsyncRun and the task-queue handle calls through IXGameRuntimeCore slots 6, 13, 14 and 15
+// (#666). Slot numbers follow the declaration order of the public XAsync.h and XTaskQueue.h;
+// the expected behaviour is the documented one.
+struct RunRecord {
+    std::atomic<unsigned> work_runs{0};
+    std::atomic<unsigned> completions{0};
+    std::atomic<DWORD> work_thread{0};
+    HRESULT result = S_OK;
+};
+
+HRESULT CALLBACK run_work(Async* async) {
+    auto& record = *static_cast<RunRecord*>(async->context);
+    record.work_thread = GetCurrentThreadId();
+    ++record.work_runs;
+    return record.result;
+}
+
+void CALLBACK run_completed(Async* async) {
+    ++static_cast<RunRecord*>(async->context)->completions;
+}
+
+void check_async_run_and_queue_handles(HRESULT(WINAPI* query_api)(const GUID*, const GUID*, void**)) {
+    constexpr GUID kCore = {0x073B7DCB, 0x1FCF, 0x4030, {0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28}};
+    void* core = nullptr;
+    CHECK(SUCCEEDED(query_api(&kCore, &kCore, &core)) && core);
+    auto** vtbl = *static_cast<void***>(core);
+    auto async_run = reinterpret_cast<HRESULT(WINAPI*)(void*, Async*, HRESULT(CALLBACK*)(Async*))>(vtbl[6]);
+    auto create_composite = reinterpret_cast<HRESULT(WINAPI*)(void*, void*, void*, void**)>(vtbl[13]);
+    auto get_port = reinterpret_cast<HRESULT(WINAPI*)(void*, void*, uint32_t, void**)>(vtbl[14]);
+    auto duplicate = reinterpret_cast<HRESULT(WINAPI*)(void*, void*, void**)>(vtbl[15]);
+    const DWORD main_thread = GetCurrentThreadId();
+
+    // XAsyncRun: the work callback runs on the block's work port, its return value becomes the
+    // block's status, and the completion callback runs on the completion port.
+    {
+        void* queue = nullptr;
+        CHECK(XTaskQueueCreate(manual, manual, &queue) == S_OK && queue);
+        RunRecord record{};
+        Async async{queue, &record, run_completed, {}};
+        CHECK(async_run(core, &async, run_work) == S_OK);
+        CHECK(XAsyncGetStatus(&async, false) == E_PENDING && record.work_runs.load() == 0);
+        CHECK(XTaskQueueDispatch(queue, work, 0));
+        CHECK(record.work_runs.load() == 1 && record.work_thread.load() == main_thread);
+        CHECK(record.completions.load() == 0);
+        CHECK(XTaskQueueDispatch(queue, completion, 0));
+        CHECK(record.completions.load() == 1 && XAsyncGetStatus(&async, false) == S_OK);
+
+        // A failing work callback's HRESULT is the block's status.
+        RunRecord failing{};
+        failing.result = E_ACCESSDENIED;
+        Async failed{queue, &failing, nullptr, {}};
+        CHECK(async_run(core, &failed, run_work) == S_OK);
+        CHECK(XTaskQueueDispatch(queue, work, 0));
+        CHECK(XAsyncGetStatus(&failed, false) == E_ACCESSDENIED);
+
+        CHECK(async_run(core, nullptr, run_work) == E_INVALIDARG);
+        CHECK(async_run(core, &failed, nullptr) == E_INVALIDARG);
+        XTaskQueueCloseHandle(queue);
+    }
+
+    // XTaskQueueDuplicateHandle: both handles name one queue, and closing one leaves the other
+    // usable. (Before the fix, closing any handle shut the queue's lanes down.)
+    {
+        void* queue = nullptr;
+        CHECK(XTaskQueueCreate(manual, manual, &queue) == S_OK && queue);
+        void* copy = nullptr;
+        CHECK(duplicate(core, queue, &copy) == S_OK && copy && copy != queue);
+        DelayRecord through_copy{};
+        CHECK(XTaskQueueSubmitCallback(copy, work, &through_copy, record_delay) == S_OK);
+        CHECK(XTaskQueueDispatch(queue, work, 0) && through_copy.runs.load() == 1);
+        XTaskQueueCloseHandle(queue);
+        DelayRecord after_close{};
+        CHECK(XTaskQueueSubmitCallback(copy, work, &after_close, record_delay) == S_OK);
+        CHECK(XTaskQueueDispatch(copy, work, 0) && after_close.runs.load() == 1 && after_close.cancels.load() == 0);
+        XTaskQueueCloseHandle(copy);
+        void* refused = reinterpret_cast<void*>(uintptr_t{0x1234});
+        CHECK(FAILED(duplicate(core, copy, &refused)) && refused == nullptr);
+        CHECK(duplicate(core, nullptr, nullptr) == E_POINTER);
+    }
+
+    // XTaskQueueGetPort and XTaskQueueCreateComposite: a composite's work port is one queue's
+    // work port and its completion port is another queue's completion port. A callback sent to
+    // the composite is dispatched from the queue that owns the port, and the other queue's own
+    // ports are untouched.
+    {
+        void* a = nullptr;
+        void* b = nullptr;
+        CHECK(XTaskQueueCreate(manual, manual, &a) == S_OK && a);
+        CHECK(XTaskQueueCreate(manual, manual, &b) == S_OK && b);
+        void* a_work = nullptr;
+        void* b_completion = nullptr;
+        CHECK(get_port(core, a, static_cast<uint32_t>(work), &a_work) == S_OK && a_work);
+        CHECK(get_port(core, b, static_cast<uint32_t>(completion), &b_completion) == S_OK && b_completion);
+        void* no_port = reinterpret_cast<void*>(uintptr_t{0x1234});
+        CHECK(get_port(core, a, 7, &no_port) == E_INVALIDARG && no_port == nullptr);
+        void* composite = nullptr;
+        CHECK(create_composite(core, a_work, b_completion, &composite) == S_OK && composite);
+
+        DelayRecord on_work{};
+        DelayRecord on_completion{};
+        CHECK(XTaskQueueSubmitCallback(composite, work, &on_work, record_delay) == S_OK);
+        CHECK(XTaskQueueSubmitCallback(composite, completion, &on_completion, record_delay) == S_OK);
+        // Not on the other queue's ports.
+        CHECK(!XTaskQueueDispatch(b, work, 0) && !XTaskQueueDispatch(a, completion, 0));
+        CHECK(on_work.runs.load() == 0 && on_completion.runs.load() == 0);
+        // On the ports the composite was made from, through either handle.
+        CHECK(XTaskQueueDispatch(a, work, 0) && on_work.runs.load() == 1);
+        CHECK(XTaskQueueDispatch(composite, completion, 0) && on_completion.runs.load() == 1);
+
+        // XAsyncRun on the composite: work on a's work port, completion on b's completion port.
+        RunRecord record{};
+        Async async{composite, &record, run_completed, {}};
+        CHECK(async_run(core, &async, run_work) == S_OK);
+        CHECK(XTaskQueueDispatch(a, work, 0) && record.work_runs.load() == 1);
+        CHECK(XTaskQueueDispatch(b, completion, 0) && record.completions.load() == 1);
+
+        void* bad = reinterpret_cast<void*>(uintptr_t{0x1234});
+        CHECK(FAILED(create_composite(core, a, b_completion, &bad)) && bad == nullptr);   // a queue handle is not a port
+        XTaskQueueCloseHandle(composite);
+        // Closing the composite does not close the queues it forwards to.
+        DelayRecord still{};
+        CHECK(XTaskQueueSubmitCallback(a, work, &still, record_delay) == S_OK);
+        CHECK(XTaskQueueDispatch(a, work, 0) && still.runs.load() == 1);
+        XTaskQueueCloseHandle(a);
+        XTaskQueueCloseHandle(b);
+    }
+}
+
 void check_delayed_callback(HRESULT(WINAPI* query_api)(const GUID*, const GUID*, void**)) {
     constexpr GUID kCore = {0x073B7DCB, 0x1FCF, 0x4030, {0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28}};
     void* core = nullptr;
@@ -722,7 +850,8 @@ int main() {
         auto release = reinterpret_cast<ULONG(WINAPI*)(void*)>(core_vtbl[2]);
         auto tq_create = reinterpret_cast<HRESULT(WINAPI*)(void*, uint32_t, uint32_t, void**)>(core_vtbl[12]);
         auto tq_close = reinterpret_cast<void(WINAPI*)(void*, void*)>(core_vtbl[17]);
-        auto unimpl_slot = reinterpret_cast<HRESULT(WINAPI*)(void*)>(core_vtbl[14]);
+        // Slot 20 (XTaskQueueRegisterWaiter by the public order) is not implemented.
+        auto unimpl_slot = reinterpret_cast<HRESULT(WINAPI*)(void*)>(core_vtbl[20]);
         void* qi_out = nullptr;
         CHECK(SUCCEEDED(qi(com_core, &iunknown, &qi_out)) && qi_out == com_core);
         void* q = nullptr;
@@ -802,7 +931,48 @@ int main() {
         CHECK(unreg_ev(com_user, ev_tok, false));
         CHECK(!unreg_ev(com_user, ev_tok, false));
 
+        // XUserDuplicateHandle, XUserCloseHandle and XUserCompare through IXUser slots 3, 4 and 5
+        // (#680). Slot numbers follow the public XUser.h declaration order; the expected behaviour
+        // is the documented one: a duplicate is a separate handle to the same user, each handle
+        // is closed on its own, and XUserCompare returns 0 for two handles of one user.
+        {
+            auto dup = reinterpret_cast<HRESULT(WINAPI*)(void*, void*, void**)>(user_vtbl[3]);
+            auto close = reinterpret_cast<void(WINAPI*)(void*, void*)>(user_vtbl[4]);
+            auto compare = reinterpret_cast<int32_t(WINAPI*)(void*, void*, void*)>(user_vtbl[5]);
+            auto get_id = reinterpret_cast<HRESULT(WINAPI*)(void*, void*, uint64_t*)>(user_vtbl[11]);
+            Async add{nullptr, nullptr, nullptr, {}};
+            CHECK(XUserAddAsync(1, &add) == S_OK);
+            CHECK(XAsyncGetStatus(&add, true) == S_OK);
+            void* original = nullptr;
+            CHECK(XUserAddResult(&add, &original) == S_OK && original);
+
+            void* copy = nullptr;
+            CHECK(dup(com_user, original, &copy) == S_OK && copy && copy != original);
+            CHECK(compare(com_user, original, copy) == 0 && compare(com_user, copy, original) == 0);
+            uint64_t copy_id = 0;
+            CHECK(get_id(com_user, copy, &copy_id) == S_OK && copy_id == 0x0009000000000001ULL);
+
+            // Closing the original leaves the duplicate valid, and the other way round.
+            close(com_user, original);
+            uint64_t gone = 0;
+            CHECK(FAILED(XUserGetId(original, &gone)));
+            CHECK(get_id(com_user, copy, &copy_id) == S_OK);
+            void* second = nullptr;
+            CHECK(dup(com_user, copy, &second) == S_OK && second && second != copy);
+            close(com_user, copy);
+            CHECK(FAILED(XUserGetId(copy, &gone)));
+            CHECK(XUserGetId(second, &gone) == S_OK);
+
+            // A closed or unknown handle is refused and the out pointer is cleared.
+            void* refused = reinterpret_cast<void*>(uintptr_t{0x1234});
+            CHECK(FAILED(dup(com_user, copy, &refused)) && refused == nullptr);
+            CHECK(dup(com_user, second, nullptr) == E_POINTER);
+            CHECK(compare(com_user, second, copy) != 0);
+            close(com_user, second);
+        }
+
         check_delayed_callback(query_api);
+        check_async_run_and_queue_handles(query_api);
     }
 
     XGameRuntimeUninitialize();

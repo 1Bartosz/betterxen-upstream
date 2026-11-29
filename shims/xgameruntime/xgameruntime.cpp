@@ -167,6 +167,10 @@ public:
     Operation operation;
     std::unique_ptr<AsyncOp> op;
     std::unique_ptr<CompletionTask> completion;
+    // The queue the block named. A composite queue forwards its ports to other queues, and a
+    // task runs with the queue that owns the lane, so the completion must go back through
+    // this one to reach the composite's completion port.
+    QueueRef origin;
     bool queued = false;
 
     AsyncTask(AsyncBlock* block, Operation operation, std::unique_ptr<AsyncOp> op)
@@ -225,7 +229,7 @@ private:
             queued = false;
             write_state(block, state);
         }
-        if (completion) submit(queue, Port::completion, std::move(completion), true);
+        if (completion) submit(origin ? origin : queue, Port::completion, std::move(completion), true);
     }
 };
 
@@ -236,6 +240,7 @@ HRESULT begin(AsyncBlock* block, Operation operation, void* store = nullptr, std
 
     auto work = std::unique_ptr<AsyncTask>(new (std::nothrow) AsyncTask(block, operation, std::move(op)));
     if (!work) return E_OUTOFMEMORY;
+    work->origin = queue;
     if (block->callback) {
         work->completion.reset(new (std::nothrow) CompletionTask(block));
         if (!work->completion) return E_OUTOFMEMORY;
@@ -641,6 +646,21 @@ HRESULT WINAPI XUserAddResult(AsyncBlock* block, void** out) {
         write_state(block, state);
     }
     return result;
+}
+
+// Not exported: XUserDuplicateHandle is reached through IXUser (com_dispatch.cpp). A duplicate is
+// a new handle to the same (single, offline) user; each handle is closed separately.
+HRESULT WINAPI bx_xuser_duplicate_handle(void* user, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    std::lock_guard lock(state_mutex);
+    if (!users.contains(user)) return runtime_invalid_handle;
+    return create_handle(users, out);
+}
+
+bool WINAPI bx_xuser_is_handle(void* user) {
+    std::lock_guard lock(state_mutex);
+    return users.contains(user);
 }
 
 void WINAPI XUserCloseHandle(void* user) {

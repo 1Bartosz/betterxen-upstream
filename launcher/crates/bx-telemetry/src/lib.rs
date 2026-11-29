@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 
+pub mod report;
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TraceSummary {
     pub total_lines: usize,

@@ -173,6 +173,13 @@ HRESULT refused(ID3D12Device* device, HRESULT hr, const char* kind, REFIID riid,
     return bx_xbox_wrap_result(S_OK, riid, ppv);
 }
 
+HRESULT refused_always_fail(HRESULT hr, const char* kind) {
+    char detail[128];
+    std::snprintf(detail, sizeof(detail), "%s pipeline refused hr=0x%08lx", kind, static_cast<unsigned long>(hr));
+    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "pipeline_refused", detail);
+    return hr;
+}
+
 void log_extended(const char* kind, UINT count) {
     if (!count) return;
     char detail[96];
@@ -433,33 +440,35 @@ void STDMETHODCALLTYPE bx_xbox_allocator_set_callback_x(void*, void* callback, U
 
 /*
  * DeserializeGraphics/ComputePipelineStateX create a pipeline from a serialized console pipeline
- * (console shader code), which has no host form. They fail with E_NOTIMPL (logged as a refused
- * pipeline); in null-render mode they return a null pipeline like any other refused pipeline.
+ * (console shader code), which has no host form. They always fail with E_NOTIMPL and log
+ * `pipeline_refused` — even in null-render mode — so a title falls back to creating its pipelines
+ * from shader containers instead of receiving a null pipeline (#669).
  */
-extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_deserialize_graphics_pipeline_state_x(void* self, const void*, REFIID riid,
+extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_deserialize_graphics_pipeline_state_x(void*, const void*, REFIID,
                                                                                          void** ppv) {
     BX_D3D_TRACE("XboxDevice", "DeserializeGraphicsPipelineStateX");
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
-    return refused(bx_xbox_host<ID3D12Device>(self), E_NOTIMPL, "deserialized graphics (console code)", riid, ppv);
+    return refused_always_fail(E_NOTIMPL, "deserialized graphics (console code)");
 }
 
-extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_deserialize_compute_pipeline_state_x(void* self, const void*, REFIID riid,
+extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_deserialize_compute_pipeline_state_x(void*, const void*, REFIID,
                                                                                         void** ppv) {
     BX_D3D_TRACE("XboxDevice", "DeserializeComputePipelineStateX");
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
-    return refused(bx_xbox_host<ID3D12Device>(self), E_NOTIMPL, "deserialized compute (console code)", riid, ppv);
+    return refused_always_fail(E_NOTIMPL, "deserialized compute (console code)");
 }
 
 /*
  * CreateDerived{Graphics,Compute}PipelineStateX: a pipeline equal to `source` with some state
- * groups replaced. Derived from a null pipeline, the result is a null pipeline too. Deriving
- * from a host pipeline needs its creation description, which this layer does not keep yet: that
- * case is refused (logged) and, in null-render mode, is a null pipeline as well.
+ * groups replaced. Deriving from a host pipeline needs its creation description, which this layer
+ * does not keep yet. Both calls always fail with E_NOTIMPL and log `pipeline_refused` — even in
+ * null-render mode — so a title falls back to creating its pipelines from shader containers
+ * instead of silently receiving null pipelines (#669).
  */
 namespace {
-HRESULT derived(void* self, ID3D12PipelineState* source, REFIID riid, void** ppv, const char* kind) {
+HRESULT derived(ID3D12PipelineState* source, void** ppv, const char* kind) {
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
     const bool from_null = bx_xbox_pipeline_is_null(source);
@@ -470,18 +479,18 @@ HRESULT derived(void* self, ID3D12PipelineState* source, REFIID riid, void** ppv
                         "deriving from a host pipeline is not implemented (its creation description is not kept)");
         }
     }
-    return refused(bx_xbox_host<ID3D12Device>(self), E_NOTIMPL, kind, riid, ppv);
+    return refused_always_fail(E_NOTIMPL, kind);
 }
 } // namespace
 
-extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_create_derived_graphics_pipeline_state_x(void* self, ID3D12PipelineState* source,
-                                                                                            UINT, const void*, REFIID riid, void** ppv) {
+extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_create_derived_graphics_pipeline_state_x(void*, ID3D12PipelineState* source,
+                                                                                            UINT, const void*, REFIID, void** ppv) {
     BX_D3D_TRACE("XboxDevice", "CreateDerivedGraphicsPipelineStateX");
-    return derived(self, source, riid, ppv, "derived graphics");
+    return derived(source, ppv, "derived graphics");
 }
 
-extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_create_derived_compute_pipeline_state_x(void* self, ID3D12PipelineState* source,
-                                                                                           UINT, const void*, REFIID riid, void** ppv) {
+extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_create_derived_compute_pipeline_state_x(void*, ID3D12PipelineState* source,
+                                                                                           UINT, const void*, REFIID, void** ppv) {
     BX_D3D_TRACE("XboxDevice", "CreateDerivedComputePipelineStateX");
-    return derived(self, source, riid, ppv, "derived compute");
+    return derived(source, ppv, "derived compute");
 }

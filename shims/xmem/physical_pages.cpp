@@ -97,13 +97,10 @@ struct Lock {
     ~Lock() { ReleaseSRWLockExclusive(&memory_lock); }
 };
 
-// Windows (and Wine) cannot replace a mapped view in one step: MapViewOfFile3 refuses a view that
-// is still mapped, a view cannot be split, and an unmapped span is a placeholder nobody may touch
-// until it is mapped again. A writer in another thread that stores into a neighbouring page while
-// a range is remapped therefore faults. The console changes a mapping atomically, so a title
-// does not expect it. Writers that BetterXen controls (XCRDAPI) hold remap_lock shared while they
-// store into memory a title may have mapped; every call that unmaps or maps views holds it
-// exclusive. Taken before memory_lock, never the other way round.
+// Replacing part of a mapped view can leave a temporary gap across that view
+// while its remaining runs are restored. DirectStorage holds remap_lock shared
+// while accessing title memory. Mapping and freeing take it exclusively during
+// replacement. Acquire it before memory_lock to keep the lock order consistent.
 SRWLOCK remap_lock = SRWLOCK_INIT;
 
 struct RemapExclusive {

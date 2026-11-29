@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -114,14 +115,29 @@ bool refresh_virtual_commits() {
     return true;
 }
 
-void report_unsupported_host_hooks() {
-    static const bool reported = [] {
-        if (GetProcAddress(GetModuleHandleW(nullptr), "__XMemAllocationHooks__")) {
-            BX_STUB_LOG("xmem.dll", "__XMemAllocationHooks__");
+// XMEM_SET_ALLOCATION_HOOKS (xmem.h, authorized GDK documentation): the title exports
+// `__XMemAllocationHooks__ = { AllocRoutine, FreeRoutine }`, and XMemAlloc / XMemFree call those
+// routines instead of the default allocator. A hook usually handles the allocations it cares
+// about and passes the rest to XMemAllocDefault / XMemFreeDefault.
+struct AllocationHooks {
+    PVOID (WINAPI* alloc)(SIZE_T size, ULONGLONG attributes);
+    VOID (WINAPI* free)(PVOID address, ULONGLONG attributes);
+};
+
+const AllocationHooks& title_hooks() {
+    static const AllocationHooks hooks = [] {
+        AllocationHooks found{};
+        const auto* exported = reinterpret_cast<const AllocationHooks*>(
+            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(nullptr), "__XMemAllocationHooks__")));
+        if (exported) found = *exported;
+        if (found.alloc || found.free) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "alloc=%d free=%d", found.alloc ? 1 : 0, found.free ? 1 : 0);
+            bx_log_emit(BX_LOG_INFO, "xmem", "allocation_hooks", detail);
         }
-        return true;
+        return found;
     }();
-    (void)reported;
+    return hooks;
 }
 
 SIZE_T page_size() {
@@ -172,29 +188,94 @@ VOID WINAPI XMemFreeDefault(PVOID address, uint64_t /*attributes*/) {
 }
 
 PVOID WINAPI XMemAlloc(SIZE_T size, uint64_t attributes) {
-    report_unsupported_host_hooks();
+    if (const auto alloc = title_hooks().alloc) return alloc(size, attributes);
     return XMemAllocDefault(size, attributes);
 }
 
 VOID WINAPI XMemFree(PVOID address, uint64_t attributes) {
-    report_unsupported_host_hooks();
+    if (const auto free_routine = title_hooks().free) {
+        free_routine(address, attributes);
+        return;
+    }
     XMemFreeDefault(address, attributes);
 }
 
-PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, DWORD protect) {
+/*
+ * XMemVirtualAlloc(BaseAddress, Size, AllocationType, XMemFlags, PageProtection), as the
+ * authorized GDK documentation gives it. AllocationType may carry MEM_64K_PAGES (0x20400000) or
+ * MEM_2MB_PAGES (0x20000000). An XMEM_MAPPABLE (0x20) reservation is a placeholder for
+ * XMemMapPhysicalPages. The other XMemFlags (CPU, graphics, address-width limits) select
+ * console memory types the host does not distinguish, so plain reservations and commits
+ * ignore them.
+ */
+PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint64_t xmem_flags,
+                              DWORD protect) {
+    constexpr DWORD mem_64k_pages = 0x20400000;
+    constexpr DWORD mem_2mb_pages = 0x20000000;
+    constexpr DWORD mem_reserve_placeholder = 0x00040000;
+    constexpr DWORD mem_replace_placeholder = 0x00004000;
+    constexpr uint64_t xmem_mappable = 0x20;
+    constexpr uint64_t xmem_graphics_32bit_address = 0x7;
+    // PAGE_GRAPHICS_* bits (0x800 and up) set the GPU view, which the host does not have; the
+    // CPU protection is the low byte.
+    const DWORD cpu_protect = protect & 0xFF;
+    const uintptr_t highest = (xmem_flags & xmem_graphics_32bit_address) == xmem_graphics_32bit_address
+        ? 0xFFFFFFFFull : 0;
+    if (xmem_flags & xmem_mappable) {
+        const SIZE_T mappable_page = (alloc_type & mem_64k_pages) == mem_64k_pages ? 64 * 1024
+            : (alloc_type & mem_2mb_pages) ? 2 * 1024 * 1024 : 0;
+        if (!mappable_page || !(alloc_type & MEM_RESERVE) || (alloc_type & MEM_COMMIT)) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        return bx_xmem::reserve_mappable(address, size, mappable_page, cpu_protect,
+                                         (alloc_type & mem_replace_placeholder) != 0, highest);
+    }
+    // A GPU-only reservation of 64 KiB or 2 MiB pages (no CPU access, a PAGE_GRAPHICS_* bit set) is
+    // a GPU address window the title fills with CopyPageMappingsX / CopyPageMappingsBatchX. It is
+    // reserved as a mappable placeholder so the page-pool pages can be mapped into it; the views
+    // are CPU readable and writable, since BetterXen works the GPU side through CPU addresses.
+    const bool large_pages = (alloc_type & mem_64k_pages) == mem_64k_pages || (alloc_type & mem_2mb_pages);
+    if (large_pages && (alloc_type & MEM_RESERVE) && !(alloc_type & (MEM_COMMIT | mem_replace_placeholder)) &&
+        cpu_protect == PAGE_NOACCESS && (protect & ~0xFFu) != 0) {
+        const SIZE_T window_page = (alloc_type & mem_64k_pages) == mem_64k_pages ? 64 * 1024 : 2 * 1024 * 1024;
+        PVOID window = bx_xmem::reserve_mappable(address, size, window_page, PAGE_READWRITE, false, highest);
+        char detail[200];
+        std::snprintf(detail, sizeof(detail), "GPU window %p size=0x%llx page=0x%llx flags=0x%llx protect=0x%lx -> %p",
+                      address, static_cast<unsigned long long>(size), static_cast<unsigned long long>(window_page),
+                      static_cast<unsigned long long>(xmem_flags), static_cast<unsigned long>(protect), window);
+        bx_log_emit(window ? BX_LOG_INFO : BX_LOG_WARN, "xmem", "gpu_window", detail);
+        return window;
+    }
+    if (alloc_type & mem_reserve_placeholder) {
+        if ((alloc_type & (MEM_COMMIT | mem_replace_placeholder)) || !(alloc_type & MEM_RESERVE)) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        return bx_xmem::reserve_placeholder(address, size, highest);
+    }
+    if (alloc_type & mem_replace_placeholder) {
+        // Committing over a title-managed placeholder is not implemented (no caller seen yet).
+        BX_STUB_LOG("xmem.dll", "XMemVirtualAlloc(MEM_REPLACE_PLACEHOLDER)");
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return nullptr;
+    }
     /* Strip console-only high bits before forwarding to standard Win32 VirtualAlloc. */
     DWORD win_alloc = alloc_type & (MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_TOP_DOWN);
     if (win_alloc == 0) win_alloc = MEM_COMMIT | MEM_RESERVE;
-    /* Console callers may pass multi-bit Xbox memory attributes (e.g. 0x21) in arg 4;
-     * valid Win32 base page protections are a single power-of-two bit in 0x01..0x80. */
-    DWORD low_prot = protect & 0xFFu;
-    DWORD win_prot = (low_prot != 0 && (low_prot & (low_prot - 1)) == 0)
-        ? (protect & (0xFFu | PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE))
-        : PAGE_READWRITE;
+    const DWORD win_prot = protect & (0xFFu | PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
     /* MEM_RESET combined with MEM_COMMIT is rejected by Win32 VirtualAlloc, so returning
      * early here cannot commit pages outside the working-set budget. */
     if (!(win_alloc & MEM_COMMIT) || (win_alloc & MEM_RESET)) {
-        return VirtualAlloc(address, size, win_alloc, win_prot);
+        PVOID result = VirtualAlloc(address, size, win_alloc, win_prot);
+        if (size >= (SIZE_T{256} << 20)) {
+            char detail[200];
+            std::snprintf(detail, sizeof(detail), "reserve %p size=0x%llx type=0x%lx flags=0x%llx protect=0x%lx -> %p",
+                          address, static_cast<unsigned long long>(size), static_cast<unsigned long>(alloc_type),
+                          static_cast<unsigned long long>(xmem_flags), static_cast<unsigned long>(protect), result);
+            bx_log_emit(BX_LOG_INFO, "xmem", "large_reservation", detail);
+        }
+        return result;
     }
 
     const uintptr_t requested = reinterpret_cast<uintptr_t>(address);

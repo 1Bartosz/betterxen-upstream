@@ -118,6 +118,8 @@ Until the launcher does, the offline-run procedure and the diagnostic switches a
 
 It ends with a ten-run summary and a list of **signatures**, the strings blocker issues are titled with.
 
+**What exists today** (#664): `bx-cli report <log.jsonl>...` produces the per-run report and the summary with signatures from run logs, and `bx-cli run` records how each run ended. Not yet in the launcher: the offline runner, per-session bottles, the machine-wide lock, thread stacks on a stall, and stall detection itself (frames are logged at powers of two, so a log cannot yet tell a stall from slow presentation).
+
 ## Sources of truth
 
 When a fix needs to know what the console does, use the strongest source available and name its rank in the pull request.

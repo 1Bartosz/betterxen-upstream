@@ -64,6 +64,7 @@ fn usage_text() -> &'static str {
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
+       bx-cli report <log.jsonl>...          Run report per log (one log = one run), then a summary with blocker signatures\n\
        bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend d3dmetal|dxmt|dxvk|wined3d (needs --bottle)]\n\
        (shims default to build-shims/bin; a timeout or signal stops the whole bottle or prefix)\n"
 }
@@ -358,6 +359,47 @@ fn cmd_trace(path: &str) -> ExitCode {
     };
     print!("{}", render_trace(&text));
     ExitCode::SUCCESS
+}
+
+/// `bx-cli report <log>...`: each log is one run. Prints every run's report, then the summary
+/// whose signatures blocker issues are titled with (docs/process/working-method.md).
+fn cmd_report(paths: &[String]) -> ExitCode {
+    let mut runs = Vec::new();
+    for path in paths {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("error reading {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        // Guest text may not be valid UTF-8; the records that matter are ASCII.
+        let report = bx_telemetry::report::report_run(&String::from_utf8_lossy(&bytes));
+        let name = Path::new(path)
+            .file_stem()
+            .map_or_else(|| path.clone(), |stem| stem.to_string_lossy().into_owned());
+        print!("{}", bx_telemetry::report::render_run(&name, &report));
+        runs.push((name, report));
+    }
+    print!("\n{}", bx_telemetry::report::render_summary(&runs));
+    ExitCode::SUCCESS
+}
+
+/// The record `bx-cli run` appends to the log when the run is over, so a log says how its run
+/// ended (`bx-cli report` reads it). It carries no guest timestamp.
+fn run_end_record(outcome: &std::io::Result<Outcome>) -> String {
+    let detail = match outcome {
+        Ok(Outcome::Exited(status)) => match status.code() {
+            Some(code) => format!("outcome=exited status={code}"),
+            None => "outcome=signal signal=0".to_owned(),
+        },
+        Ok(Outcome::Stopped(Stop::TimedOut)) => "outcome=timeout".to_owned(),
+        Ok(Outcome::Stopped(Stop::Signalled(signal))) => format!("outcome=signal signal={signal}"),
+        Err(_) => "outcome=launch_failed".to_owned(),
+    };
+    format!(
+        "{{\"ts_ms\":0,\"tid\":0,\"level\":\"INFO\",\"sub\":\"bx_cli\",\"event\":\"run_end\",\"detail\":\"{detail}\"}}\n"
+    )
 }
 
 fn render_trace(text: &str) -> String {
@@ -1072,6 +1114,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
         _ => {}
     }
 
+    // The log says how its run ended. A log that cannot be appended to is not a reason to
+    // fail the run.
+    if let Some(log) = &abs_log
+        && let Ok(mut file) = fs::OpenOptions::new().append(true).create(true).open(log)
+    {
+        let _ = file.write_all(run_end_record(&outcome).as_bytes());
+    }
+
     // Printed for failed and stopped runs too, which is when it matters most. The log is
     // appended to across runs, so only what this run added is summarized.
     if let Some(log) = &abs_log
@@ -1191,7 +1241,9 @@ impl<'a> Dispatch<'a> {
         };
         match sub.as_str() {
             "--help" | "-h" | "help" => Dispatch::Help,
-            "doctor" | "probe" | "shader" | "trace" | "run" => Dispatch::Sub(sub.as_str()),
+            "doctor" | "probe" | "shader" | "trace" | "report" | "run" => {
+                Dispatch::Sub(sub.as_str())
+            }
             _ => Dispatch::Unknown(sub.as_str()),
         }
     }
@@ -1223,6 +1275,7 @@ fn main() -> ExitCode {
             "probe" if args.len() >= 2 => cmd_probe(&args[1]),
             "shader" if args.len() >= 2 => cmd_shader(&args[1]),
             "trace" if args.len() >= 2 => cmd_trace(&args[1]),
+            "report" if args.len() >= 2 => cmd_report(&args[1..]),
             "run" => cmd_run(&args[1..]),
             // Only reachable when a subcommand that needs an argument got none.
             _ => {
@@ -1939,7 +1992,7 @@ sub setup_bottle_wineprefix {
         );
         assert!(bogus.is_usage_error(), "an unknown subcommand is an error");
 
-        for real in ["doctor", "probe", "shader", "trace", "run"] {
+        for real in ["doctor", "probe", "shader", "trace", "report", "run"] {
             let argv = args(&[real]);
             let dispatch = Dispatch::classify(&argv);
             assert_eq!(dispatch, Dispatch::Sub(real), "{real} is a real subcommand");
@@ -1957,7 +2010,7 @@ sub setup_bottle_wineprefix {
             text.contains("BetterXen Hybrid CLI"),
             "usage carries the banner"
         );
-        for sub in ["doctor", "probe", "shader", "trace", "run"] {
+        for sub in ["doctor", "probe", "shader", "trace", "report", "run"] {
             assert!(text.contains(sub), "usage documents {sub}");
         }
     }

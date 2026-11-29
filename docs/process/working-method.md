@@ -1,175 +1,170 @@
-# Working Method: the Blocker Loop
+# Working Method: the Blocker Queue
 
-**Status: proposed.** This replaces issue-wave planning for everything from M3 on. It needs the rule changes listed [at the end](#rule-changes-this-needs) before it is binding.
+**Status: proposed**, together with the matching change to [AGENTS.md §0](../../AGENTS.md).
 
-Every collaborator has the project-authorized target build and can run it. That changes how the project should work: the build itself tells us what to do next. This document says how we listen to it.
+BetterXen is built by collaborators who each have the project-authorized target build and who work by pointing a coding agent at this repository and saying **"work"**. This document is written for that. It answers one question for an agent that has just been told to work: *what is the single most useful thing to do now, and how do I do it without colliding with the other agents?*
 
-## Why change
+There are no meetings, no rotating roles and no plan to interpret. The state of the project is in GitHub; the rules are here and in AGENTS.md.
 
-What the first target-build runs taught us, in one week:
+## Why this shape
 
-- **The build finds what tests cannot.** M1 was verified complete, and the build still stopped on a missing handle-duplication call, an untrapped instruction loop and a page-remapping race. Nobody would have written an issue for any of them.
-- **Guessing is expensive.** A stall was blamed on network polling for a day. A thread sample showed in ten minutes that the presenting thread was zeroing memory one trapped instruction at a time.
-- **A helpful workaround can hide the real path.** Null-render mode answered every pipeline call with success. That kept the frame loop alive and hid the fact that the build falls back to shader containers when its pipeline cache is refused.
-- **One run proves little.** The build takes different start-up paths from run to run. Two separate blockers looked like one "intermittent early stop" until runs were counted and compared.
-- **Process cost outran progress.** Large pull requests with long descriptions waited on reviews; five were merged by owner bypass to keep moving. Two sessions shared one game bottle and waited on each other. A full disk broke a batch of runs.
+What the first target-build runs taught us:
 
-## Principles
+- **The build finds what tests cannot.** With the start-up milestone verified complete, the build still stopped on a missing handle-duplication call, an instruction loop that trapped two million times and a page-remapping race. Nobody would have written an issue for any of them in advance.
+- **Guessing is expensive.** A stall was blamed on network polling for a day; a thread sample found the real cause in minutes.
+- **A helpful workaround can hide the real path.** Answering every pipeline call with success kept the frame loop alive and hid the build's fallback to shader containers.
+- **One run proves little.** The build takes different start-up paths from run to run. Two blockers looked like one "intermittent stop" until runs were counted.
+- **Agents left alone drift.** They wrote long documents, opened large stacked pull requests that nobody reviewed, investigated the same symptom twice, shared one game bottle and filled a disk.
 
-1. **The run decides.** The next task is the first blocker in the latest run report, not the next item in a plan written earlier.
-2. **Measure before fixing.** A fix starts from a recorded observation: a logged call, a thread sample, a fault record. A hypothesis is not a reason to write code.
-3. **Smallest fix, then run again.** One blocker, one change, ten runs.
-4. **Fail loudly where the console would fail.** A call BetterXen cannot perform returns an error and logs it. It never returns success with an empty result unless a switch that says so is on.
-5. **Every contract gets a test.** A fix that teaches a shim a new contract adds a synthetic conformance test for it, so the lesson survives.
-6. **Risks first.** A question that could stop the whole route is tested before the work that depends on it.
+So: the build decides what is next, the queue makes it unambiguous, and reviewing comes before new work.
 
-## The loop
+## The stages
+
+The [roadmap](../roadmap.md) is a ladder of stages the target build reaches: **Boot → Picture → Menus → World → Fidelity → Playable**. Exactly one stage is current. Its exit gate is a ten-run check anyone can repeat.
+
+## Where the state lives
+
+| What | Where | Who writes it |
+| --- | --- | --- |
+| The current stage and its latest gate result | The pinned **ladder issue** (label `ladder`) | Any agent that runs the gate check |
+| Everything the build is known to stop on | One **blocker issue** each (label `blocker`, plus `stage: <name>` and a track label) | The agent that found it |
+| Who is working on what | A claim comment on the blocker issue | The claiming agent |
+| What needs a person | Label `needs-human` | Any agent |
+| Rules | AGENTS.md and this document | Maintainers, by pull request |
+
+Nothing about status is kept in files in the repository: agents editing one status file would conflict all day.
+
+### Blocker issues
+
+A blocker issue is small and has a fixed shape, so that two agents that find the same thing file the same issue.
+
+- **Title:** `[blocker] <signature>`. The signature is taken from the run report, not invented: for example `unimplemented IXUser slot 3`, `fault in XCRDAPI.dll (write, unmapped)`, `exit status 1 after save query`, `stall: presenting thread in trapped instruction`. Before filing, search open and closed issues for the signature.
+- **Body:** the stage it blocks; how many of ten runs hit it; the run-report lines; what is known and not known. No bytes, names, hashes or addresses from the build.
+- **Order:** within a stage, the label `first` marks blockers that every run hits before any other; after those, lower issue number first.
+
+## What an agent does when told "work"
+
+AGENTS.md §0 has the binding version. In short, in strict order:
+
+1. **Preflight.** Tools, login, disk space, an own bottle, a current `main`.
+2. **Your own pull requests first.** Requested changes, failing checks or conflicts on a pull request your person opened.
+3. **Then review.** The oldest open, non-draft pull request from *another* person that has no current review. Review it, and merge it if it is approved, green and not your person's. Review comes before new work because unreviewed work is worth nothing to the next run.
+4. **Then one blocker.** The top unclaimed blocker of the current stage. Claim it, and do only that.
+5. **Then discover.** If the current stage has no unclaimed blocker, run the stage's gate check and file what it finds. If the gate passes, post the result on the ladder issue and label it `needs-human`: a person confirms the stage change.
+6. **Otherwise stop.** Report that the queue is empty. Do not invent work.
+
+An agent stops and labels `needs-human` whenever it meets a decision that is not its to make: a decision gate, a licence or provenance question, a rule change, or two sources of truth that disagree.
+
+## Working one blocker
 
 ```text
-run x10 → run report → first blocker → evidence → smallest fix + test → run x10 → merge → next
+claim → evidence → smallest fix + test → ten runs → pull request → (someone else reviews and merges)
 ```
 
-| Step | Who | Output |
-| --- | --- | --- |
-| **Run** | The driver (rotates weekly) runs `main` ten times each working day | The day's run report, posted to the ladder issue |
-| **Triage** | Driver and lane leads, 15 minutes | Each new blocker has one owner and one lane, or is marked "needs evidence" |
-| **Evidence** | Owner | What the build asked for and what it got: the call, its arguments' shape, the result, the thread that stopped |
-| **Fix** | Owner | The smallest change that removes the blocker, plus its conformance test |
-| **Proof** | Owner | Ten runs before and after, from the run report |
-| **Review** | One reviewer from another lane | Reads the diff, runs the test, checks the proof |
-| **Merge** | Reviewer or any maintainer | `main` moves; the ladder issue is updated |
+1. **Claim.** Comment `Claiming — branch: track-<a..f>/<issue>-<slug>` on the issue. A claim with no commits or pull request after 3 days is free to take; say so in a comment when you take it.
+2. **Evidence before code.** Find what the build asked for and what it got. Use the run report, then the diagnostics (thread sampler, fault context, call trace). If that does not explain it within the session, write what was learned on the issue and release the claim; do not guess a fix.
+3. **Smallest fix.** Only what removes this blocker, inside the track directories it needs. A new cross-DLL export still goes through an `[ABI]` pull request first.
+4. **A test for the contract.** Every contract the fix teaches a shim gets a synthetic conformance test that fails without the fix.
+5. **Proof.** Ten runs before and ten after. Report every run.
+6. **Pull request.** One blocker, five short parts (below). Then stop: the next "work" starts from the top of the list.
 
-A blocker nobody can explain within a day gets a second person and a thread sample or disassembly session, not more log reading.
+### Pull-request description
 
-## Run protocol
+Five parts and nothing else:
 
-A run is comparable only if it is made the same way.
-
-- **Build:** the current `main` (or `main` plus exactly one branch under test), built with `scripts/build-shims.sh`.
-- **Sandbox:** the offline runner. It refuses to start unless a probe confirms outbound network is blocked.
-- **Bottle:** one bottle per collaborator and per agent session, named for its owner. Bottles are never shared between concurrent runs.
-- **Count:** ten runs for any claim. Report every run, not the best one.
-- **Length:** long enough for the rung (5 minutes for M3).
-- **Machine:** state the chip and memory. Gates are judged on a 16 GB machine.
-
-**The run report** is produced by the launcher, not written by hand. Per run it gives:
-
-- the outcome: frames presented, clean timeout, early exit and its status, or hang;
-- the path taken: which optional start-up branches the build followed;
-- every unimplemented call reached, counted;
-- every fault inside a BetterXen module;
-- the pipelines drawn with: translated, passed through, skipped;
-- when a run stops presenting: a sample of every thread's stack.
-
-Two reports are compared by a tool, so "what changed" is a table, not a reading exercise.
-
-## Lanes
-
-Tracks A–F remain as **directory ownership** (who reviews what). Day-to-day work is organised by lanes that follow the build's needs. A lane has a lead and takes blockers in its area whatever directory they touch.
-
-| Lane | Area | Directories it usually touches |
-| --- | --- | --- |
-| **Runtime** | Game runtime services, users, saves, async and task queues, audio, input | `shims/xgameruntime/`, `shims/audio/`, `shims/gameinput/` |
-| **Memory & storage** | Virtual and physical memory, page mapping, DirectStorage, texture layout | `shims/xmem/`, `shims/xcrdapi/`, `shims/xg_xs/` |
-| **Graphics device** | D3D12 objects, descriptors, command lists, pipelines, presentation | `shims/d3d12_xs/` |
-| **Shaders** | The translator, its corpus, D3DMetal capability checks | `shader-transpiler/`, `shims/d3d12_xs/` (bridge only) |
-| **Tooling** | Runner, run report, sampler, diagnostics, CI | `launcher/`, `shims/runtime_veh/`, `scripts/` |
-
-The **driver** role rotates weekly across lanes. The driver does not fix blockers; the driver keeps the ladder issue true.
-
-Two collaborators never investigate the same blocker unless triage paired them. The ladder issue shows who holds what.
-
-## Sources of truth, in order
-
-When a fix needs to know what the console does, use the strongest source available and say which one in the pull request.
-
-| Rank | Source | Use |
-| --- | --- | --- |
-| 1 | **Authorized GDK documentation and headers** | Slot orders, structure layouts, flag values, documented behaviour. Derived facts may be committed; the files never are. |
-| 2 | **Our own compiler output for our own source** | Shader binary conventions, checked with the console compiler from the GDK. |
-| 3 | **Observation of the target build at run time** | What it calls, with what, and what it does with the answer. |
-| 4 | **Call-site analysis of the target build** (a disassembler such as Ghidra) | When run-time observation cannot explain a wait or a branch. Local only: record the contract learned, never code, addresses or names from the build. |
-| 5 | **The authorized upstream emulator's source** | A hint about what the build needs. It is not a reference for correctness: confirm with ranks 1–4 or with a run. |
-
-Collaborators may install the GDK and a disassembler for this work. The conditions in AGENTS.md §6 are unchanged.
-
-## Pull requests
-
-**One blocker per pull request.** A pull request description has five short parts and nothing else:
-
-1. **Blocker:** what the build did, in one sentence, with the run-report line.
-2. **Contract:** what the console does, and the source rank it comes from.
+1. **Blocker:** `Closes #<issue>` and one sentence on what the build did.
+2. **Contract:** what the console does, and which source says so (ranks below).
 3. **Fix:** what changed.
-4. **Test:** the conformance test added, and that it fails without the fix.
-5. **Proof:** runs before and after (for example "status-5 exits: 4/10 → 0/10").
+4. **Test:** the conformance test, and that it fails without the fix.
+5. **Proof:** before and after over ten runs (for example "status-5 exits: 4/10 → 0/10"), with the machine and the `main` commit.
 
-**Review** is by one person from another lane, within one working day. The reviewer runs the test and reads the proof.
+### Review
 
-**Deep review** (a second reviewer who re-derives the contract from the source) is required only for:
+The reviewing agent checks out the branch, runs the Section 8 commands and the new test, confirms the test fails without the fix, and reads the proof. It does not repeat the ten runs unless the proof looks wrong.
+
+**Deep review** — re-deriving the contract from its source, by an agent working for a different person than the author — is required only for:
 
 - a change under `abi/`;
 - a new or changed translator instruction class;
-- a contract taken from source rank 4 or 5;
-- anything touching security, licensing or the sandbox.
+- a contract from source rank 4 or 5;
+- anything touching the sandbox, security or licensing.
 
-**Merging.** The author does not merge their own pull request. If a pull request has waited a full working day with green checks and no reviewer, a maintainer other than the author may merge it and record why in the pull request. That replaces ad-hoc bypasses.
+**Merging.** The author's agent never merges its own person's pull request. Any other collaborator's agent merges once the pull request is approved and green. A pull request that is green and unreviewed after one working day gets the label `needs-human`.
 
-**No stacked pull requests deeper than two.** A long stack means the base should have merged already.
+**Stacks.** A pull request is based on `main`. One level of stacking is allowed when a fix truly needs an unmerged one; deeper stacks are not.
 
-## References and evidence
+## Run protocol
 
-- **Private evidence store.** Each collaborator keeps run logs, dumps, disassembly and captures outside the repository. Nothing from the build goes into git, an issue or a pull request: no bytes, no file names, no hashes, no addresses.
-- **What may be published:** counts, sizes, the shape of a call, the contract learned.
-- **Reference images.** For M4 and M7 we need to know what correct looks like. Sources, in order: a collaborator's own capture from a real console running the same content; published footage. References live in the private store. A pull request cites "matches reference screen 3", not the image.
-- **The ladder issue** is the one public place for status: the current rung, the gate's latest ten-run result, and the open blockers with owners.
+A run counts only if it is made this way. The launcher does it; agents do not hand-roll it.
 
-## Environment
+- **Build:** current `main`, or `main` plus exactly the one branch under test.
+- **Sandbox:** the offline runner, which refuses to start unless a probe confirms outbound network is blocked.
+- **Bottle:** one per agent session, created by the launcher and named for the session. Never a shared one.
+- **One game at a time per machine.** The launcher takes a machine-wide lock; a second run waits.
+- **Disk:** at least 10 GB free, checked before the run; the session's scratch bottle and build directory are removed afterwards.
+- **Count and length:** ten runs, each as long as the stage needs (five minutes for Boot).
+- **Machine:** the report states chip and memory. Gates are judged on 16 GB machines.
 
-- `bx-cli doctor` must pass before a run counts. It checks the toolchain, CrossOver, free disk space (at least 10 GB) and that the bottle is not in use.
-- Scratch Wine prefixes and build directories are removed after use; they are the main reason disks fill.
-- At most four build jobs and one GPU workload per machine (AGENTS.md §3 already says this; two concurrent game runs on one machine break it).
+**The run report** is generated, not written. Per run:
 
-## What we stop doing
+- outcome: frames presented, clean timeout, early exit with its status, or hang;
+- the start-up path taken;
+- every unimplemented call reached, counted;
+- every fault inside a BetterXen module;
+- pipelines drawn with: translated, passed through, skipped;
+- on a stall: every thread's stack.
 
-- Opening issues for subsystems the build has not asked for.
-- Claiming a milestone from synthetic tests alone.
-- Reporting a single good run.
-- Returning success from a call we do not implement.
-- Writing long pull-request descriptions and research documents about work not yet done.
-- Running two investigations of the same symptom in parallel sessions.
+It ends with a ten-run summary and a list of **signatures**, the strings blocker issues are titled with.
 
-## The first two weeks
+## Sources of truth
 
-In order. Each item names the rung it serves.
+When a fix needs to know what the console does, use the strongest source available and name its rank in the pull request.
 
-| # | Action | Lane | Serves |
-| --- | --- | --- | --- |
-| 1 | Move the offline runner, the per-run report and the thread sampler into the repository; add the ten-run summary and the report diff | Tooling | Every later step |
-| 2 | Land the `CLZERO` loop fix with a conformance test | Tooling | M3 |
-| 3 | Land the missing runtime calls, one pull request per interface, each with a test | Runtime | M3 |
-| 4 | Make the serialized-pipeline calls fail and log; narrow null-render mode to draws, not creation results | Graphics device | M3, M4 |
-| 5 | Replace the storage-fault retry with an atomic remap in `xmem`; keep the retry until then | Memory & storage | M3 |
-| 6 | Capture the unexplained status-1 exit with the run report's exit record | Tooling | M3 |
-| 7 | Run the M3 gate: ten runs, five minutes each | Driver | M3 exit |
-| 8 | D3DMetal capability checks, one synthetic test each | Shaders | M4 back-end gate |
-| 9 | Vendor the upstream translator with its provenance entries; amend ADR 0008 | Shaders | M4 |
-| 10 | Translate and draw with the clear pipeline and the display-mapping compute shader | Shaders, Graphics device | M4 |
-| 11 | Find what the build waits for after sign-in (thread sample first, call-site analysis if needed) | Runtime | M4, M5 |
-| 12 | Agree the reference images for the first screens | Driver | M4 reference gate |
+| Rank | Source | Notes |
+| --- | --- | --- |
+| 1 | Authorized GDK documentation and headers | Derived facts may be committed. The files never are. |
+| 2 | Our own compiler output for our own source | Built with the console compiler from the GDK. |
+| 3 | Run-time observation of the target build | What it calls, with what, and what it does with the answer. |
+| 4 | Call-site analysis of the target build (a disassembler such as Ghidra) | When observation cannot explain a wait or a branch. Local only. |
+| 5 | The authorized upstream emulator's source | A hint about what the build needs, not a reference for correctness. Confirm with ranks 1–4 or with runs. |
 
-Items 1–6 can run in parallel across lanes. Items 8 and 9 start as soon as someone in the Shaders lane is free; they do not wait for M3.
+Collaborators may install the GDK and a disassembler for this. AGENTS.md §6 is unchanged: nothing from the build enters git, issues or pull requests — no bytes, file names, hashes, addresses or decompiled code.
 
-## Rule changes this needs
+## Evidence and references
 
-These are proposals for maintainers. Until they are accepted, AGENTS.md stands as written.
+- **Private evidence store.** Run logs, dumps, disassembly and captures go in a folder outside the repository on the collaborator's machine. Issues and pull requests carry counts, sizes, call shapes and the contract learned.
+- **Reference images** (needed from the Picture stage on): a collaborator's own capture from a real console running the same content, or published footage. They live in the private store; a pull request says "matches reference screen 3".
 
-| Where | Change |
-| --- | --- |
-| AGENTS.md §0 | Task selection for M3 onward: the ladder issue's open blockers come before backlog issues. |
-| AGENTS.md §2 | Add lanes beside tracks: a lane fix may touch another track's directory with that track's reviewer. |
-| AGENTS.md §5 | "No silent fallbacks" also covers returning success for an unimplemented call. Independent re-derivation becomes the deep-review list above; other changes need one cross-lane review. |
-| AGENTS.md §6 | Name the source ranks; allow call-site analysis tools explicitly under the existing conditions. |
-| AGENTS.md §7 | Add the one-working-day merge rule; cap stacks at two. |
-| AGENTS.md §8 | Add the ten-run target-build check for changes that claim a ladder effect; keep the existing commands. |
-| AGENTS.md §9 | One bottle per session; check free disk space before runs. |
-| `docs/roadmap.md` | Replaced by the game ladder (same pull request). |
+## What people do
+
+People are needed for exactly four things, each marked `needs-human`:
+
+1. confirming a stage change after a gate passes;
+2. deciding a decision gate (for example the graphics back end);
+3. licence, provenance and legal questions;
+4. changing these rules.
+
+Everything else is the queue.
+
+## Starting the queue
+
+The queue starts with what the first target-build runs already found. Each line becomes a blocker issue or a tooling issue when this proposal is accepted.
+
+| Stage | Signature or task | Track |
+| --- | --- | --- |
+| Boot | Run tooling in the repository: offline runner, per-run report with signatures, ten-run summary, thread sampler, machine-wide run lock, per-session bottle | A |
+| Boot | `stall: presenting thread in trapped CLZERO loop` | A |
+| Boot | `unimplemented IXUser slot 3` (handle duplication) | E |
+| Boot | `unimplemented IXGameRuntimeCore slots 6, 13, 14, 15` (async run; task-queue composite, port, duplicate) | E |
+| Boot | `unimplemented IXGameSaveImpl slot 13` (container info; and slot 15) | E |
+| Boot | `fault in XCRDAPI.dll (write, unmapped)` — page remapping is not atomic | B |
+| Boot | `serialized-pipeline calls succeed with a null pipeline` — they must fail and be logged | C |
+| Boot | `exit status 1, nothing logged` (1 run in 5) | A |
+| Picture | D3DMetal capability checks: direct heap indexing, 64-lane compute through the translator, 64-bit atomics, mesh and amplification shaders | D, F |
+| Picture | Vendor the upstream translator with provenance entries; amend ADR 0008 | D |
+| Picture | Translator behind `bx_shader_bridge.dll`; host pipelines created on first use | C, D |
+| Picture | `placed texture contents not uploaded` | C |
+| Picture | `build waits after sign-in with nothing unimplemented` — needs evidence | E |
+| Picture | Reference images for the first screens | `needs-human` |
+
+Fixes for several Boot lines exist on a local experiment branch; they still go through the queue, one pull request each, with tests and ten-run proof.

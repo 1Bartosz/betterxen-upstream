@@ -135,6 +135,31 @@ Collaborators may install the GDK and a disassembler for this. AGENTS.md §6 is 
 - **Private evidence store.** Run logs, dumps, disassembly and captures go in a folder outside the repository on the collaborator's machine. Issues and pull requests carry counts, sizes, call shapes and the contract learned.
 - **Reference images** (needed from the Picture stage on): a collaborator's own capture from a real console running the same content, or published footage. They live in the private store; a pull request says "matches reference screen 3".
 
+## Finding blockers once the game runs
+
+From the Menus stage on, the build no longer stops by itself at the next missing piece: someone has to take it somewhere. Agents are poor players, so the method does not depend on an agent holding a controller. BetterXen owns both ends of the build's contact with the machine — input (`GameInput`) and graphics (`d3d12_xs`) — and records and replays both.
+
+**1. People play; the launcher records.** A play session with recording on saves the input stream with timestamps and the save files it started from. A hotkey marks a moment ("texture wrong here", "audio cut out"). A crash or hang needs no mark: the run report has it.
+
+**2. Agents replay routes.** A route is a starting save plus a short recorded input stream (about two minutes: load, walk somewhere, enter a vehicle). An agent replays it through the input shim and compares the run with the last good one. Replays drift, because the build is not deterministic, so routes stay short and start from a save. Each route is a regression test, run ten times like any gate.
+
+**3. Frame capture and offline replay.** The graphics layer records every call the build makes for one frame, with the data it referenced. The frame is then redrawn without the build running, in seconds and identically every time. An agent fixing a picture bug replays that frame after each change instead of booting and travelling to the spot again.
+
+**How a problem is recognised,** from most to least reliable without a person:
+
+| Signal | Catches | Needs a person |
+| --- | --- | --- |
+| Crash, hang, early exit | Stability | No |
+| Run-report counters: skipped draws, stubbed shader instructions, unimplemented calls, failed storage requests | Missing pieces, even when the picture looks plausible | No |
+| Frame compared with the last good capture of the same route | Regressions | No |
+| Frame compared with a console reference image | Wrong rendering | To supply the reference |
+| An agent looking at a capture | Obvious breakage: black screen, missing geometry, garbage textures | No; subtle errors are missed |
+| A person's mark during play | Feel, audio sync, input lag, anything that "looks off" | Yes |
+
+Findings enter the queue as blocker issues with signatures of the same kind: `route 7: crash at 1:40 (3/10)`, `capture 12: 340 draws skipped`, `capture 12: differs from reference in the sky`. The order of work does not change.
+
+Whether the game is good to play is a question only people answer. Their time goes into playing and marking, never into reproducing or bisecting.
+
 ## What people do
 
 People are needed for exactly four things, each marked `needs-human`:
@@ -166,5 +191,8 @@ The queue starts with what the first target-build runs already found. Each line 
 | Picture | `placed texture contents not uploaded` | C |
 | Picture | `build waits after sign-in with nothing unimplemented` — needs evidence | E |
 | Picture | Reference images for the first screens | `needs-human` |
+| Menus | Input record and replay in the `GameInput` shim; routes as ten-run regression tests | E, A |
+| Menus | Play-session recording in the launcher: input stream, starting saves, mark hotkey | A |
+| Fidelity | Frame capture in `d3d12_xs` and an offline frame replayer | C |
 
 Fixes for several Boot lines exist on a local experiment branch; they still go through the queue, one pull request each, with tests and ten-run proof.

@@ -742,8 +742,6 @@ BX_HR(gs_quota_result, "IXGameSaveImpl", 9, "XGameSaveGetRemainingQuotaResult")
 BX_HR(gs_delete, "IXGameSaveImpl", 10, "XGameSaveDeleteContainer")
 BX_HR(gs_delete_async, "IXGameSaveImpl", 11, "XGameSaveDeleteContainerAsync")
 BX_HR(gs_delete_result, "IXGameSaveImpl", 12, "XGameSaveDeleteContainerResult")
-BX_HR(gs_container_info, "IXGameSaveImpl", 13, "XGameSaveGetContainerInfo")
-BX_HR(gs_enum_by_name, "IXGameSaveImpl", 15, "XGameSaveEnumerateContainerInfoByName")
 BX_HR(gs_enum_blobs, "IXGameSaveImpl", 18, "XGameSaveEnumerateBlobInfo")
 BX_HR(gs_enum_blobs_by_name, "IXGameSaveImpl", 19, "XGameSaveEnumerateBlobInfoByName")
 BX_HR(gs_blob_delete, "IXGameSaveImpl", 26, "XGameSaveSubmitBlobDelete")
@@ -789,9 +787,9 @@ const std::array<const void*, 33> kGameSaveVtbl = [] {
     v[10] = reinterpret_cast<const void*>(&gs_delete);
     v[11] = reinterpret_cast<const void*>(&gs_delete_async);
     v[12] = reinterpret_cast<const void*>(&gs_delete_result);
-    v[13] = reinterpret_cast<const void*>(&gs_container_info);
+    v[13] = reinterpret_cast<const void*>(&get_container_info);
     v[14] = reinterpret_cast<const void*>(&enumerate_container_info);
-    v[15] = reinterpret_cast<const void*>(&gs_enum_by_name);
+    v[15] = reinterpret_cast<const void*>(&enumerate_container_info_by_name);
     v[16] = reinterpret_cast<const void*>(&create_container);
     v[17] = reinterpret_cast<const void*>(&close_container);
     v[18] = reinterpret_cast<const void*>(&gs_enum_blobs);

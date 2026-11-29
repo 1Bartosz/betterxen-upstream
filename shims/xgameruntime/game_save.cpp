@@ -841,7 +841,55 @@ HRESULT WINAPI read_blob_data_result(void*, void* async, size_t size, void* blob
     });
 }
 
-HRESULT WINAPI enumerate_container_info(void*, void* provider, void* context, GameSaveContainerInfoCallback callback) {
+HRESULT WINAPI get_container_info(void*, void* provider, const char* container_name, void* context,
+                                  GameSaveContainerInfoCallback callback) {
+    if (!callback) return E_INVALIDARG;
+    const auto typed = reinterpret_cast<ContainerInfoCallback>(callback);
+    const auto generation = active_runtime_generation();
+    ContainerData data;
+    bool exists = false;
+    try {
+        std::wstring dir;
+        {
+            std::lock_guard lock(handle_mutex);
+            const auto* open = find_provider(provider, generation);
+            if (!open) return stale_handle_error(generation);
+            if (!valid_container_name(container_name)) return kInvalidContainerName;
+            dir = open->dir;
+        }
+        const std::string name(container_name);
+        DirectoryLock lock(dir);
+        if (FAILED(lock.status())) return lock.status();
+        const auto path = container_file(dir, name);
+        std::vector<uint8_t> bytes;
+        const auto hr = read_file(path, bytes, exists);
+        if (FAILED(hr)) return hr;
+        if (exists) {
+            if (!parse(bytes, data, false)) {
+                log_bad_file("corrupt_container", path);
+                return kFileCorrupt;
+            }
+            if (data.name != name) {
+                log_bad_file("container_id_collision", path);
+                return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    // Inference (source rank 3, #667): when the named container does not exist, succeed without
+    // invoking the callback.
+    if (!exists) return S_OK;
+    // No lock is held here, so the callback may call back into XGameSave.
+    const ContainerInfo info{data.name.c_str(), data.display_name.c_str(),
+                             static_cast<uint32_t>(data.blobs.size()), data.total_size,
+                             static_cast<time_t>(data.last_modified), false};
+    (void)typed(&info, context);
+    return S_OK;
+}
+
+HRESULT WINAPI enumerate_container_info_by_name(void*, void* provider, const char* prefix, void* context,
+                                                GameSaveContainerInfoCallback callback) {
     if (!callback) return E_INVALIDARG;
     const auto typed = reinterpret_cast<ContainerInfoCallback>(callback);
     const auto generation = active_runtime_generation();
@@ -854,10 +902,14 @@ HRESULT WINAPI enumerate_container_info(void*, void* provider, void* context, Ga
             if (!open) return stale_handle_error(generation);
             dir = open->dir;
         }
+        const std::string filter = prefix ? std::string(prefix) : std::string();
         DirectoryLock lock(dir);
         if (FAILED(lock.status())) return lock.status();
         const auto hr = list_containers(dir, list);
         if (FAILED(hr)) return hr;
+        if (!filter.empty()) {
+            std::erase_if(list, [&](const ContainerData& item) { return !item.name.starts_with(filter); });
+        }
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
     }
@@ -870,6 +922,10 @@ HRESULT WINAPI enumerate_container_info(void*, void* provider, void* context, Ga
         if (!typed(&info, context)) break;
     }
     return S_OK;
+}
+
+HRESULT WINAPI enumerate_container_info(void*, void* provider, void* context, GameSaveContainerInfoCallback callback) {
+    return enumerate_container_info_by_name(nullptr, provider, nullptr, context, callback);
 }
 
 // Synchronous public slots. Each one runs the async operation above on the process task

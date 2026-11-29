@@ -568,6 +568,79 @@ void check_public_dispatch(void* user, void* synthetic_save, void* synthetic_pac
     CHECK(listing.seen[0].blob_count == 1 && listing.seen[0].total_size == sizeof(payload));
     CHECK(!listing.seen[0].needs_sync && listing.seen[0].modified >= started);
 
+    // IXGameSaveImpl slots 13 (XGameSaveGetContainerInfo) and 15 (XGameSaveEnumerateContainerInfoByName) (#667).
+    {
+        using GetContainerInfoFn = HRESULT(WINAPI*)(void*, void*, const char*, void*, InfoCallback);
+        using EnumerateByNameFn = HRESULT(WINAPI*)(void*, void*, const char*, void*, InfoCallback);
+        const auto get_info = slot<GetContainerInfoFn>(save, kGsGetContainerInfo);
+        const auto enum_by_name = slot<EnumerateByNameFn>(save, kGsEnumerateByName);
+
+        Listing single;
+        CHECK(get_info(save, provider, kContainer, &single, collect) == S_OK);
+        CHECK(single.seen.size() == 1);
+        CHECK(single.seen[0].name == kContainer && single.seen[0].display_name == kDisplay);
+        CHECK(single.seen[0].blob_count == 1 && single.seen[0].total_size == sizeof(payload));
+        CHECK(!single.seen[0].needs_sync && single.seen[0].modified >= started);
+
+        // Missing container succeeds without invoking the callback (source rank 3 inference).
+        Listing missing;
+        CHECK(get_info(save, provider, "no_such_container", &missing, collect) == S_OK);
+        CHECK(missing.seen.empty());
+
+        // Validation errors on slot 13.
+        CHECK(get_info(save, provider, kContainer, &missing, nullptr) == E_INVALIDARG);
+        CHECK(get_info(save, provider, nullptr, &missing, collect) == kInvalidContainerName);
+        CHECK(get_info(save, provider, "", &missing, collect) == kInvalidContainerName);
+        CHECK(get_info(save, provider, "../bad", &missing, collect) == kInvalidContainerName);
+        CHECK(get_info(save, nullptr, kContainer, &missing, collect) == kInvalidHandle);
+
+        // Add two more containers so prefix filtering and sorting are exercised on slot 15.
+        auto write_extra = [&](const char* cname, const char* dname) {
+            void* c = nullptr;
+            CHECK(slot<CreateContainerFn>(save, kGsCreateContainer)(save, provider, cname, &c) == S_OK && c);
+            void* u = nullptr;
+            CHECK(slot<CreateUpdateFn>(save, kGsCreateUpdate)(save, c, dname, &u) == S_OK && u);
+            CHECK(slot<BlobWriteFn>(save, kGsBlobWrite)(save, u, kBlob, payload, sizeof(payload)) == S_OK);
+            CHECK(slot<SubmitFn>(save, kGsSubmit)(save, u) == S_OK);
+            slot<CloseFn>(save, kGsCloseUpdate)(save, u);
+            slot<CloseFn>(save, kGsCloseContainer)(save, c);
+        };
+        write_extra("pub_slot_2", "Round 2");
+        write_extra("other_slot", "Other");
+
+        Listing pub_only;
+        CHECK(enum_by_name(save, provider, "pub_slot", &pub_only, collect) == S_OK);
+        CHECK(pub_only.seen.size() == 2);
+        CHECK(pub_only.seen[0].name == "pub_slot" && pub_only.seen[1].name == "pub_slot_2");
+
+        Listing other_only;
+        CHECK(enum_by_name(save, provider, "other_", &other_only, collect) == S_OK);
+        CHECK(other_only.seen.size() == 1 && other_only.seen[0].name == "other_slot");
+
+        Listing none;
+        CHECK(enum_by_name(save, provider, "nomatch_", &none, collect) == S_OK);
+        CHECK(none.seen.empty());
+
+        Listing all_null;
+        CHECK(enum_by_name(save, provider, nullptr, &all_null, collect) == S_OK);
+        CHECK(all_null.seen.size() == 3);
+        CHECK(all_null.seen[0].name == "other_slot" && all_null.seen[1].name == "pub_slot" &&
+              all_null.seen[2].name == "pub_slot_2");
+
+        Listing all_empty;
+        CHECK(enum_by_name(save, provider, "", &all_empty, collect) == S_OK);
+        CHECK(all_empty.seen.size() == 3);
+
+        Listing stopped;
+        stopped.stop_after = 1;
+        CHECK(enum_by_name(save, provider, "pub_slot", &stopped, collect) == S_OK);
+        CHECK(stopped.seen.size() == 1 && stopped.seen[0].name == "pub_slot");
+
+        // Validation errors on slot 15.
+        CHECK(enum_by_name(save, provider, "pub_slot", &none, nullptr) == E_INVALIDARG);
+        CHECK(enum_by_name(save, nullptr, "pub_slot", &none, collect) == kInvalidHandle);
+    }
+
     slot<CloseFn>(save, kGsCloseUpdate)(save, update);
     slot<CloseFn>(save, kGsCloseContainer)(save, container);
     slot<CloseFn>(save, kGsCloseProvider)(save, provider);

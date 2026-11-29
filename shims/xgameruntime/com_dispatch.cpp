@@ -45,8 +45,6 @@ void WINAPI XAsyncCancel(void*);
 HRESULT WINAPI XUserAddAsync(uint32_t, void*);
 HRESULT WINAPI XUserAddResult(void*, void**);
 void WINAPI XUserCloseHandle(void*);
-HRESULT WINAPI bx_xuser_duplicate_handle(void*, void**);
-bool WINAPI bx_xuser_is_handle(void*);
 HRESULT WINAPI XUserGetId(void*, uint64_t*);
 HRESULT WINAPI XUserGetGamertag(void*, uint32_t, size_t, char*, size_t*);
 HRESULT WINAPI XUserGetTokenAndSignatureAsync(void*, uint32_t, const char*, const char*, size_t, const void*, size_t,
@@ -435,16 +433,8 @@ std::unordered_set<uint64_t> user_event_tokens;
 void WINAPI user_close_handle(void*, void* h) {
     XUserCloseHandle(h);
 }
-HRESULT WINAPI user_duplicate_handle(void*, void* user, void** out) {
-    const HRESULT hr = bx_xuser_duplicate_handle(user, out);
-    bx_log_emit(SUCCEEDED(hr) ? BX_LOG_INFO : BX_LOG_WARN, "xgameruntime", "XUserDuplicateHandle",
-                SUCCEEDED(hr) ? "duplicate handle for the offline user" : "invalid user handle");
-    return hr;
-}
 int32_t WINAPI user_compare(void*, void* u1, void* u2) {
     if (u1 == u2) return 0;
-    // One offline user: every valid handle (duplicates included) names the same user.
-    if (bx_xuser_is_handle(u1) && bx_xuser_is_handle(u2)) return 0;
     return reinterpret_cast<uintptr_t>(u1) < reinterpret_cast<uintptr_t>(u2) ? -1 : 1;
 }
 HRESULT WINAPI user_get_max_users(void*, uint32_t* max_users) {
@@ -527,7 +517,6 @@ HRESULT WINAPI user_get_gamertag(void*, void* user, uint32_t comp, size_t sz, ch
 
 const std::array<const void*, 64> kUserVtbl = [] {
     auto v = make_default_vtbl<64>();
-    v[3] = reinterpret_cast<const void*>(&user_duplicate_handle);
     v[4] = reinterpret_cast<const void*>(&user_close_handle);
     v[5] = reinterpret_cast<const void*>(&user_compare);
     v[6] = reinterpret_cast<const void*>(&user_get_max_users);

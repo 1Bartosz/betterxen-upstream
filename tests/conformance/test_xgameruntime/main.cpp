@@ -802,6 +802,46 @@ int main() {
         CHECK(unreg_ev(com_user, ev_tok, false));
         CHECK(!unreg_ev(com_user, ev_tok, false));
 
+        // XUserDuplicateHandle, XUserCloseHandle and XUserCompare through IXUser slots 3, 4 and 5
+        // (#680). Slot numbers follow the public XUser.h declaration order; the expected behaviour
+        // is the documented one: a duplicate is a separate handle to the same user, each handle
+        // is closed on its own, and XUserCompare returns 0 for two handles of one user.
+        {
+            auto dup = reinterpret_cast<HRESULT(WINAPI*)(void*, void*, void**)>(user_vtbl[3]);
+            auto close = reinterpret_cast<void(WINAPI*)(void*, void*)>(user_vtbl[4]);
+            auto compare = reinterpret_cast<int32_t(WINAPI*)(void*, void*, void*)>(user_vtbl[5]);
+            auto get_id = reinterpret_cast<HRESULT(WINAPI*)(void*, void*, uint64_t*)>(user_vtbl[11]);
+            Async add{nullptr, nullptr, nullptr, {}};
+            CHECK(XUserAddAsync(1, &add) == S_OK);
+            CHECK(XAsyncGetStatus(&add, true) == S_OK);
+            void* original = nullptr;
+            CHECK(XUserAddResult(&add, &original) == S_OK && original);
+
+            void* copy = nullptr;
+            CHECK(dup(com_user, original, &copy) == S_OK && copy && copy != original);
+            CHECK(compare(com_user, original, copy) == 0 && compare(com_user, copy, original) == 0);
+            uint64_t copy_id = 0;
+            CHECK(get_id(com_user, copy, &copy_id) == S_OK && copy_id == 0x0009000000000001ULL);
+
+            // Closing the original leaves the duplicate valid, and the other way round.
+            close(com_user, original);
+            uint64_t gone = 0;
+            CHECK(FAILED(XUserGetId(original, &gone)));
+            CHECK(get_id(com_user, copy, &copy_id) == S_OK);
+            void* second = nullptr;
+            CHECK(dup(com_user, copy, &second) == S_OK && second && second != copy);
+            close(com_user, copy);
+            CHECK(FAILED(XUserGetId(copy, &gone)));
+            CHECK(XUserGetId(second, &gone) == S_OK);
+
+            // A closed or unknown handle is refused and the out pointer is cleared.
+            void* refused = reinterpret_cast<void*>(uintptr_t{0x1234});
+            CHECK(FAILED(dup(com_user, copy, &refused)) && refused == nullptr);
+            CHECK(dup(com_user, second, nullptr) == E_POINTER);
+            CHECK(compare(com_user, second, copy) != 0);
+            close(com_user, second);
+        }
+
         check_delayed_callback(query_api);
     }
 

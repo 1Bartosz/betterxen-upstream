@@ -63,6 +63,7 @@ fn usage_text() -> &'static str {
        bx-cli doctor                         Inspect Apple Silicon host, Rosetta 2, CrossOver & mingw-w64\n\
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
+       bx-cli preflight                      Check everything work needs: host, CrossOver, the target build (BX_TARGET_EXE), the GDK (BX_GDK_ROOT), disk space. Fails if anything is missing\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
        bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend d3dmetal|dxmt|dxvk|wined3d (needs --bottle)]\n\
        (shims default to build-shims/bin; a timeout or signal stops the whole bottle or prefix)\n"
@@ -134,6 +135,184 @@ fn cmd_doctor() -> ExitCode {
             .unwrap_or("missing (brew install mingw-w64)")
     );
     ExitCode::SUCCESS
+}
+
+/// One preflight requirement: its name and what was found, or why it is not met.
+type Requirement = (&'static str, Result<String, String>);
+
+/// The GDK header BetterXen's Xbox-layout tables are generated from. Finding it under
+/// `BX_GDK_ROOT` is the evidence that the GDK is really there. The walk is bounded so a wrong
+/// root (a home directory, say) cannot make preflight crawl a disk.
+const GDK_MARKER: &str = "d3d12_xs.h";
+
+fn find_gdk_marker(root: &Path) -> Option<PathBuf> {
+    const MAX_DEPTH: usize = 8;
+    const MAX_ENTRIES: usize = 200_000;
+    let mut seen = 0usize;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return None;
+            }
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() && entry.file_name() == GDK_MARKER {
+                return Some(path);
+            }
+            if kind.is_dir() && depth < MAX_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+/// The target build: `BX_TARGET_EXE` must name a readable PE file.
+fn check_target_exe(value: Option<&str>) -> Result<String, String> {
+    let path = value
+        .filter(|v| !v.is_empty())
+        .ok_or("BX_TARGET_EXE is not set; set it to the target build's executable")?;
+    let mut magic = [0u8; 2];
+    let read = fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic));
+    match read {
+        Ok(()) if &magic == b"MZ" => Ok("present".to_owned()),
+        Ok(()) => Err("BX_TARGET_EXE does not name a Windows executable".to_owned()),
+        Err(e) => Err(format!("BX_TARGET_EXE cannot be read: {e}")),
+    }
+}
+
+/// The GDK: `BX_GDK_ROOT` must be a folder that contains the GDK's `d3d12_xs.h`.
+fn check_gdk_root(value: Option<&str>) -> Result<String, String> {
+    let root = value
+        .filter(|v| !v.is_empty())
+        .ok_or("BX_GDK_ROOT is not set; set it to the folder that holds the GDK")?;
+    let root = Path::new(root);
+    if !root.is_dir() {
+        return Err("BX_GDK_ROOT is not a folder".to_owned());
+    }
+    match find_gdk_marker(root) {
+        Some(_) => Ok(format!("present ({GDK_MARKER} found)")),
+        None => Err(format!(
+            "no {GDK_MARKER} under BX_GDK_ROOT: that folder does not hold the GDK"
+        )),
+    }
+}
+
+/// Free space on the volume holding `path`, in GiB.
+fn free_gib(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a zeroed out-parameter
+    // that statvfs fills on success.
+    let stat = unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(c_path.as_ptr(), &raw mut stat) == 0).then_some(stat)
+    }?;
+    Some(u64::from(stat.f_bavail).saturating_mul(stat.f_frsize) / (1 << 30))
+}
+
+const MIN_FREE_GIB: u64 = 10;
+
+fn render_preflight(requirements: &[Requirement]) -> (String, bool) {
+    let mut out = String::from("=== BetterXen Preflight ===\n");
+    let mut ready = true;
+    for (name, result) in requirements {
+        match result {
+            Ok(found) => {
+                let _ = writeln!(out, "ok       {name:<22}: {found}");
+            }
+            Err(why) => {
+                ready = false;
+                let _ = writeln!(out, "MISSING  {name:<22}: {why}");
+            }
+        }
+    }
+    out.push_str(if ready {
+        "Ready to work.\n"
+    } else {
+        "Not ready. Do not start work: tell the person you work for what is missing (AGENTS.md section 0).\n"
+    });
+    (out, ready)
+}
+
+/// `bx-cli preflight`: everything AGENTS.md section 0 requires before any work. Unlike `doctor`,
+/// which only reports, this fails when something is missing.
+fn cmd_preflight() -> ExitCode {
+    let arch = run_capture("uname", &["-m"]).unwrap_or_default();
+    let crossover = run_capture(
+        "defaults",
+        &[
+            "read",
+            "/Applications/CrossOver.app/Contents/Info.plist",
+            "CFBundleShortVersionString",
+        ],
+    );
+    let d3dmetal = Path::new(
+        "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk/external/D3DMetal.framework",
+    )
+    .exists();
+    let mingw = run_capture("which", &["x86_64-w64-mingw32-g++"]);
+    let free = env::current_dir().ok().and_then(|dir| free_gib(&dir));
+    let requirements: Vec<Requirement> = vec![
+        (
+            "Apple Silicon host",
+            if arch == "arm64" {
+                Ok(arch)
+            } else {
+                Err(format!("this host is '{arch}', not arm64"))
+            },
+        ),
+        (
+            "CrossOver",
+            crossover.ok_or_else(|| "not installed".to_owned()),
+        ),
+        (
+            "D3DMetal",
+            if d3dmetal {
+                Ok("present".to_owned())
+            } else {
+                Err("not found in CrossOver".to_owned())
+            },
+        ),
+        (
+            "mingw-w64 g++",
+            mingw
+                .map(|_| "present".to_owned())
+                .ok_or_else(|| "missing (brew install mingw-w64)".to_owned()),
+        ),
+        (
+            "Target build",
+            check_target_exe(env::var("BX_TARGET_EXE").ok().as_deref()),
+        ),
+        (
+            "GDK",
+            check_gdk_root(env::var("BX_GDK_ROOT").ok().as_deref()),
+        ),
+        (
+            "Free disk space",
+            match free {
+                Some(gib) if gib >= MIN_FREE_GIB => Ok(format!("{gib} GiB")),
+                Some(gib) => Err(format!(
+                    "{gib} GiB free; at least {MIN_FREE_GIB} GiB is needed"
+                )),
+                None => Err("could not be measured".to_owned()),
+            },
+        ),
+    ];
+    let (text, ready) = render_preflight(&requirements);
+    print!("{text}");
+    if ready {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn cmd_probe(path: &str) -> ExitCode {
@@ -1191,7 +1370,9 @@ impl<'a> Dispatch<'a> {
         };
         match sub.as_str() {
             "--help" | "-h" | "help" => Dispatch::Help,
-            "doctor" | "probe" | "shader" | "trace" | "run" => Dispatch::Sub(sub.as_str()),
+            "doctor" | "preflight" | "probe" | "shader" | "trace" | "run" => {
+                Dispatch::Sub(sub.as_str())
+            }
             _ => Dispatch::Unknown(sub.as_str()),
         }
     }
@@ -1220,6 +1401,7 @@ fn main() -> ExitCode {
         Dispatch::NoArgs | Dispatch::Unknown(_) => ExitCode::FAILURE,
         Dispatch::Sub(sub) => match sub {
             "doctor" => cmd_doctor(),
+            "preflight" => cmd_preflight(),
             "probe" if args.len() >= 2 => cmd_probe(&args[1]),
             "shader" if args.len() >= 2 => cmd_shader(&args[1]),
             "trace" if args.len() >= 2 => cmd_trace(&args[1]),
@@ -1939,13 +2121,73 @@ sub setup_bottle_wineprefix {
         );
         assert!(bogus.is_usage_error(), "an unknown subcommand is an error");
 
-        for real in ["doctor", "probe", "shader", "trace", "run"] {
+        for real in ["doctor", "preflight", "probe", "shader", "trace", "run"] {
             let argv = args(&[real]);
             let dispatch = Dispatch::classify(&argv);
             assert_eq!(dispatch, Dispatch::Sub(real), "{real} is a real subcommand");
             assert!(!dispatch.usage_on_stdout(), "{real} prints no usage");
             assert!(!dispatch.is_usage_error(), "{real} is not a usage error");
         }
+    }
+
+    /// Preflight: the target build and the GDK are required, and a missing one is named.
+    #[test]
+    fn preflight_requires_the_target_build_and_the_gdk() {
+        let dir = env::temp_dir().join(format!("bx-preflight-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a/b/include")).unwrap();
+
+        // Target build: unset, missing, not a PE, a PE.
+        assert!(check_target_exe(None).unwrap_err().contains("not set"));
+        assert!(check_target_exe(Some("")).unwrap_err().contains("not set"));
+        let missing = dir.join("none.exe");
+        assert!(
+            check_target_exe(missing.to_str())
+                .unwrap_err()
+                .contains("cannot be read")
+        );
+        let text = dir.join("text.exe");
+        fs::write(&text, b"not a program").unwrap();
+        assert!(
+            check_target_exe(text.to_str())
+                .unwrap_err()
+                .contains("not name a Windows executable")
+        );
+        let pe = dir.join("title.exe");
+        fs::write(&pe, b"MZ\x90\x00").unwrap();
+        assert_eq!(check_target_exe(pe.to_str()), Ok("present".to_owned()));
+
+        // GDK: unset, not a folder, a folder without the header, a folder with it nested.
+        assert!(check_gdk_root(None).unwrap_err().contains("not set"));
+        assert!(
+            check_gdk_root(pe.to_str())
+                .unwrap_err()
+                .contains("not a folder")
+        );
+        assert!(
+            check_gdk_root(dir.to_str())
+                .unwrap_err()
+                .contains("does not hold the GDK")
+        );
+        fs::write(dir.join("a/b/include").join(GDK_MARKER), b"// header").unwrap();
+        assert!(check_gdk_root(dir.to_str()).unwrap().contains("found"));
+
+        // One missing requirement makes the whole preflight not ready, and says so.
+        let (text, ready) = render_preflight(&[
+            ("Target build", Ok("present".to_owned())),
+            ("GDK", Err("BX_GDK_ROOT is not set".to_owned())),
+        ]);
+        assert!(!ready);
+        assert!(text.contains("MISSING  GDK"), "{text}");
+        assert!(text.contains("Do not start work"), "{text}");
+        let (text, ready) = render_preflight(&[("Target build", Ok("present".to_owned()))]);
+        assert!(ready && text.contains("Ready to work."), "{text}");
+
+        assert!(
+            free_gib(&dir).is_some(),
+            "free space is measurable for an existing folder"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The usage text must name every subcommand, so the classifier above is
@@ -1957,7 +2199,7 @@ sub setup_bottle_wineprefix {
             text.contains("BetterXen Hybrid CLI"),
             "usage carries the banner"
         );
-        for sub in ["doctor", "probe", "shader", "trace", "run"] {
+        for sub in ["doctor", "preflight", "probe", "shader", "trace", "run"] {
             assert!(text.contains(sub), "usage documents {sub}");
         }
     }

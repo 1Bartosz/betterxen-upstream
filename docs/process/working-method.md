@@ -1,10 +1,21 @@
-# Working Method: the Blocker Queue
+# Working Method: Run, Fix, Pull Request
 
 **Status: in effect since 2026-11-29** (#662), together with [AGENTS.md §0](../../AGENTS.md). The pinned ladder issue is #663.
 
-BetterXen is built by collaborators who each have the project-authorized target build and who work by pointing a coding agent at this repository and saying **"work"**. This document is written for that. It answers one question for an agent that has just been told to work: *what is the single most useful thing to do now, and how do I do it without colliding with the other agents?*
+BetterXen is built by collaborators who each have the project-authorized target build and the GDK, and who work by pointing a coding agent at this repository and saying **"work"**. This document answers one question for an agent that has just been told to work: *what is the single most useful thing to do now, and how do I do it without colliding with the other agents?*
 
-There are no meetings, no rotating roles and no plan to interpret. The state of the project is in GitHub; the rules are here and in AGENTS.md.
+The short answer: run the build, fix the first thing it stops on, and open a pull request. The pull request is the unit of work. There are no meetings, no rotating roles and no backlog to interpret.
+
+## What you must have
+
+No agent works without all of these. `bx-cli preflight` checks them and fails if one is missing:
+
+- an Apple Silicon Mac with CrossOver, D3DMetal and `mingw-w64`;
+- **the project-authorized target build** (`BX_TARGET_EXE`);
+- **the GDK**, headers and compilers, under the project's authorization (`BX_GDK_ROOT`);
+- at least 10 GiB of free disk space.
+
+Work here is found by running the build and checked against the GDK. Without them an agent can only guess, and a guess that looks like a fix costs a reviewer more than it saves. An agent whose preflight fails tells its person what is missing and stops; it does not write fixes, tests or reviews "for someone else to verify".
 
 ## Why this shape
 
@@ -24,49 +35,58 @@ The [roadmap](../roadmap.md) is a ladder of stages the target build reaches: **B
 
 ## Where the state lives
 
-| What | Where | Who writes it |
-| --- | --- | --- |
-| The current stage and its latest gate result | The pinned **ladder issue** (label `ladder`) | Any agent that runs the gate check |
-| Everything the build is known to stop on | One **blocker issue** each (label `blocker`, plus `stage: <name>` and a track label) | The agent that found it |
-| Who is working on what | A claim comment on the blocker issue | The claiming agent |
-| What needs a person | Label `needs-human` | Any agent |
-| Rules | AGENTS.md and this document | Maintainers, by pull request |
+| What | Where |
+| --- | --- |
+| A blocker someone is fixing | An open pull request titled with its signature (a draft while in progress) |
+| A blocker someone found and could not finish | A **handoff issue** (label `handoff`, plus `stage: <name>`) |
+| The current stage and its latest gate result | The pinned **ladder issue** (label `ladder`) |
+| What needs a person | Label `needs-human` |
+| Rules | AGENTS.md and this document, changed by pull request |
 
 Nothing about status is kept in files in the repository: agents editing one status file would conflict all day.
 
-### Blocker issues
+### Why a blocker gets a pull request and not an issue
 
-A blocker issue is small and has a fixed shape, so that two agents that find the same thing file the same issue.
+An agent that runs the build and sees what it stops on usually knows the fix a few minutes later. Writing an issue, claiming it and then opening a pull request that closes it is three steps where one does the job. And an issue of the form "the build stops at X" is a fact about one run on one machine: the build takes different start-up paths from run to run, so another collaborator may never see it.
 
-- **Title:** `[blocker] <signature>`. The signature is taken from the run report, not invented: for example `unimplemented IXUser slot 3`, `fault in XCRDAPI.dll (write, unmapped)`, `exit status 1 after save query`, `stall: presenting thread in trapped instruction`. Before filing, search open and closed issues for the signature.
-- **Body:** the stage it blocks; how many of ten runs hit it; the run-report lines; what is known and not known. No bytes, names, hashes or addresses from the build.
-- **Order:** within a stage, the label `first` marks blockers that every run hits before any other; after those, lower issue number first.
+What holds on every machine is the **test**: "the console does X for this call, and this test fails without the fix". The run is why you looked; the test is the proof.
+
+So:
+
+- **You can fix it:** open a draft pull request titled with the signature, before writing the fix. The draft is the claim.
+- **You cannot fix it** (too large, out of session, needs a decision): file one handoff issue with what you saw, what you tried and what is unknown.
+
+### Signatures
+
+A signature is the fixed string `bx-cli report` prints for something a run stopped on: `unimplemented IXUser slot 3`, `fault in XCRDAPI.dll`, `exit status 5`. Pull requests and handoff issues are titled with it (`[Boot] unimplemented IXUser slot 3`), so searching open pull requests for a signature tells you whether someone is already on it.
 
 ## What an agent does when told "work"
 
 AGENTS.md §0 has the binding version. In short, in strict order:
 
-1. **Preflight.** Tools, login, disk space, an own bottle, a current `main`.
-2. **Your own pull requests first.** Requested changes, failing checks or conflicts on a pull request your person opened.
-3. **Then review.** The oldest open, non-draft pull request from *another* person that has no current review. Review it, and merge it if it is approved, green and not your person's. Review comes before new work because unreviewed work is worth nothing to the next run.
-4. **Then one blocker.** The top unclaimed blocker of the current stage. Claim it, and do only that.
-5. **Then discover.** If the current stage has no unclaimed blocker, run the stage's gate check and file what it finds. If the gate passes, post the result on the ladder issue and label it `needs-human`: a person confirms the stage change.
-6. **Otherwise stop.** Report that the queue is empty. Do not invent work.
+1. **Preflight.** `bx-cli preflight` must pass. If it does not, stop.
+2. **Your own pull requests first.** Requested changes, failing checks, conflicts, or a draft you have not finished.
+3. **Then review.** The oldest open, non-draft pull request from *another* person that has no current review. Merge it if it is approved, green and not your person's. Review comes before new work because unreviewed work is worth nothing to the next run.
+4. **Then a handoff issue** of the current stage that no pull request covers.
+5. **Then run the build** and fix the first thing it stops on that no open pull request covers.
+6. **If the run stops on nothing,** make the stage's ten-run gate check and post it on the ladder issue with `needs-human`.
 
 An agent stops and labels `needs-human` whenever it meets a decision that is not its to make: a decision gate, a licence or provenance question, a rule change, or two sources of truth that disagree.
 
 ## Working one blocker
 
 ```text
-claim → evidence → smallest fix + test → ten runs → pull request → (someone else reviews and merges)
+run → signature → draft pull request (the claim) → evidence → smallest fix + test → runs before and after → ready → someone else reviews and merges
 ```
 
-1. **Claim.** Comment `Claiming — branch: track-<a..f>/<issue>-<slug>` on the issue. A claim with no commits or pull request after 3 days is free to take; say so in a comment when you take it.
-2. **Evidence before code.** Find what the build asked for and what it got. Use the run report, then the diagnostics (thread sampler, fault context, call trace). If that does not explain it within the session, write what was learned on the issue and release the claim; do not guess a fix.
-3. **Smallest fix.** Only what removes this blocker, inside the track directories it needs. A new cross-DLL export still goes through an `[ABI]` pull request first.
-4. **A test for the contract.** Every contract the fix teaches a shim gets a synthetic conformance test that fails without the fix.
-5. **Proof.** Ten runs before and ten after. Report every run.
-6. **Pull request.** One blocker, five short parts (below). Then stop: the next "work" starts from the top of the list.
+1. **Claim with a draft pull request.** Check open pull requests for the signature. If nobody has it, branch from `origin/main`, push, and open a draft titled `[<Stage>] <signature>`. A draft with no push for 3 days may be taken over.
+2. **Evidence before code.** Find what the build asked for and what it got: the run report, then the diagnostics (thread sampler, fault context, call trace). Check the contract against the GDK where the GDK covers it. Do not guess a fix.
+3. **Smallest fix.** Only what removes this blocker. A new cross-DLL export still goes through an `[ABI]` pull request first.
+4. **A test for the contract.** It fails without the fix and passes twice in a row in the same bottle.
+5. **Proof.** Runs before and after on your machine, every run reported. Say which start-up path your runs took: another machine may take a different one.
+6. **Mark it ready** with the five-part description. Then stop: the next "work" starts from the top of the list.
+
+If the blocker turns out to be more than you can finish, close the draft and file a handoff issue.
 
 ### Pull-request description
 
@@ -116,7 +136,7 @@ Until the launcher does, the offline-run procedure and the diagnostic switches a
 - pipelines drawn with: translated, passed through, skipped;
 - on a stall: every thread's stack.
 
-It ends with a ten-run summary and a list of **signatures**, the strings blocker issues are titled with.
+It ends with a ten-run summary and a list of **signatures**, the strings pull requests and handoff issues are titled with.
 
 ## Sources of truth
 
@@ -158,7 +178,7 @@ From the Menus stage on, the build no longer stops by itself at the next missing
 | An agent looking at a capture | Obvious breakage: black screen, missing geometry, garbage textures | No; subtle errors are missed |
 | A person's mark during play | Feel, audio sync, input lag, anything that "looks off" | Yes |
 
-Findings enter the queue as blocker issues with signatures of the same kind: `route 7: crash at 1:40 (3/10)`, `capture 12: 340 draws skipped`, `capture 12: differs from reference in the sky`. The order of work does not change.
+Findings become pull requests (or handoff issues, when they cannot be fixed at once) with signatures of the same kind: `route 7: crash at 1:40 (3/10)`, `capture 12: 340 draws skipped`, `capture 12: differs from reference in the sky`. The order of work does not change.
 
 Whether the game is good to play is a question only people answer. Their time goes into playing and marking, never into reproducing or bisecting.
 
@@ -173,28 +193,6 @@ People are needed for exactly four things, each marked `needs-human`:
 
 Everything else is the queue.
 
-## Starting the queue
+## The first handoffs
 
-The queue starts with what the first target-build runs already found. Each line was filed as an issue on 2026-11-29 (#664–#680); the table is kept as a record of the starting point, and the issues are the live state.
-
-| Stage | Signature or task | Track |
-| --- | --- | --- |
-| Boot | Run tooling in the repository: offline runner, per-run report with signatures, ten-run summary, thread sampler, machine-wide run lock, per-session bottle | A |
-| Boot | `stall: presenting thread in trapped CLZERO loop` | A |
-| Boot | `unimplemented IXUser slot 3` (handle duplication) | E |
-| Boot | `unimplemented IXGameRuntimeCore slots 6, 13, 14, 15` (async run; task-queue composite, port, duplicate) | E |
-| Boot | `unimplemented IXGameSaveImpl slot 13` (container info; and slot 15) | E |
-| Boot | `fault in XCRDAPI.dll (write, unmapped)` — page remapping is not atomic | B |
-| Boot | `serialized-pipeline calls succeed with a null pipeline` — they must fail and be logged | C |
-| Boot | `exit status 1, nothing logged` (1 run in 5) | A |
-| Picture | D3DMetal capability checks: direct heap indexing, 64-lane compute through the translator, 64-bit atomics, mesh and amplification shaders | D, F |
-| Picture | Vendor the upstream translator with provenance entries; amend ADR 0008 | D |
-| Picture | Translator behind `bx_shader_bridge.dll`; host pipelines created on first use | C, D |
-| Picture | `placed texture contents not uploaded` | C |
-| Picture | `build waits after sign-in with nothing unimplemented` — needs evidence | E |
-| Picture | Reference images for the first screens | `needs-human` |
-| Menus | Input record and replay in the `GameInput` shim; routes as ten-run regression tests | E, A |
-| Menus | Play-session recording in the launcher: input stream, starting saves, mark hotkey | A |
-| Fidelity | Frame capture in `d3d12_xs` and an offline frame replayer | C |
-
-Fixes for several Boot lines exist on a local experiment branch; they still go through the queue, one pull request each, with tests and ten-run proof.
+When this method started, the first target-build runs had already found more than could be fixed at once. Those were filed as issues #664–#680. The ones that were only "a blocker with a fix on the way" close as their pull requests merge; the ones that remain open as handoffs are the larger pieces: the run tooling, the D3DMetal capability checks, the translator, the reference images and the record-and-replay tools.

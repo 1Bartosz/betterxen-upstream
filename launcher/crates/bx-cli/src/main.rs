@@ -63,7 +63,7 @@ fn usage_text() -> &'static str {
        bx-cli doctor                         Inspect Apple Silicon host, Rosetta 2, CrossOver & mingw-w64\n\
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
-       bx-cli setup [--target-exe <path>] [--gdk-root <dir>]   Remember where the target build and the GDK are on this machine (saved outside the repository)\n\
+       bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>]   Remember where the target build and the GDK are on this machine (saved outside the repository); --find searches the home folder for them\n\
        bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, disk space. Fails if anything is missing\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
        bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend d3dmetal|dxmt|dxvk|wined3d (needs --bottle)]\n\
@@ -233,8 +233,234 @@ fn local_setting(env_name: &str, key: &str, config: &BTreeMap<String, String>) -
 const TARGET_EXE_KEY: &str = "target_exe";
 const GDK_ROOT_KEY: &str = "gdk_root";
 
+/// An Xbox Series title's executable is recognised by structure, never by name: a large PE32+
+/// file that imports the console's D3D12 library. BetterXen's own test executables import it
+/// too, but they are small and live in build folders the search skips.
+const TITLE_IMPORT: &str = "d3d12_xs.dll";
+const TITLE_MIN_BYTES: u64 = 16 << 20;
+
+fn looks_like_title(path: &Path) -> bool {
+    let large = fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= TITLE_MIN_BYTES);
+    if !large {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    probe_pe32_plus(&bytes).is_ok_and(|pe| {
+        pe.imports
+            .keys()
+            .any(|dll| dll.eq_ignore_ascii_case(TITLE_IMPORT))
+    })
+}
+
+/// The folder to remember for a GDK header found at `header`: the first folder below a
+/// well-known top-level folder of `home` (Documents, Downloads, ...), or below `home` itself.
+fn gdk_root_for(home: &Path, header: &Path) -> Option<PathBuf> {
+    const TOP_LEVEL: &[&str] = &["Documents", "Downloads", "Desktop", "Developer", "Projects"];
+    let relative = header.strip_prefix(home).ok()?;
+    let mut parts = relative.components();
+    let first = parts.next()?.as_os_str().to_owned();
+    let mut root = home.join(&first);
+    if TOP_LEVEL.iter().any(|name| first == *name) {
+        root = root.join(parts.next()?.as_os_str());
+    }
+    (root.is_dir() && root != header).then_some(root)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Found {
+    gdk_roots: Vec<PathBuf>,
+    target_exes: Vec<PathBuf>,
+    /// The search gave up before visiting everything.
+    truncated: bool,
+}
+
+/// Searches `home` for the GDK (by its header) and for Xbox Series executables (by structure).
+/// Hidden folders, `Library`, application bundles and build folders are skipped, and the walk is
+/// bounded so it always ends.
+fn search_for_materials(home: &Path) -> Found {
+    const MAX_DEPTH: usize = 14;
+    const MAX_ENTRIES: usize = 3_000_000;
+    const SKIP: &[&str] = &[
+        "Library",
+        "node_modules",
+        "target",
+        "build-shims",
+        "Applications",
+    ];
+    let mut found = Found::default();
+    let mut seen = 0usize;
+    let mut stack = vec![(home.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                found.truncated = true;
+                return found;
+            }
+            let name = entry.file_name();
+            let name_text = name.to_string_lossy();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                let skip = name_text.starts_with('.')
+                    || name_text.ends_with(".app")
+                    || name_text.ends_with(".photoslibrary")
+                    || SKIP.iter().any(|s| name_text == *s);
+                if !skip && depth < MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            } else if kind.is_file() {
+                if name_text == GDK_MARKER {
+                    if let Some(root) = gdk_root_for(home, &path)
+                        && !found.gdk_roots.contains(&root)
+                        && check_gdk_root(root.to_str()).is_ok()
+                    {
+                        found.gdk_roots.push(root);
+                    }
+                } else if name_text.to_ascii_lowercase().ends_with(".exe")
+                    && looks_like_title(&path)
+                {
+                    found.target_exes.push(path);
+                }
+            }
+        }
+    }
+    found.gdk_roots.sort();
+    found.target_exes.sort();
+    // The GDK ships tools that import the same library; they are not titles.
+    let roots = found.gdk_roots.clone();
+    found
+        .target_exes
+        .retain(|exe| !roots.iter().any(|root| exe.starts_with(root)));
+    found.target_exes = distinct_builds(std::mem::take(&mut found.target_exes));
+    found
+}
+
+fn content_hash(path: &Path) -> Option<(u64, u64)> {
+    let bytes = fs::read(path).ok()?;
+    // FNV-1a: only to tell copies of one file from different files, never recorded anywhere.
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+    });
+    Some((bytes.len() as u64, hash))
+}
+
+/// How many of the DLLs an executable imports are present in its own folder. A title ships some
+/// of its DLLs beside it, so the real installation scores higher than a stray copy of the file.
+fn companion_dlls(path: &Path) -> usize {
+    let Some(dir) = path.parent() else {
+        return 0;
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return 0;
+    };
+    let Ok(pe) = probe_pe32_plus(&bytes) else {
+        return 0;
+    };
+    let present: Vec<String> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    pe.imports
+        .keys()
+        .filter(|dll| present.contains(&dll.to_ascii_lowercase()))
+        .count()
+}
+
+/// Byte-identical copies are one build. Of the copies, the one with the most of its imported
+/// DLLs beside it is kept: that is the installation, and the others are stray copies of the file.
+fn distinct_builds(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    distinct_builds_by(candidates, companion_dlls)
+}
+
+fn distinct_builds_by(candidates: Vec<PathBuf>, siblings: impl Fn(&Path) -> usize) -> Vec<PathBuf> {
+    let mut builds: Vec<((u64, u64), PathBuf)> = Vec::new();
+    for path in candidates {
+        let Some(identity) = content_hash(&path) else {
+            continue;
+        };
+        match builds.iter_mut().find(|(known, _)| *known == identity) {
+            Some((_, kept)) => {
+                if siblings(&path) > siblings(kept) {
+                    *kept = path;
+                }
+            }
+            None => builds.push((identity, path)),
+        }
+    }
+    builds.into_iter().map(|(_, path)| path).collect()
+}
+
+/// `bx-cli setup --find`: fills in whichever of the two settings is not already valid. A GDK is
+/// a GDK, so the first one found is used. A target build is saved only when exactly one is found:
+/// which build to use is the collaborator's choice, not the tool's.
+fn find_materials(config: &mut BTreeMap<String, String>) -> bool {
+    let need_target = check_target_exe(config.get(TARGET_EXE_KEY).map(String::as_str)).is_err();
+    let need_gdk = check_gdk_root(config.get(GDK_ROOT_KEY).map(String::as_str)).is_err();
+    if !need_target && !need_gdk {
+        return false;
+    }
+    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        eprintln!("--find: no HOME to search");
+        return false;
+    };
+    println!(
+        "Searching the home folder for the GDK and the target build (this can take a minute)..."
+    );
+    let found = search_for_materials(&home);
+    let mut changed = false;
+    if need_gdk {
+        match found.gdk_roots.first() {
+            Some(root) => {
+                config.insert(GDK_ROOT_KEY.to_owned(), root.to_string_lossy().into_owned());
+                changed = true;
+                println!("  GDK          : found and saved");
+            }
+            None => println!("  GDK          : not found in the home folder"),
+        }
+    }
+    if need_target {
+        match found.target_exes.as_slice() {
+            [only] => {
+                config.insert(
+                    TARGET_EXE_KEY.to_owned(),
+                    only.to_string_lossy().into_owned(),
+                );
+                changed = true;
+                println!("  target build : found and saved");
+            }
+            [] => println!("  target build : no Xbox Series executable found in the home folder"),
+            several => {
+                println!(
+                    "  target build : {} Xbox Series executables found; choose one with --target-exe:",
+                    several.len()
+                );
+                for path in several {
+                    println!("    {}", path.display());
+                }
+            }
+        }
+    }
+    if found.truncated {
+        println!("  (the search stopped early: the home folder has too many entries)");
+    }
+    changed
+}
+
 /// `bx-cli setup`: checks the given paths with the same rules as preflight and remembers them.
-/// With no arguments it shows what is saved, as present or missing, without printing a path.
+/// `--find` searches the home folder for whatever is not set. With no arguments it shows what
+/// is saved, as present or missing, without printing a path.
 fn cmd_setup(args: &[String]) -> ExitCode {
     let Some(path) = local_config_path() else {
         eprintln!("error: no HOME or XDG_CONFIG_HOME to keep local settings in");
@@ -243,7 +469,13 @@ fn cmd_setup(args: &[String]) -> ExitCode {
     let mut config = read_local_config(&path);
     let mut i = 0;
     let mut changed = false;
+    let mut find = false;
     while i < args.len() {
+        if args[i] == "--find" {
+            find = true;
+            i += 1;
+            continue;
+        }
         let (key, check): (&str, SettingCheck) = match args[i].as_str() {
             "--target-exe" => (TARGET_EXE_KEY, check_target_exe),
             "--gdk-root" => (GDK_ROOT_KEY, check_gdk_root),
@@ -266,6 +498,9 @@ fn cmd_setup(args: &[String]) -> ExitCode {
         config.insert(key.to_owned(), absolute);
         changed = true;
         i += 2;
+    }
+    if find {
+        changed |= find_materials(&mut config);
     }
     if changed && let Err(e) = write_local_config(&path, &config) {
         eprintln!("error: could not save local settings: {e}");
@@ -291,7 +526,7 @@ fn cmd_setup(args: &[String]) -> ExitCode {
 /// The target build: the setting must name a readable PE file.
 fn check_target_exe(value: Option<&str>) -> Result<String, String> {
     let path = value.filter(|v| !v.is_empty()).ok_or(
-        "not set; run `bx-cli setup --target-exe <path to the target build's executable>`",
+        "not set; run `bx-cli setup --find`, or `bx-cli setup --target-exe <path to the target build's executable>`",
     )?;
     let mut magic = [0u8; 2];
     let read = fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic));
@@ -306,7 +541,7 @@ fn check_target_exe(value: Option<&str>) -> Result<String, String> {
 fn check_gdk_root(value: Option<&str>) -> Result<String, String> {
     let root = value
         .filter(|v| !v.is_empty())
-        .ok_or("not set; run `bx-cli setup --gdk-root <folder that holds the GDK>`")?;
+        .ok_or("not set; run `bx-cli setup --find`, or `bx-cli setup --gdk-root <folder that holds the GDK>`")?;
     let root = Path::new(root);
     if !root.is_dir() {
         return Err("the saved path is not a folder".to_owned());
@@ -351,7 +586,9 @@ fn render_preflight(requirements: &[Requirement]) -> (String, bool) {
     out.push_str(if ready {
         "Ready to work.\n"
     } else {
-        "Not ready. Do not start work: tell the person you work for what is missing (AGENTS.md section 0).\n"
+        "Not ready. Fix what you can yourself (AGENTS.md section 0, step 1): `bx-cli setup --find` for the \
+         target build and the GDK, Homebrew for missing tools, your own scratch files for disk space. \
+         Stop only for what is not on this machine.\n"
     });
     (out, ready)
 }
@@ -2269,7 +2506,7 @@ sub setup_bottle_wineprefix {
         assert!(
             check_target_exe(None)
                 .unwrap_err()
-                .contains("bx-cli setup --target-exe")
+                .contains("bx-cli setup --find")
         );
         let missing = dir.join("none.exe");
         assert!(
@@ -2310,7 +2547,7 @@ sub setup_bottle_wineprefix {
         ]);
         assert!(!ready);
         assert!(text.contains("MISSING  GDK"), "{text}");
-        assert!(text.contains("Do not start work"), "{text}");
+        assert!(text.contains("Fix what you can yourself"), "{text}");
         let (text, ready) = render_preflight(&[("Target build", Ok("present".to_owned()))]);
         assert!(ready && text.contains("Ready to work."), "{text}");
 
@@ -2352,6 +2589,90 @@ sub setup_bottle_wineprefix {
             2
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `setup --find`: the GDK is recognised by its header and remembered as the first folder
+    /// below Documents; build folders and hidden folders are not searched; a small executable
+    /// is not taken for a title.
+    #[test]
+    fn find_recognises_the_gdk_and_skips_what_is_not_a_title() {
+        let home = env::temp_dir().join(format!("bx-find-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let header_dir = home.join("Documents/sdk/pkg/xbox/include/gen9");
+        fs::create_dir_all(&header_dir).unwrap();
+        fs::write(header_dir.join(GDK_MARKER), b"// header").unwrap();
+        // The same header in places the search must not look.
+        for skipped in [
+            ".hidden/x",
+            "Library/x",
+            "Documents/proj/build-shims/x",
+            "Documents/proj/target/x",
+        ] {
+            fs::create_dir_all(home.join(skipped)).unwrap();
+            fs::write(home.join(skipped).join(GDK_MARKER), b"// header").unwrap();
+        }
+        // A small PE-looking file and a non-PE .exe: neither is a title.
+        fs::create_dir_all(home.join("Documents/game")).unwrap();
+        fs::write(home.join("Documents/game/small.exe"), b"MZ\x90\x00").unwrap();
+
+        let found = search_for_materials(&home);
+        assert_eq!(found.gdk_roots, vec![home.join("Documents/sdk")]);
+        assert!(found.target_exes.is_empty());
+        assert!(!found.truncated);
+
+        assert_eq!(
+            gdk_root_for(&home, &home.join("sdk2/include/d3d12_xs.h")),
+            None,
+            "a folder that does not exist is not a root"
+        );
+        fs::create_dir_all(home.join("sdk2/include")).unwrap();
+        assert_eq!(
+            gdk_root_for(&home, &home.join("sdk2/include/d3d12_xs.h")),
+            Some(home.join("sdk2")),
+            "directly below home, the first folder is the root"
+        );
+        assert!(!looks_like_title(&home.join("Documents/game/small.exe")));
+        assert!(!looks_like_title(&home.join("Documents/game/absent.exe")));
+
+        // Identical copies are one build, kept where the folder is fullest; a different file is
+        // another build.
+        let full = home.join("Documents/install");
+        let stray = home.join("Downloads");
+        fs::create_dir_all(&full).unwrap();
+        fs::create_dir_all(&stray).unwrap();
+        fs::write(full.join("title.exe"), b"same bytes").unwrap();
+        fs::write(full.join("data1.pak"), b"x").unwrap();
+        fs::write(full.join("data2.pak"), b"x").unwrap();
+        fs::write(stray.join("title.exe"), b"same bytes").unwrap();
+        fs::write(home.join("Documents/game/other.exe"), b"other bytes").unwrap();
+        // Synthetic files are not PE images, so the folder is scored here by its entry count;
+        // real candidates are scored by the imported DLLs found beside them.
+        let entries = |path: &Path| {
+            path.parent()
+                .and_then(|dir| fs::read_dir(dir).ok())
+                .map_or(0, Iterator::count)
+        };
+        let kept = distinct_builds_by(
+            vec![
+                stray.join("title.exe"),
+                full.join("title.exe"),
+                home.join("Documents/game/other.exe"),
+            ],
+            entries,
+        );
+        assert_eq!(
+            companion_dlls(&full.join("title.exe")),
+            0,
+            "not a PE image: no companions"
+        );
+        assert_eq!(
+            kept,
+            vec![
+                full.join("title.exe"),
+                home.join("Documents/game/other.exe")
+            ]
+        );
+        let _ = fs::remove_dir_all(&home);
     }
 
     /// The usage text must name every subcommand, so the classifier above is

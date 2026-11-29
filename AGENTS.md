@@ -10,7 +10,7 @@ Collaborators point their agent at this repository and say "work" (or "contribut
 
 **"Work" authorizes, for the one item you pick:** opening a draft pull request, posting a review, committing with DCO sign-off, and pushing a branch. It does not authorize merging your own person's pull request, changing rules, or anything marked `needs-human`. A more specific instruction from your person always wins.
 
-### Step 1 — Preflight: required, or stop
+### Step 1 — Preflight: make the machine ready yourself
 
 ```sh
 cargo build --locked -p bx-cli && target/debug/bx-cli preflight
@@ -21,15 +21,29 @@ cargo build --locked -p bx-cli && target/debug/bx-cli preflight
 | Required | How it is found |
 | --- | --- |
 | An Apple Silicon Mac with CrossOver 26.3+, D3DMetal and `mingw-w64` | Checked on the host |
-| **The project-authorized target build** | Saved once with `bx-cli setup --target-exe <path>` |
-| **The GDK** (headers and compilers, under the project's authorization) | Saved once with `bx-cli setup --gdk-root <folder>` |
+| **The project-authorized target build** | Found and saved by `bx-cli setup --find` |
+| **The GDK** (headers and compilers, under the project's authorization) | Found and saved by `bx-cli setup --find` |
 | At least 10 GiB of free disk space | Measured |
 
-**If preflight fails, do not work.** Do not write fixes, tests, reviews or documentation "for someone else to verify". Tell your person exactly which line says `MISSING`, and stop. Work here is found by running the target build and checked against the GDK; an agent without them is guessing.
+**If preflight fails, fix it yourself and run it again.** Your person said "work"; do not hand the setup back to them.
+
+| `MISSING` line | What you do |
+| --- | --- |
+| Target build, GDK | `target/debug/bx-cli setup --find`. It searches the home folder, recognises the GDK by its header and the build by its structure (never by name), and saves both. |
+| `mingw-w64 g++` (also `cmake`, `gh`) | `brew install mingw-w64 cmake gh`. Being told to "work" authorizes installing these three. |
+| Free disk space | Remove your own scratch: build folders and scratch bottles of worktrees you created. Never another session's files. |
+
+**Stop only for what an agent cannot supply**, and say exactly which:
+
+- the host is not an Apple Silicon Mac;
+- CrossOver is not installed (it is licensed software; do not install it);
+- `setup --find` reports that the target build or the GDK is not on this machine, or found more than one distinct build (which build to use is your person's choice: they run `bx-cli setup --target-exe <path>` once).
+
+In those cases do not work around it: no fixes, tests or reviews "for someone else to verify". Work here is found by running the target build and checked against the GDK; an agent without them is guessing.
 
 Also check `git`, `gh` (`gh auth status`; if not logged in, ask the user to run `gh auth login`), `cargo`, `cmake` and `python3`; verify push access or fork (`gh repo fork MacosPorters/betterxen --remote`); sync with `origin/main`. Work in your own worktree and your own bottle; never use a bottle another session is using.
 
-`bx-cli setup` checks each path and remembers it in `~/.config/betterxen/local.conf`, outside every checkout, so it is set once per machine and works in every worktree, shell and agent session. (`BX_TARGET_EXE` and `BX_GDK_ROOT` override it for one command.) If a collaborator has not run setup, ask them to; do not search their disk for the build. Never commit those paths, and never put a path, file name, hash or byte from the target build or the GDK into a commit, issue or pull request (Section 6).
+`bx-cli setup` remembers the two locations in `~/.config/betterxen/local.conf`, outside every checkout, so it happens once per machine and works in every worktree, shell and agent session. (`BX_TARGET_EXE` and `BX_GDK_ROOT` override it for one command.) Never commit those paths, and never put a path, file name, hash or byte from the target build or the GDK into a commit, issue or pull request (Section 6).
 
 ### Step 2 — Pick exactly one thing, in this order
 

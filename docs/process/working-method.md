@@ -15,9 +15,9 @@ No agent works without all of these. `bx-cli preflight` checks them and fails if
 - **the GDK**, headers and compilers, under the project's authorization;
 - at least 10 GiB of free disk space.
 
-Each collaborator tells BetterXen once where the last two are: `bx-cli setup --target-exe <path> --gdk-root <folder>`. The answer is kept in `~/.config/betterxen/local.conf`, outside the repository, and every worktree and agent session on that machine uses it.
+A collaborator only says "work". When preflight fails, the agent makes the machine ready itself: `bx-cli setup --find` searches the home folder, recognises the GDK by its header and the target build by its structure (never by name), and saves both in `~/.config/betterxen/local.conf`, outside the repository, where every worktree and agent session on that machine finds them. It installs missing build tools with Homebrew and frees disk space by removing its own scratch.
 
-Work here is found by running the build and checked against the GDK. Without them an agent can only guess, and a guess that looks like a fix costs a reviewer more than it saves. An agent whose preflight fails tells its person what is missing and stops; it does not write fixes, tests or reviews "for someone else to verify".
+Work here is found by running the build and checked against the GDK. Without them an agent can only guess, and a guess that looks like a fix costs a reviewer more than it saves. An agent stops only for what it cannot supply: the host is not an Apple Silicon Mac, CrossOver is not installed, the build or the GDK is not on the machine, or more than one distinct build is (the choice is the collaborator's). Then it says exactly which, and does not write fixes, tests or reviews "for someone else to verify".
 
 ## Why this shape
 

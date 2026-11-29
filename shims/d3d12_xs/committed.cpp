@@ -14,6 +14,8 @@
  */
 #include "xbox_facade.h"
 
+#include "console_formats.h"
+
 #include <cstdio>
 
 extern "C" __declspec(dllimport) PVOID WINAPI XMemAlloc(SIZE_T size, ULONGLONG attributes);
@@ -57,6 +59,10 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource(void* self, c
                                                                    D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear,
                                                                    REFIID riid, void** ppv) {
     BX_D3D_TRACE("XboxDevice", "CreateCommittedResource");
+    BxHostFormat<D3D12_RESOURCE_DESC> host_desc;
+    BxHostFormat<D3D12_CLEAR_VALUE> host_clear;
+    desc = host_desc.of_resource(desc, "CreateCommittedResource");
+    clear = host_clear.of(clear, "CreateCommittedResource");
     auto* device = bx_xbox_host<ID3D12Device>(self);
     return finish(device, device->CreateCommittedResource(heap, flags, desc, state, clear, riid, ppv), riid, ppv,
                   "CreateCommittedResource");
@@ -68,6 +74,10 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource1(void* self, 
                                                                     ID3D12ProtectedResourceSession* session, REFIID riid,
                                                                     void** ppv) {
     BX_D3D_TRACE("XboxDevice", "CreateCommittedResource1");
+    BxHostFormat<D3D12_RESOURCE_DESC> host_desc;
+    BxHostFormat<D3D12_CLEAR_VALUE> host_clear;
+    desc = host_desc.of_resource(desc, "CreateCommittedResource1");
+    clear = host_clear.of(clear, "CreateCommittedResource1");
     auto* device = bx_xbox_host<ID3D12Device4>(self);
     return finish(device, device->CreateCommittedResource1(heap, flags, desc, state, clear, bx_xbox_unwrap_as(session), riid, ppv),
                   riid, ppv, "CreateCommittedResource1");
@@ -79,6 +89,10 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource2(void* self, 
                                                                     ID3D12ProtectedResourceSession* session, REFIID riid,
                                                                     void** ppv) {
     BX_D3D_TRACE("XboxDevice", "CreateCommittedResource2");
+    BxHostFormat<D3D12_RESOURCE_DESC1> host_desc;
+    BxHostFormat<D3D12_CLEAR_VALUE> host_clear;
+    desc = host_desc.of_resource(desc, "CreateCommittedResource2");
+    clear = host_clear.of(clear, "CreateCommittedResource2");
     auto* device = bx_xbox_host<ID3D12Device8>(self);
     return finish(device, device->CreateCommittedResource2(heap, flags, desc, state, clear, bx_xbox_unwrap_as(session), riid, ppv),
                   riid, ppv, "CreateCommittedResource2");
@@ -90,6 +104,10 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource3(void* self, 
                                                                     ID3D12ProtectedResourceSession* session, UINT32 formats,
                                                                     DXGI_FORMAT* castable, REFIID riid, void** ppv) {
     BX_D3D_TRACE("XboxDevice", "CreateCommittedResource3");
+    BxHostFormat<D3D12_RESOURCE_DESC1> host_desc;
+    BxHostFormat<D3D12_CLEAR_VALUE> host_clear;
+    desc = host_desc.of_resource(desc, "CreateCommittedResource3");
+    clear = host_clear.of(clear, "CreateCommittedResource3");
     auto* device = bx_xbox_host<ID3D12Device10>(self);
     return finish(device,
                   device->CreateCommittedResource3(heap, flags, desc, layout, clear, bx_xbox_unwrap_as(session), formats,

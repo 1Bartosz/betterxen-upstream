@@ -212,6 +212,38 @@ void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
     list->ResourceBarrier(1, &barrier);
 }
 
+// Stores into a title's memory can land in a window that XMemMapPhysicalPages is remapping on
+// another thread; the remap leaves a gap a store faults in (xmem.dll, remap guard). Holds
+// xmem's shared remap guard for the stores of one request. A process without xmem.dll has no
+// remapping, so there is nothing to wait for. Never nested, never held across an XMem call.
+class RemapGuard {
+public:
+    RemapGuard() {
+        const HMODULE xmem = GetModuleHandleW(L"xmem.dll");
+        if (!xmem) return;
+        enter_ = resolve(xmem, "bx_xmem_remap_guard_enter");
+        leave_ = resolve(xmem, "bx_xmem_remap_guard_leave");
+        if (enter_ && leave_) {
+            enter_();
+        } else {
+            leave_ = nullptr;
+        }
+    }
+    ~RemapGuard() {
+        if (leave_) leave_();
+    }
+    RemapGuard(const RemapGuard&) = delete;
+    RemapGuard& operator=(const RemapGuard&) = delete;
+
+private:
+    using Fn = void (*)();
+    static Fn resolve(HMODULE module, const char* name) {
+        return reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+    }
+    Fn enter_ = nullptr;
+    Fn leave_ = nullptr;
+};
+
 HRESULT read_bytes(HANDLE file, UINT64 offset, void* destination, const void* source, DWORD size) {
     if (!size) return S_OK;
     if (!destination) return E_INVALIDARG;
@@ -424,6 +456,7 @@ HRESULT inflate_request(HANDLE file, const Request& request) {
     if (!compressed) return E_OUTOFMEMORY;
     HRESULT hr = read_bytes(file, request.file_offset, compressed, request.source, request.size);
     if (SUCCEEDED(hr)) {
+        RemapGuard remap_guard;
         const BxInflateResult r = bx_zlib_inflate(compressed, request.size, static_cast<uint8_t*>(request.destination),
                                                   request.output_size);
         if (r != BxInflateResult::ok) {
@@ -483,6 +516,7 @@ CopyResult fulfill_request(HANDLE file, const Request& request) {
     }
     if (!request.size) return {};
     if (!request.resource) {
+        RemapGuard remap_guard;
         return {read_bytes(file, request.file_offset, request.destination, request.source, request.size), false};
     }
 

@@ -54,7 +54,8 @@ BX_IMPORT uint64_t bx_veh_get_clwb_trap_count(void);
 BX_IMPORT PVOID WINAPI XMemAlloc(SIZE_T size, uint64_t attributes);
 BX_IMPORT VOID WINAPI XMemFree(PVOID address, uint64_t attributes);
 BX_IMPORT BOOL WINAPI XMemTransferMemory(PVOID dst, LPCVOID src, SIZE_T bytes, uint64_t flags);
-BX_IMPORT PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, DWORD protect);
+BX_IMPORT PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint64_t xmem_flags,
+                                         DWORD protect);
 BX_IMPORT SIZE_T WINAPI XMemVirtualQuery(LPCVOID address, PMEMORY_BASIC_INFORMATION buf, SIZE_T len);
 
 /* xgameruntime.dll */
@@ -99,7 +100,11 @@ BX_IMPORT HRESULT WINAPI GameInputCreate(void** out_game_input);
 /* xg_xs.dll is declared by "xg_texture.h". */
 
 /* d3d12_xs.dll (D3D12SerializeVersionedRootSignature is declared by <d3d12.h>) */
-BX_IMPORT HRESULT WINAPI D3D12XboxCreateDevice(PVOID params, REFIID riid, void** ppv);
+BX_IMPORT HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID riid, void** ppv);
+
+/* D3D12XboxCreateDevice requires a D3D12XBOX_CREATE_DEVICE_PARAMETERS block (80 bytes on Xbox
+   Series); a zeroed one asks for defaults. Only its Version field is read by the shim. */
+alignas(8) static const unsigned char kCreateParams[80] = {};
 } // extern "C"
 
 namespace {
@@ -437,7 +442,7 @@ void stage_xmem(const bx_runtime_config_t* cfg) {
     std::memset(dst, 0, kHeapBytes);
     bool transfer_ok = XMemTransferMemory(dst, src, kHeapBytes, 0) && std::memcmp(src, dst, kHeapBytes) == 0;
 
-    auto* vmem = static_cast<uint8_t*>(XMemVirtualAlloc(nullptr, kVirtualBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    auto* vmem = static_cast<uint8_t*>(XMemVirtualAlloc(nullptr, kVirtualBytes, MEM_COMMIT | MEM_RESERVE, 0x1 /* XMEM_CPU */, PAGE_READWRITE));
     bool virtual_ok = false;
     if (vmem) {
         vmem[0] = 0xA5;
@@ -751,7 +756,7 @@ void stage_d3d12_root_signature() {
 void* stage_d3d12_create_device() {
     begin_stage("d3d12xbox_create_device");
     void* device = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD));
-    HRESULT hr = D3D12XboxCreateDevice(nullptr, __uuidof(ID3D12Device), &device);
+    HRESULT hr = D3D12XboxCreateDevice(nullptr, kCreateParams, __uuidof(ID3D12Device), &device);
     if (device == reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD))) {
         checkpoint("d3d12xbox_create_device", Status::Fail, "D3D12XboxCreateDevice left the out pointer unwritten (hr=0x%08lx)",
                    static_cast<unsigned long>(hr));

@@ -26,6 +26,11 @@ ext-ms-win-rtcore-ntuser-window-l1-1-0,ext-ms-win-rtcore-ntuser-window-ansi-l1-1
 /// Accepted `--backend` values. CrossOver ignores an unknown value silently, so one is refused.
 const BACKENDS: [&str; 4] = ["d3dmetal", "dxmt", "dxvk", "wined3d"];
 
+/// Accepted `--profile` values. The shims compare `BX_PROFILE` without regard to case and take
+/// anything but "anaconda" for Lockhart, while `ConsoleMode` is chosen here, so the value is
+/// normalized and an unknown one is refused instead of the two disagreeing.
+const PROFILES: [&str; 2] = ["lockhart", "anaconda"];
+
 const SAFE_CHILD_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 const HOST_ENV_ALLOWLIST: &[&str] = &[
@@ -1070,7 +1075,15 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                 i += 2;
             }
             "--profile" if i + 1 < args.len() => {
-                profile = args[i + 1].clone();
+                let name = args[i + 1].to_ascii_lowercase();
+                if !PROFILES.contains(&name.as_str()) {
+                    return Err(format!(
+                        "unknown profile {:?}; use one of {}",
+                        args[i + 1],
+                        PROFILES.join(", ")
+                    ));
+                }
+                profile = name;
                 i += 2;
             }
             "--bottle" if i + 1 < args.len() => {
@@ -2167,12 +2180,16 @@ mod tests {
         assert_eq!(run.backend.as_deref(), Some("d3dmetal"));
         assert_eq!(run.shims_dir, PathBuf::from("build-shims/bin"));
         assert_eq!(run.profile, "lockhart");
+        // ConsoleMode and BX_PROFILE must name the same console whatever the case.
+        let mixed = parse_run_args(&args(&["--exe", "a.exe", "--profile", "Anaconda"])).unwrap();
+        assert_eq!(mixed.profile, "anaconda");
         let plain = parse_run_args(&args(&["--exe", "a.exe"])).unwrap();
         assert!(plain.timeout.is_none() && plain.bottle.is_none() && plain.prefix.is_none());
         for bad in [
             &["--exe", "a.exe", "--timeout", "0"][..],
             &["--exe", "a.exe", "--timeout", "soon"],
             &["--exe", "a.exe", "--backend", "dmxt2"],
+            &["--exe", "a.exe", "--profile", "scarlett"],
             &["--exe", "a.exe", "--bottle", "../x"],
             &["--exe", "a.exe", "--timeout"],
             &["--bottle", "b"],

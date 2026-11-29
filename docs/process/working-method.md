@@ -97,6 +97,8 @@ The reviewing agent checks out the branch, runs the Section 8 commands and the n
 
 A run counts only if it is made this way. The launcher does it; agents do not hand-roll it.
 
+Until the launcher does, the offline-run procedure and the diagnostic switches are in [Target-Build Bring-Up: Development Cycle and Review](../testing/target-build-review.md). Where that document and this one differ on roles, the order of work or review, this one replaces it once accepted.
+
 - **Build:** current `main`, or `main` plus exactly the one branch under test.
 - **Sandbox:** the offline runner, which refuses to start unless a probe confirms outbound network is blocked.
 - **Bottle:** one per agent session, created by the launcher and named for the session. Never a shared one.

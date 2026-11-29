@@ -10,6 +10,7 @@ bx_add_shim_dll(d3d12_xs d3d12_xs d3d12_xs.def
     placed_x.cpp
     descriptor_heaps.cpp
     committed.cpp
+    console_formats.cpp
     pipelines.cpp
     gpu_writes.cpp
     fences.cpp

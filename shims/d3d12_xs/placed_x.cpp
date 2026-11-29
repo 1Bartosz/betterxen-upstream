@@ -15,6 +15,7 @@
  * from GetGPUVirtualAddress. Keeping the shadow in step with later CPU writes, and translating
  * title addresses in GPU calls, are not done yet; both are logged when reached.
  */
+#include "console_formats.h"
 #include "xbox_facade.h"
 
 #include <atomic>
@@ -102,6 +103,10 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
     constexpr UINT kPcResourceFlags = 0x1FF;
     host_desc.Layout = buffer ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_UNKNOWN;
     host_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(desc.Flags & kPcResourceFlags);
+    if (bx_is_console_only_format(desc.Format)) {
+        bx_note_console_format(desc.Format, "CreatePlacedResourceX");
+        host_desc.Format = bx_host_resource_format(desc.Format);
+    }
     ID3D12Resource* resource = nullptr;
     HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &host_desc, D3D12_RESOURCE_STATE_COMMON,
                                                  nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resource));
@@ -207,7 +212,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     if (!resource) return;
     D3D12_SHADER_RESOURCE_VIEW_DESC pc{};
     std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
-    device->CreateShaderResourceView(resource, &pc, bx_xbox_host_cpu_handle(dest));
+    BxHostFormat<D3D12_SHADER_RESOURCE_VIEW_DESC> host;
+    device->CreateShaderResourceView(resource, host.of(&pc, "CreatePlacedRawShaderResourceViewX"), bx_xbox_host_cpu_handle(dest));
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const D3D12_RESOURCE_DESC* resource_desc,
@@ -219,7 +225,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const 
     if (!resource) return;
     D3D12_UNORDERED_ACCESS_VIEW_DESC pc{};
     std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
-    device->CreateUnorderedAccessView(resource, nullptr, &pc, bx_xbox_host_cpu_handle(dest));
+    bx_xbox_create_host_uav(device, resource, nullptr, &pc, bx_xbox_host_cpu_handle(dest), "CreatePlacedRawUnorderedAccessViewX");
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_srv_x(void* self, ID3D12Resource* resource, const void* xbox_desc,
@@ -227,8 +233,10 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_srv_x(void* self, ID3D12Reso
     BX_D3D_TRACE("XboxDevice", "CreatePlacedShaderResourceViewX");
     D3D12_SHADER_RESOURCE_VIEW_DESC pc{};
     if (xbox_desc) std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
-    bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(bx_xbox_unwrap_as(resource), xbox_desc ? &pc : nullptr,
-                                                               bx_xbox_host_cpu_handle(dest));
+    BxHostFormat<D3D12_SHADER_RESOURCE_VIEW_DESC> host;
+    bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(
+        bx_xbox_unwrap_as(resource), xbox_desc ? host.of(&pc, "CreatePlacedShaderResourceViewX") : nullptr,
+        bx_xbox_host_cpu_handle(dest));
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Resource* resource, const void* xbox_desc,
@@ -236,8 +244,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Reso
     BX_D3D_TRACE("XboxDevice", "CreatePlacedUnorderedAccessViewX");
     D3D12_UNORDERED_ACCESS_VIEW_DESC pc{};
     if (xbox_desc) std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
-    bx_xbox_host<ID3D12Device>(self)->CreateUnorderedAccessView(bx_xbox_unwrap_as(resource), nullptr,
-                                                                xbox_desc ? &pc : nullptr, bx_xbox_host_cpu_handle(dest));
+    bx_xbox_create_host_uav(bx_xbox_host<ID3D12Device>(self), bx_xbox_unwrap_as(resource), nullptr, xbox_desc ? &pc : nullptr,
+                            bx_xbox_host_cpu_handle(dest), "CreatePlacedUnorderedAccessViewX");
 }
 
 bool bx_xbox_try_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, D3D12_GPU_VIRTUAL_ADDRESS* host) {

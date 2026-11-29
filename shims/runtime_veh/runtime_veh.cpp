@@ -1363,6 +1363,49 @@ void init_config_and_logging() {
     }
 }
 
+// The console reports its type as the REG_DWORD ConsoleMode under
+// HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM, and a title can read it there instead
+// of calling XSystemGetDeviceType (target-build observation). The title maps 0x60 to Series S
+// (XSystemDeviceType XboxScarlettLockhart, 6), 0x64 to Series X (XboxScarlettAnaconda, 7) and
+// 0x68 to the Scarlett devkit (8); without the value it takes itself for a PC (1) and sizes its
+// memory for Series X. Published at attach, before any title code runs, from the profile that
+// XSystemGetDeviceType answers from, so the two always agree.
+constexpr DWORD kConsoleModeLockhart = 0x60;
+constexpr DWORD kConsoleModeAnaconda = 0x64;
+
+void publish_console_mode() {
+    using CreateKey = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, LPWSTR, DWORD, REGSAM,
+                                       LPSECURITY_ATTRIBUTES, PHKEY, LPDWORD);
+    using SetValue = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, DWORD, const BYTE*, DWORD);
+    using CloseKey = LSTATUS(WINAPI*)(HKEY);
+    // kernelbase is loaded in every process; resolving it here adds no import to this DLL.
+    const HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+    const auto create_key = kernelbase ? reinterpret_cast<CreateKey>(reinterpret_cast<void*>(
+        GetProcAddress(kernelbase, "RegCreateKeyExW"))) : nullptr;
+    const auto set_value = kernelbase ? reinterpret_cast<SetValue>(reinterpret_cast<void*>(
+        GetProcAddress(kernelbase, "RegSetValueExW"))) : nullptr;
+    const auto close_key = kernelbase ? reinterpret_cast<CloseKey>(reinterpret_cast<void*>(
+        GetProcAddress(kernelbase, "RegCloseKey"))) : nullptr;
+
+    const bool anaconda = g_config.profile == BX_PROFILE_ANACONDA;
+    const DWORD mode = anaconda ? kConsoleModeAnaconda : kConsoleModeLockhart;
+    LSTATUS status = ERROR_PROC_NOT_FOUND;
+    if (create_key && set_value && close_key) {
+        HKEY key = nullptr;
+        status = create_key(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM", 0,
+                            nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
+        if (status == ERROR_SUCCESS) {
+            status = set_value(key, L"ConsoleMode", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&mode),
+                               sizeof(mode));
+            close_key(key);
+        }
+    }
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "ConsoleMode=0x%lx profile=%s status=%ld", static_cast<unsigned long>(mode),
+                  anaconda ? "anaconda" : "lockhart", static_cast<long>(status));
+    bx_log_emit(status == ERROR_SUCCESS ? BX_LOG_INFO : BX_LOG_WARN, "runtime_veh", "console_mode", detail);
+}
+
 } // namespace
 
 extern "C" {
@@ -1432,6 +1475,7 @@ uint64_t bx_veh_get_clwb_trap_count(void) {
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         init_config_and_logging();
+        publish_console_mode();
         bx_veh_install();
         g_previous_filter = SetUnhandledExceptionFilter(log_unhandled_exception);
         bx_log_emit(BX_LOG_INFO, "runtime_veh", "attached",

@@ -422,6 +422,63 @@ int main() {
             q->Release();
         }
 
+        /* A full AutoSubmitDisabled queue stalls the enqueuer until Submit is called on another
+         * thread; it must not submit by itself (documented DSTORAGE_QUEUE_OPTIONS behaviour). A
+         * capacity-4 queue holds 3 requests (one slot stays free, as for the public queues). A
+         * worker enqueues 5: the fourth waits, and no destination changes until this thread calls
+         * Submit. */
+        {
+            XboxQueueDesc qd{};
+            qd.source_type = 1;
+            qd.capacity = 4;
+            qd.priority = 1;
+            qd.name = "xbox_full_held_queue";
+            qd.flags = 1;
+            IXboxDStorageQueue* q = nullptr;
+            check(factory->CreateQueueX(&qd, kXboxQueueIid, reinterpret_cast<void**>(&q)) == S_OK && q,
+                  "CreateQueueX(capacity 4, AutoSubmitDisabled) must succeed");
+            if (q) {
+                static uint8_t full_dst[5][16];
+                std::memset(full_dst, 0, sizeof(full_dst));
+                struct Job {
+                    IXboxDStorageQueue* q;
+                    const uint8_t* src;
+                    volatile LONG enqueued;
+                } job{q, payload + 32, 0};
+                auto worker = [](void* arg) -> DWORD {
+                    auto* j = static_cast<Job*>(arg);
+                    for (auto& dst : full_dst) {
+                        XboxRequest r{};
+                        r.options = 0x400000ull;
+                        r.destination = dst;
+                        r.destination_size = sizeof(dst);
+                        r.source_ptr = const_cast<uint8_t*>(j->src);
+                        r.source_size = sizeof(dst);
+                        j->q->EnqueueRequest(&r);
+                        InterlockedIncrement(&j->enqueued);
+                    }
+                    return 0;
+                };
+                HANDLE thread = CreateThread(nullptr, 0, worker, &job, 0, nullptr);
+                Sleep(500);
+                bool untouched = true;
+                for (auto& dst : full_dst) untouched = untouched && !copied(dst, 0);
+                check(untouched, "a full AutoSubmitDisabled queue must not run anything before Submit");
+                check(job.enqueued == 3, "the enqueue past capacity must wait for Submit (enqueued=%ld)",
+                      static_cast<long>(job.enqueued));
+                q->Submit();   // runs the three queued requests, freeing slots for the last two
+                check(thread && WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0,
+                      "Submit from another thread must release the waiting enqueue");
+                q->Submit();   // the last two requests
+                bool all = true;
+                for (auto& dst : full_dst) all = all && copied(dst, 5000);
+                check(all, "all five requests must run after Submit");
+                if (thread) CloseHandle(thread);
+                q->Close();
+                q->Release();
+            }
+        }
+
         /* A corrupted stream fails with the DirectStorage decompression error, not silently. */
         static uint8_t corrupted[sizeof(kZlibStream)];
         std::memcpy(corrupted, kZlibStream, sizeof(corrupted));

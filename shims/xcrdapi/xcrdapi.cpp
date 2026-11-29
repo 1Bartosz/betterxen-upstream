@@ -504,9 +504,12 @@ CopyResult fulfill_request(HANDLE file, const Request& request) {
 }
 
 // Each queue is drained serially, in FIFO order, by a single threadpool work item.
-// A `blocking` queue makes a full enqueue wait for a free slot (submitting what is
-// pending first) instead of failing with ERROR_BUSY. A non-zero `auto_submit`
-// submits once that many entries are waiting. The public DirectStorage queues use
+// A `blocking` queue makes a full enqueue wait for a free slot instead of failing
+// with ERROR_BUSY. A non-zero `auto_submit` submits once that many entries are
+// waiting, and a full queue submits what is pending before it waits. With
+// `auto_submit` 0 (Xbox DSTORAGE_QUEUE_OPTIONS.AutoSubmitDisabled) nothing runs
+// before Submit: a full queue stalls the enqueuer until Submit is called on
+// another thread and the drain frees a slot. The public DirectStorage queues use
 // both; the BetterXen synthetic queues use neither.
 class WorkQueue final : public Object<Queue, queue_iid> {
 public:
@@ -675,7 +678,7 @@ private:
             if (closed_) return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
             if (size_ < capacity_) return S_OK;
             if (!blocking_) return HRESULT_FROM_WIN32(ERROR_BUSY);
-            if (submitted_ < size_) submit();
+            if (auto_submit_ && submitted_ < size_) submit();
             SleepConditionVariableSRW(&space_, &mutex_, INFINITE, 0);
         }
     }

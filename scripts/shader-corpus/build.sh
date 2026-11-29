@@ -60,4 +60,7 @@ if [ "$failures" -ne 0 ]; then
     echo "FAIL: shader corpus ($failures kernel(s) failed)"
     exit 1
 fi
+# Sums of the compiled inputs, so two people with the compilers can confirm they hold the same
+# corpus (README, "Reproducibility"). Local only, like every other output.
+(cd "$out" && shasum -a 256 ./*.xs.cso ./*.pc.cso > SHA256SUMS)
 echo "PASS: shader corpus built in $out"

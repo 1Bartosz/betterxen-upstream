@@ -11,9 +11,11 @@ does not match raises instead of guessing.
 - FSPX (the ACCC payload): a 16-byte header (magic `FSPX`, version, section count, total size),
   then one 16-byte entry per section: kind, offset, size, reserved (0). Offsets are relative to
   the start of the payload.
-- Section kind 6 holds the code. It starts with `v_nop_xbox_data` instructions (a VOP3 word
-  whose top 16 bits are 0xD580, plus one literal: 12 bytes each) that carry the shader hash,
-  followed by gfx1030 machine code ending in `s_endpgm`.
+- Section kind 6 holds the code. It starts with `v_nop_xbox_data` instructions that carry the
+  shader hash, followed by gfx1030 machine code ending in `s_endpgm`. A `v_nop_xbox_data` is the
+  public VOP3 `v_nop` opcode (top 16 bits of the first word 0xD580) whose third source operand is
+  a 32-bit literal (operand value 255), which makes it 12 bytes; the public decoder rejects that
+  form. A plain `v_nop` (8 bytes, no literal) is ordinary code and is not skipped.
 """
 
 import argparse
@@ -23,8 +25,11 @@ import sys
 
 FSPX_MAGIC = b"FSPX"
 CODE_SECTION_KIND = 6
-XBOX_DATA_NOP_HIGH = 0xD580
-XBOX_DATA_NOP_BYTES = 12
+XBOX_DATA_NOP_HIGH = 0xD580     # VOP3 v_nop, top 16 bits of the first word
+XBOX_DATA_NOP_BYTES = 12        # two VOP3 words and one 32-bit literal
+VOP3_SRC2_SHIFT = 18            # second word: src0 [8:0], src1 [17:9], src2 [26:18]
+VOP3_OPERAND_MASK = 0x1FF
+OPERAND_LITERAL = 255           # public gfx10 operand value for "a 32-bit literal follows"
 S_ENDPGM = 0xBF810000
 
 
@@ -78,10 +83,19 @@ def code_section(payload):
     return payload[offset:offset + size]
 
 
+def is_xbox_data_nop(code):
+    """True when `code` starts with a v_nop whose third source operand is a literal."""
+    if len(code) < XBOX_DATA_NOP_BYTES:
+        return False
+    first, second = struct.unpack_from("<II", code, 0)
+    return (first >> 16 == XBOX_DATA_NOP_HIGH
+            and (second >> VOP3_SRC2_SHIFT) & VOP3_OPERAND_MASK == OPERAND_LITERAL)
+
+
 def strip_xbox_data(code):
     """Return (machine code, number of v_nop_xbox_data skipped)."""
     skipped = 0
-    while len(code) >= XBOX_DATA_NOP_BYTES and struct.unpack_from("<I", code, 0)[0] >> 16 == XBOX_DATA_NOP_HIGH:
+    while is_xbox_data_nop(code):
         code = code[XBOX_DATA_NOP_BYTES:]
         skipped += 1
     return code, skipped

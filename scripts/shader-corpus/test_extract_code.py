@@ -12,7 +12,11 @@ spec.loader.exec_module(ec)
 
 S_NOP = struct.pack("<I", 0xBF800000)  # public gfx10 encoding of s_nop 0
 S_ENDPGM = struct.pack("<I", 0xBF810000)
-XBOX_DATA = struct.pack("<III", 0xD580AA64, 0x03FF2159, 0x02274AC7)
+# Synthetic, not compiler output: the v_nop opcode with made-up low bits, a second word whose
+# third source operand is 255 (literal) with made-up low bits, and a made-up literal.
+XBOX_DATA = struct.pack("<III", 0xD5801111, 0x03FC2222, 0x33333333)
+# The public VOP3 encoding of a plain `v_nop` (llvm-mc -mcpu=gfx1030): 8 bytes, no literal.
+V_NOP_E64 = struct.pack("<II", 0xD5800000, 0x02010080)
 
 
 def fspx(sections, total=None):
@@ -46,6 +50,18 @@ class ExtractTests(unittest.TestCase):
         extracted, skipped = ec.extract(container)
         self.assertEqual(skipped, 3)
         self.assertEqual(extracted, S_NOP + S_ENDPGM)
+
+    def test_plain_v_nop_is_code_not_xbox_data(self):
+        # A plain v_nop at the start of the code must not be skipped as 12 bytes, which would
+        # misalign everything after it.
+        code = V_NOP_E64 + S_NOP + S_ENDPGM
+        container = dxbc([(b"ACCC", fspx([(6, code)]))])
+        self.assertEqual(ec.extract(container), (code, 0))
+
+    def test_plain_v_nop_after_xbox_data_is_kept(self):
+        code = XBOX_DATA * 2 + V_NOP_E64 + S_ENDPGM
+        container = dxbc([(b"ACCC", fspx([(6, code)]))])
+        self.assertEqual(ec.extract(container), (V_NOP_E64 + S_ENDPGM, 2))
 
     def test_no_xbox_data_nops(self):
         container = dxbc([(b"ACCC", fspx([(6, S_NOP + S_ENDPGM)]))])

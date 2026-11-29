@@ -9,7 +9,8 @@ For each kernel in [`hlsl/`](hlsl), three compilers produce:
 
 - the **console container** a title would ship: DXBC with `DXIL` **and** an `ACCC` chunk whose
   payload is an `FSPX` package holding the RDNA 2 code;
-- **Microsoft's console ISA listing** for the same source, with encodings;
+- **the console compiler's listing** of the RDNA 2 code for the same source, with encodings (compiler output, not
+  Microsoft documentation);
 - **PC DXIL** from the public DXC, which runs on D3DMetal today and gives the reference result.
 
 ## What is committed and what is not
@@ -21,8 +22,23 @@ For each kernel in [`hlsl/`](hlsl), three compilers produce:
 | Layout facts derived from our own outputs (below) | |
 
 The console compilers come from authorized GDK material and run on BetterXen's own HLSL only.
-Their outputs stay in `target/shader-corpus/` (git-ignored) until the project confirms they may be
-published. Run the compilers in a scratch bottle, never in a title's bottle.
+Their outputs stay in `target/shader-corpus/` (git-ignored) and are never committed. Run the
+compilers in a scratch bottle, never in a title's bottle.
+
+The layout facts below are derived from those outputs and **are** published in this file. Whether
+that is covered, and what it means for the clean-room rule on `shader-transpiler/`, is a
+maintainer decision that this pull request waits for (#650, review point 1).
+
+## Reproducibility
+
+The corpus can only be rebuilt by someone who has the GDK compilers. CI cannot rebuild it, and a
+contributor without the GDK cannot reproduce its inputs. That limits what the corpus proves: it
+checks a translator against shaders with known source, on the word of whoever built it.
+
+To let two people with access confirm they hold the same inputs, `build.sh` writes
+`target/shader-corpus/SHA256SUMS` with the SHA-256 of every `.xs.cso` and `.pc.cso`. The sums are
+not listed here yet: they are worth committing only once two independent builds agree, which
+also shows whether the compilers' output is deterministic.
 
 ## Building
 
@@ -61,9 +77,10 @@ LLVM's public `gfx1030` disassembler (2026-11-28, Apple Silicon, CrossOver 26.3)
 - **`FSPX`:** a 16-byte header (magic `FSPX`, version `1`, section count, total size equal to the
   payload size), then one 16-byte entry per section: kind, offset from the start of the payload,
   size, and a reserved `0`. The corpus containers have four sections, of kinds 0, 1, 6 and 7.
-- **Code:** section kind 6. It starts with `v_nop_xbox_data` instructions, a console-only VOP3
-  opcode (top 16 bits `0xD580`) with one literal, 12 bytes each, that carry the shader hash. Every
-  corpus kernel has three. They are followed by `gfx1030` machine code ending in `s_endpgm`, then
+- **Code:** section kind 6. It starts with `v_nop_xbox_data` instructions that carry the shader
+  hash: the public VOP3 `v_nop` opcode (top 16 bits `0xD580`) with a literal as its third source
+  operand, 12 bytes each, a form the public decoder rejects. A plain `v_nop` (8 bytes) is ordinary
+  code. Every corpus kernel has three `v_nop_xbox_data`. They are followed by `gfx1030` machine code ending in `s_endpgm`, then
   padding.
 - **Two console backends.** `xdxc`'s `ACCC` code comes from its ACO step; the PIX compiler's
   listing comes from its NewBE step. They generate different code for the same source (for example,

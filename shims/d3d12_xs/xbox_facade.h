@@ -179,6 +179,14 @@ D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title);
 /* True, with the host address in *host, when `title` lies in memory this layer has a host buffer
  * for; false (and *host untouched) otherwise. */
 bool bx_xbox_try_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, D3D12_GPU_VIRTUAL_ADDRESS* host);
+/* Title memory bound as index or vertex data (placed_x.cpp). Finds the host buffer that holds
+ * [title, title + size), creating one for plain title memory that has none, gives its address
+ * in *host and records the range on `list` so that it is copied from the title memory when the
+ * list is submitted. False when the memory is not readable or no buffer could be made. */
+bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size,
+                               D3D12_GPU_VIRTUAL_ADDRESS* host);
+void bx_xbox_bound_memory_reset(IUnknown* host_list);
+void bx_xbox_refresh_bound_memory(ID3D12CommandList* const* host_lists, UINT count);
 UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type);
 void bx_xbox_descriptor_heap_forget(IUnknown* host);
 /* Records title-visible memory (from XMemAlloc) for a host resource; freed when it is released. */

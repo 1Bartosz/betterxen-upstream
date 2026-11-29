@@ -1,18 +1,22 @@
 /*
- * Conformance test: index and vertex bindings at a title address that has no host buffer behind it
- * must not reach the host Direct3D 12 implementation.
+ * Conformance test: index and vertex bindings at a title address this layer cannot give a host
+ * buffer must not reach the host Direct3D 12 implementation.
  *
  * Contract: on the console a GPU virtual address is the title's own address, so a title binds
  * index and vertex data that lives in plain title memory, with no Direct3D resource created for
- * it (observed in a project-authorized target build: a 384 KiB index buffer and a 1.1 MiB vertex
- * buffer bound this way every frame). BetterXen has a host buffer only for memory it created a
- * resource for. Passed through unchanged, such an address is not a host address, and D3DMetal
- * dereferences the buffer it fails to find: the process dies with a null read inside
- * IASetIndexBuffer. Without the fix the failure mode of this test is that crash.
+ * it. BetterXen gives such memory a host buffer when it is bound (drawing from it is covered by
+ * test_d3d12_title_memory_geometry). When it cannot, because the address is not readable memory,
+ * the address must still not be passed through: it is not a host address, and D3DMetal
+ * dereferences the buffer it fails to find (a null read inside IASetIndexBuffer). The binding is
+ * then left empty (Direct3D 12 defines a null binding) and the call is logged as unimplemented.
  *
- * With the fix the binding is left empty (Direct3D 12 defines a null binding) and the call is
- * logged as unimplemented. A binding at an address inside a resource BetterXen created is still
- * translated and is not logged.
+ * Checked here, recording into an Xbox-layout command list:
+ *   - bindings inside a buffer BetterXen created, and in plain committed title memory: accepted,
+ *     not logged;
+ *   - bindings in reserved but uncommitted address space: left empty, each logged exactly once;
+ *   - null bindings: unchanged, not logged;
+ *   - the list still closes.
+ * Before either fix the failure mode was the null read.
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
  * 27 CreateCommittedResource, 48 CreateCommandQueueX, 73 CreateCommandListX; resource 11
@@ -149,12 +153,16 @@ int main() {
     // Plain title memory: no Direct3D resource was created for it.
     auto* plain = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64 * 1024, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     CHECK(plain != nullptr, "VirtualAlloc(64 KiB)");
-    if (!queue || !allocator || !list || !backed || !plain) {
+    // Address space that is reserved but not committed: there is nothing to copy from.
+    auto* unreadable = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64 * 1024, MEM_RESERVE, PAGE_NOACCESS));
+    CHECK(unreadable != nullptr, "VirtualAlloc(64 KiB, reserve only)");
+    if (!queue || !allocator || !list || !backed || !plain || !unreadable) {
         std::fprintf(stderr, "FAIL: test_d3d12_unbacked_buffers: setup\n");
         return 1;
     }
     const D3D12_GPU_VIRTUAL_ADDRESS backed_va = slot<GetGpuVaFn>(backed, kResGetGpuVirtualAddress)(backed);
     const auto plain_va = reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(plain);
+    const auto unreadable_va = reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(unreadable);
     CHECK(backed_va != 0, "the committed buffer reports a GPU address");
 
     const std::string before = read_log();
@@ -168,16 +176,30 @@ int main() {
     slot<SetVertexFn>(list, kListIASetVertexBuffers)(list, 0, 1, &backed_vertex);
     CHECK(true, "bindings inside a created buffer returned");
 
-    // 2. Bindings in plain title memory: the process must survive them.
+    // 2. Bindings in plain committed title memory: given a host buffer, not logged.
     const D3D12_INDEX_BUFFER_VIEW plain_index{plain_va, 4096, DXGI_FORMAT_R16_UINT};
     slot<SetIndexFn>(list, kListIASetIndexBuffer)(list, &plain_index);
-    CHECK(true, "IASetIndexBuffer at a title address without a host buffer returned");
-    // Two vertex streams: the first backed, the second not. Only the second is emptied.
-    const D3D12_VERTEX_BUFFER_VIEW streams[2] = {backed_vertex, {plain_va + 4096, 4096, 16}};
-    slot<SetVertexFn>(list, kListIASetVertexBuffers)(list, 0, 2, streams);
-    CHECK(true, "IASetVertexBuffers with one stream in plain title memory returned");
+    const D3D12_VERTEX_BUFFER_VIEW plain_vertex{plain_va + 4096, 4096, 16};
+    slot<SetVertexFn>(list, kListIASetVertexBuffers)(list, 0, 1, &plain_vertex);
+    CHECK(true, "bindings in plain title memory returned");
+    {
+        const std::string now = read_log();
+        if (!now.empty()) {
+            CHECK(count_of(now, kIndexStub) == index_before && count_of(now, kVertexStub) == vertex_before,
+                  "bindings in plain title memory are not logged as unimplemented");
+        }
+    }
 
-    // 3. Null bindings stay null bindings and are not logged.
+    // 3. Bindings in address space with no memory behind it: the process must survive them.
+    const D3D12_INDEX_BUFFER_VIEW unreadable_index{unreadable_va, 4096, DXGI_FORMAT_R16_UINT};
+    slot<SetIndexFn>(list, kListIASetIndexBuffer)(list, &unreadable_index);
+    CHECK(true, "IASetIndexBuffer at an unreadable title address returned");
+    // Two vertex streams: the first backed, the second not. Only the second is emptied.
+    const D3D12_VERTEX_BUFFER_VIEW streams[2] = {backed_vertex, {unreadable_va + 4096, 4096, 16}};
+    slot<SetVertexFn>(list, kListIASetVertexBuffers)(list, 0, 2, streams);
+    CHECK(true, "IASetVertexBuffers with one stream at an unreadable address returned");
+
+    // 4. Null bindings stay null bindings and are not logged.
     slot<SetIndexFn>(list, kListIASetIndexBuffer)(list, nullptr);
     const D3D12_INDEX_BUFFER_VIEW zero_index{0, 0, DXGI_FORMAT_R16_UINT};
     slot<SetIndexFn>(list, kListIASetIndexBuffer)(list, &zero_index);
@@ -189,15 +211,16 @@ int main() {
     const std::string after = read_log();
     if (!after.empty()) {
         CHECK(count_of(after, kIndexStub) - index_before == 1,
-              "exactly the unbacked index binding is logged as unimplemented (logged %zu time(s))",
+              "exactly the unreadable index binding is logged as unimplemented (logged %zu time(s))",
               count_of(after, kIndexStub) - index_before);
         CHECK(count_of(after, kVertexStub) - vertex_before == 1,
-              "exactly the unbacked vertex stream is logged as unimplemented (logged %zu time(s))",
+              "exactly the unreadable vertex stream is logged as unimplemented (logged %zu time(s))",
               count_of(after, kVertexStub) - vertex_before);
     } else {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
 
+    VirtualFree(unreadable, 0, MEM_RELEASE);
     VirtualFree(plain, 0, MEM_RELEASE);
     for (void* object : {backed, list, allocator, queue, dev}) slot<ReleaseFn>(object, kRelease)(object);
     std::printf("%s: test_d3d12_unbacked_buffers (%d of %d checks passed)\n", g_failed ? "FAIL" : "PASS", g_checks - g_failed,

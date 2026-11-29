@@ -1,6 +1,6 @@
 # Working Method: the Blocker Queue
 
-**Status: proposed**, together with the matching change to [AGENTS.md §0](../../AGENTS.md).
+**Status: in effect since 2026-11-29** (#662), together with [AGENTS.md §0](../../AGENTS.md). The pinned ladder issue is #663.
 
 BetterXen is built by collaborators who each have the project-authorized target build and who work by pointing a coding agent at this repository and saying **"work"**. This document is written for that. It answers one question for an agent that has just been told to work: *what is the single most useful thing to do now, and how do I do it without colliding with the other agents?*
 
@@ -175,7 +175,7 @@ Everything else is the queue.
 
 ## Starting the queue
 
-The queue starts with what the first target-build runs already found. Each line becomes a blocker issue or a tooling issue when this proposal is accepted.
+The queue starts with what the first target-build runs already found. Each line was filed as an issue on 2026-11-29 (#664–#680); the table is kept as a record of the starting point, and the issues are the live state.
 
 | Stage | Signature or task | Track |
 | --- | --- | --- |

@@ -217,17 +217,18 @@ void STDMETHODCALLTYPE bx_xbox_list_om_set_render_targets(void* self, UINT count
 namespace {
 
 /* On the console a GPU virtual address is the title's own address, so a title can bind index and
- * vertex data that lives in plain title memory, with no Direct3D resource created for it. This
- * layer has a host buffer only for memory it was told about (placed and committed resources).
- * An address without one must not reach the host: it is not a host address, and D3DMetal
- * dereferences the buffer it fails to find (a null read under IASetIndexBuffer). Such a binding
- * is left empty and logged as unimplemented; the first few are logged with their details.
- * Supplying the data (a host buffer filled from the title memory) is separate work. */
+ * vertex data that lives in plain title memory, with no Direct3D resource created for it.
+ * bx_xbox_bind_title_memory (placed_x.cpp) gives such a range a host buffer and has it refreshed
+ * when the list is submitted. When that is not possible (the memory is not readable, or no
+ * buffer could be made) the address must still not reach the host: it is not a host address,
+ * and D3DMetal dereferences the buffer it fails to find (a null read under IASetIndexBuffer).
+ * The binding is then left empty and logged as unimplemented; the first few are logged with
+ * their details. */
 void note_unbacked(const char* what, D3D12_GPU_VIRTUAL_ADDRESS address, UINT size, const char* stub) {
     static std::atomic<uint32_t> noted{0};
     if (noted.fetch_add(1) < 8) {
         char detail[128];
-        std::snprintf(detail, sizeof(detail), "%s at 0x%llx (%u bytes) has no host buffer; the binding is left empty", what,
+        std::snprintf(detail, sizeof(detail), "%s at 0x%llx (%u bytes) cannot get a host buffer; the binding is left empty", what,
                       static_cast<unsigned long long>(address), size);
         bx_log_emit(BX_LOG_WARN, "d3d12_xs", "unbacked_buffer", detail);
     }
@@ -243,7 +244,9 @@ void STDMETHODCALLTYPE bx_xbox_list_ia_set_vertex_buffers(void* self, UINT start
     const UINT n = count > 32 ? 32 : count;
     for (UINT i = 0; views && i < n; ++i) {
         host[i] = views[i];
-        if (views[i].BufferLocation && !bx_xbox_try_host_gpu_va(views[i].BufferLocation, &host[i].BufferLocation)) {
+        if (views[i].BufferLocation &&
+            !bx_xbox_bind_title_memory(bx_xbox_host<ID3D12GraphicsCommandList>(self), views[i].BufferLocation, views[i].SizeInBytes,
+                                       &host[i].BufferLocation)) {
             note_unbacked("vertex buffer", views[i].BufferLocation, views[i].SizeInBytes,
                           "IASetVertexBuffers(title memory without a host buffer)");
             host[i] = D3D12_VERTEX_BUFFER_VIEW{};
@@ -257,7 +260,9 @@ void STDMETHODCALLTYPE bx_xbox_list_ia_set_index_buffer(void* self, const D3D12_
     D3D12_INDEX_BUFFER_VIEW host{};
     if (view) {
         host = *view;
-        if (view->BufferLocation && !bx_xbox_try_host_gpu_va(view->BufferLocation, &host.BufferLocation)) {
+        if (view->BufferLocation &&
+            !bx_xbox_bind_title_memory(bx_xbox_host<ID3D12GraphicsCommandList>(self), view->BufferLocation, view->SizeInBytes,
+                                       &host.BufferLocation)) {
             note_unbacked("index buffer", view->BufferLocation, view->SizeInBytes,
                           "IASetIndexBuffer(title memory without a host buffer)");
             view = nullptr;

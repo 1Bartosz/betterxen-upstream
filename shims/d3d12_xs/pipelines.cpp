@@ -324,6 +324,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator*
     ID3D12PipelineState* host = host_pipeline(pso, &is_null);
     set_list_null(list, is_null);
     bx_xbox_gpu_writes_reset(list);
+    bx_xbox_bound_memory_reset(list);
     return list->Reset(bx_xbox_unwrap_as(allocator), host);
 }
 

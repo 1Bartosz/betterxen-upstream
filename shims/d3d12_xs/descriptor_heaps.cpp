@@ -214,6 +214,28 @@ void STDMETHODCALLTYPE bx_xbox_list_om_set_render_targets(void* self, UINT count
                                                                        dsv ? &host_dsv : nullptr);
 }
 
+namespace {
+
+/* On the console a GPU virtual address is the title's own address, so a title can bind index and
+ * vertex data that lives in plain title memory, with no Direct3D resource created for it. This
+ * layer has a host buffer only for memory it was told about (placed and committed resources).
+ * An address without one must not reach the host: it is not a host address, and D3DMetal
+ * dereferences the buffer it fails to find (a null read under IASetIndexBuffer). Such a binding
+ * is left empty and logged as unimplemented; the first few are logged with their details.
+ * Supplying the data (a host buffer filled from the title memory) is separate work. */
+void note_unbacked(const char* what, D3D12_GPU_VIRTUAL_ADDRESS address, UINT size, const char* stub) {
+    static std::atomic<uint32_t> noted{0};
+    if (noted.fetch_add(1) < 8) {
+        char detail[128];
+        std::snprintf(detail, sizeof(detail), "%s at 0x%llx (%u bytes) has no host buffer; the binding is left empty", what,
+                      static_cast<unsigned long long>(address), size);
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "unbacked_buffer", detail);
+    }
+    BX_STUB_LOG("d3d12_xs.dll", stub);
+}
+
+} // namespace
+
 void STDMETHODCALLTYPE bx_xbox_list_ia_set_vertex_buffers(void* self, UINT start, UINT count,
                                                           const D3D12_VERTEX_BUFFER_VIEW* views) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "IASetVertexBuffers");
@@ -221,7 +243,11 @@ void STDMETHODCALLTYPE bx_xbox_list_ia_set_vertex_buffers(void* self, UINT start
     const UINT n = count > 32 ? 32 : count;
     for (UINT i = 0; views && i < n; ++i) {
         host[i] = views[i];
-        host[i].BufferLocation = bx_xbox_host_gpu_va(views[i].BufferLocation);
+        if (views[i].BufferLocation && !bx_xbox_try_host_gpu_va(views[i].BufferLocation, &host[i].BufferLocation)) {
+            note_unbacked("vertex buffer", views[i].BufferLocation, views[i].SizeInBytes,
+                          "IASetVertexBuffers(title memory without a host buffer)");
+            host[i] = D3D12_VERTEX_BUFFER_VIEW{};
+        }
     }
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->IASetVertexBuffers(start, n, views ? host : nullptr);
 }
@@ -231,7 +257,11 @@ void STDMETHODCALLTYPE bx_xbox_list_ia_set_index_buffer(void* self, const D3D12_
     D3D12_INDEX_BUFFER_VIEW host{};
     if (view) {
         host = *view;
-        host.BufferLocation = bx_xbox_host_gpu_va(view->BufferLocation);
+        if (view->BufferLocation && !bx_xbox_try_host_gpu_va(view->BufferLocation, &host.BufferLocation)) {
+            note_unbacked("index buffer", view->BufferLocation, view->SizeInBytes,
+                          "IASetIndexBuffer(title memory without a host buffer)");
+            view = nullptr;
+        }
     }
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->IASetIndexBuffer(view ? &host : nullptr);
 }

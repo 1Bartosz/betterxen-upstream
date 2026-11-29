@@ -184,18 +184,20 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource_x(void* self,
                                                                      void** ppv) {
     BX_D3D_TRACE("XboxDevice", "CreateCommittedResourceX");
     if (!xbox_desc) return E_INVALIDARG;
-    // D3D12XBOX_RESOURCE_DESC begins with the PC description; DccOptions (a 32-bit enum) follows it.
+    // D3D12XBOX_RESOURCE_DESC begins with the PC description; DccOptions follows it. DccOptions is
+    // a struct of two 32-bit enums, CompressionLevel and ColorTransform; every value of either
+    // selects some form of colour compression (CompressionLevel 0 is 64B, not "none").
     D3D12_RESOURCE_DESC desc{};
     std::memcpy(&desc, xbox_desc, sizeof(desc));
-    UINT32 dcc = 0;
-    std::memcpy(&dcc, static_cast<const char*>(xbox_desc) + sizeof(desc), sizeof(dcc));
-    if (dcc) {
-        static std::atomic<UINT> logged{0};
-        if (logged.fetch_add(1) < 8) {
-            char detail[96];
-            std::snprintf(detail, sizeof(detail), "DccOptions=0x%x ignored (no colour compression on the host)", dcc);
-            bx_log_emit(BX_LOG_INFO, "d3d12_xs", "CreateCommittedResourceX", detail);
-        }
+    UINT32 dcc[2] = {};
+    std::memcpy(dcc, static_cast<const char*>(xbox_desc) + sizeof(desc), sizeof(dcc));
+    static std::atomic<UINT> logged{0};
+    if (logged.fetch_add(1) < 8) {
+        char detail[128];
+        std::snprintf(detail, sizeof(detail),
+                      "DccOptions CompressionLevel=%u ColorTransform=%u ignored (no colour compression on the host)",
+                      dcc[0], dcc[1]);
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "CreateCommittedResourceX", detail);
     }
     return bx_xbox_device_create_committed_resource(self, heap, flags, &desc, state, clear, riid, ppv);
 }

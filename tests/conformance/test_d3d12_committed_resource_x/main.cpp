@@ -1,7 +1,7 @@
 /*
  * CreateCommittedResourceX (Xbox device table slot 76): CreateCommittedResource with a
- * D3D12XBOX_RESOURCE_DESC, which is the PC D3D12_RESOURCE_DESC followed by a 32-bit DccOptions
- * (authorized GDK header). The resource must be created with the PC part of the description,
+ * D3D12XBOX_RESOURCE_DESC, which is the PC D3D12_RESOURCE_DESC followed by DccOptions, a struct of
+ * two 32-bit enums, CompressionLevel and ColorTransform (authorized GDK header). The resource must be created with the PC part of the description,
  * whatever DccOptions says, and its memory requested through XMemAlloc like any committed
  * resource (AllocatorId D3D 128, ObjectType Resource 4), so a title hooking XMemAlloc sees it.
  */
@@ -21,11 +21,16 @@ extern "C" __declspec(dllimport) VOID WINAPI XMemFreeDefault(PVOID, ULONGLONG);
 namespace {
 
 // D3D12XBOX_RESOURCE_DESC, written out from the GDK header's field list.
+struct DccOptions {
+    UINT32 CompressionLevel;   // D3D12XBOX_DCC_COMPRESSION_LEVEL: 64B 0, 128B 1, 256B 2, DEFAULT 3
+    UINT32 ColorTransform;     // D3D12XBOX_DCC_COLOR_TRANSFORM: 0..3
+};
 struct XboxResourceDesc {
     D3D12_RESOURCE_DESC pc;
-    UINT32 DccOptions;
+    DccOptions Dcc;
 };
-static_assert(offsetof(XboxResourceDesc, DccOptions) == 56, "DccOptions follows the 56-byte PC description");
+static_assert(offsetof(XboxResourceDesc, Dcc) == 56, "DccOptions follows the 56-byte PC description");
+static_assert(sizeof(XboxResourceDesc) == 64, "DccOptions is two 32-bit enums");
 
 constexpr ULONGLONG kD3DResource = (128ull << 16) | 4;
 int g_d3d_requests = 0;
@@ -110,7 +115,7 @@ int main() {
     target.pc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     target.pc.SampleDesc.Count = 1;
     target.pc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    target.DccOptions = 0x1;   // any compression request: the host has none
+    target.Dcc = {2, 3};   // 256B with a correlated colour transform: the host has no compression
     create_and_check(dev, target, "render target with DccOptions");
 
     XboxResourceDesc buffer{};

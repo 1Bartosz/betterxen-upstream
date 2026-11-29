@@ -91,6 +91,23 @@ static_assert(sizeof(XgPlaneLayout) == 1736, "XG_PLANE_LAYOUT");
 static_assert(sizeof(XgResourceLayout) == 6976, "XG_RESOURCE_LAYOUT");
 
 
+struct XgPackedMipDesc {
+    UINT8 NumStandardMips;
+    UINT8 NumPackedMips;
+    UINT32 NumTilesForPackedMips;
+    UINT32 StartTileIndexInOverallResource;
+};
+struct XgTileShape {
+    UINT32 Width, Height, Depth;
+};
+struct XgSubresourceTiling {
+    UINT32 WidthInTiles;
+    UINT16 HeightInTiles;
+    UINT16 DepthInTiles;
+    UINT32 StartTileIndexInOverallResource;
+};
+static_assert(sizeof(XgPackedMipDesc) == 12 && sizeof(XgSubresourceTiling) == 12, "tiling structures");
+
 // The interface the DLL implements. It is declared, like the structures it uses, outside the anonymous namespace: with internal
 // linkage and no derived class in this file, GCC may treat calls through it as unreachable.
 class Computer {
@@ -109,7 +126,7 @@ public:
                                         UINT32 slice_pitch) = 0;
     virtual HRESULT CopyFromSubresource(void* linear, UINT32 plane, UINT32 sub, UINT32 sample, const void* base,
                                         UINT32 row_pitch, UINT32 slice_pitch) = 0;
-    virtual HRESULT GetResourceTiling(UINT32*, void*, void*, UINT32*, UINT32, void*) = 0;
+    virtual HRESULT GetResourceTiling(UINT32*, XgPackedMipDesc*, XgTileShape*, UINT32*, UINT32, XgSubresourceTiling*) = 0;
     virtual HRESULT GetTextureViewDescriptor(UINT32, void*) = 0;
     virtual bool IsTiledResource() = 0;
     virtual HRESULT GetSwizzlePatternInfo(UINT32, void*) = 0;
@@ -328,6 +345,98 @@ void test_refusals_and_suggest(SuggestFn suggest) {
 
 }  // namespace
 
+// GetResourceTiling against the public D3D12 standard tile shapes, with BetterXen's linear mip
+// sizes for the packed tail. All expected numbers are worked out here by hand.
+bool tiling_is(const XgSubresourceTiling& t, UINT32 w, UINT16 h, UINT16 d, UINT32 start) {
+    return t.WidthInTiles == w && t.HeightInTiles == h && t.DepthInTiles == d && t.StartTileIndexInOverallResource == start;
+}
+
+void test_tiling_limits_and_methods() {
+    // 2D RGBA8 1024x1024, 11 mips, 2 slices: 128x128 tiles. Mips 0-3 are standard
+    // (8x8 + 4x4 + 2x2 + 1x1 = 85 tiles); mips 4-10 pack into one 64 KiB tile per slice
+    // (pitches 256 bytes: 16384 + 8192 + 4096 + 2048 + 1024 + 512 + 256 = 32512 bytes).
+    auto d = tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, 1024, 1024, 11, kLayoutLinear);
+    d.DepthOrArraySize = 2;
+    Computer* c = nullptr;
+    check(g_create(&d, &c) == S_OK && c, "2D array for tiling created");
+    if (c) {
+        UINT32 total = 0, count = 22;
+        XgPackedMipDesc packed{};
+        XgTileShape shape{};
+        XgSubresourceTiling t[22]{};
+        check(c->GetResourceTiling(&total, &packed, &shape, &count, 0, t) == S_OK, "GetResourceTiling 2D");
+        check(total == 172 && count == 22, "2D: 86 tiles per slice, 172 in all, 22 subresources");
+        check(shape.Width == 128 && shape.Height == 128 && shape.Depth == 1, "2D RGBA8 tile shape 128x128x1");
+        check(packed.NumStandardMips == 4 && packed.NumPackedMips == 7 && packed.NumTilesForPackedMips == 1 &&
+                  packed.StartTileIndexInOverallResource == 85,
+              "2D packed mips: 4 standard, 7 packed into 1 tile starting at 85");
+        check(tiling_is(t[0], 8, 8, 1, 0) && tiling_is(t[1], 4, 4, 1, 64) && tiling_is(t[2], 2, 2, 1, 80) &&
+                  tiling_is(t[3], 1, 1, 1, 84),
+              "2D standard mip tilings of slice 0");
+        check(tiling_is(t[4], 0, 0, 0, 0xFFFFFFFFu) && tiling_is(t[10], 0, 0, 0, 0xFFFFFFFFu),
+              "2D packed mips have no tiling of their own");
+        check(tiling_is(t[11], 8, 8, 1, 86) && tiling_is(t[14], 1, 1, 1, 170), "2D slice 1 starts after slice 0's 86 tiles");
+        check(c->AddRef() == 2 && c->Release() == 1, "AddRef and Release count references");
+        check(!c->IsTiledResource(), "a linear layout is not a tiled resource");
+        unsigned char scratch[256]{};
+        check(c->GetTextureViewDescriptor(0, scratch) == E_NOTIMPL && c->GetSwizzlePatternInfo(0, scratch) == E_NOTIMPL,
+              "unimplemented methods report E_NOTIMPL (and are logged)");
+        c->Release();
+    }
+
+    // 3D R8 256x256x64, 2 mips: 64x32x32 tiles. Mip 0: 4x8x2 = 64 tiles; mip 1 (128x128x32): 2x4x1 = 8.
+    XgResourceDesc v = tex2d(DXGI_FORMAT_R8_UNORM, 256, 256, 2, kLayoutLinear);
+    v.Dimension = 4;   // XG_RESOURCE_DIMENSION_TEXTURE3D
+    v.DepthOrArraySize = 64;
+    c = nullptr;
+    check(g_create(&v, &c) == S_OK && c, "3D texture created");
+    if (c) {
+        UINT32 total = 0, count = 2;
+        XgPackedMipDesc packed{};
+        XgTileShape shape{};
+        XgSubresourceTiling t[2]{};
+        check(c->GetResourceTiling(&total, &packed, &shape, &count, 0, t) == S_OK, "GetResourceTiling 3D");
+        check(shape.Width == 64 && shape.Height == 32 && shape.Depth == 32, "3D one-byte tile shape 64x32x32");
+        check(total == 72 && packed.NumStandardMips == 2 && packed.NumPackedMips == 0, "3D: 72 tiles, no packed mips");
+        check(tiling_is(t[0], 4, 8, 2, 0) && tiling_is(t[1], 2, 4, 1, 64), "3D mip tilings count depth tiles");
+        std::vector<uint8_t> tiled(1 << 20), linear(1 << 20);
+        check(c->CopyIntoSubresource(tiled.data(), 0, 2, linear.data(), 256, 65536) == E_INVALIDARG &&
+                  c->CopyFromSubresource(linear.data(), 0, 2, 0, tiled.data(), 256, 65536) == E_INVALIDARG,
+              "3D subresource past the mip count is refused, not aliased onto mip 0");
+        c->Release();
+    }
+
+    // 1D RGBA8 16384 wide: one 64 KiB row of 16384 elements is one tile.
+    XgResourceDesc line = tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, 16384, 1, 1, kLayoutLinear);
+    line.Dimension = 2;   // XG_RESOURCE_DIMENSION_TEXTURE1D
+    c = nullptr;
+    check(g_create(&line, &c) == S_OK && c, "1D texture created");
+    if (c) {
+        UINT32 total = 0;
+        XgTileShape shape{};
+        check(c->GetResourceTiling(&total, nullptr, &shape, nullptr, 0, nullptr) == S_OK && total == 1 &&
+                  shape.Width == 16384 && shape.Height == 1 && shape.Depth == 1,
+              "1D RGBA8: one 16384x1x1 tile");
+        c->Release();
+    }
+
+    // The public D3D12 limits: 16384 for 1D/2D, 2048 for 3D and array sizes.
+    auto refused = [](XgResourceDesc desc) {
+        Computer* r = nullptr;
+        const bool no = g_create(&desc, &r) == E_INVALIDARG && !r;
+        if (r) r->Release();
+        return no;
+    };
+    check(refused(tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, 16385, 16, 1, kLayoutLinear)), "2D width 16385 refused");
+    check(refused(tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, 1ull << 32, 16, 1, kLayoutLinear)), "2D width 2^32 refused, not truncated");
+    XgResourceDesc deep = v;
+    deep.DepthOrArraySize = 2049;
+    check(refused(deep), "3D depth 2049 refused");
+    XgResourceDesc arr = tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, 16, 16, 1, kLayoutLinear);
+    arr.DepthOrArraySize = 2049;
+    check(refused(arr), "array size 2049 refused");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     HMODULE xg = LoadLibraryA("xg_xs.dll");
@@ -346,12 +455,13 @@ int main() {
     test_64kb_s_32bpp();
     test_64kb_s_bc1();
     test_64kb_s_128bpp();
+    test_tiling_limits_and_methods();
     test_refusals_and_suggest(suggest);
     if (g_failures) {
         std::printf("FAIL: test_xg_xbox: %d of %d checks failed\n", g_failures, g_checks);
         return 1;
     }
-    std::printf("PASS: test_xg_xbox (%d checks: linear mips, depth/stencil planes, BC1, buffer, SW_64KB_S vs D3D12 "
+    std::printf("PASS: test_xg_xbox (%d checks: linear mips, depth/stencil planes, BC1, buffer, tiling, limits, SW_64KB_S vs D3D12 "
                 "standard swizzle, linear fallbacks)\n",
                 g_checks);
     return 0;

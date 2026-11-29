@@ -13,8 +13,10 @@
  *
  * The one exception is an explicit request for XG_TEXTURE_LAYOUT_SWIZZLE_MODE_64KB_S on a 2D
  * texture that fits in one 64 KiB tile (one mip, one slice, 4-, 8- or 16-byte elements): that
- * gets the RDNA 2 SW_64KB_S addresses (see Sw64kbS). Any other explicit swizzle mode is refused
- * with E_NOTIMPL and logged rather than silently laid out linearly.
+ * gets the RDNA 2 SW_64KB_S addresses (see Sw64kbS). Any other explicit swizzle mode, and
+ * SW_64KB_S on a texture larger than one tile, is laid out linearly, reported as LINEAR
+ * (SwizzleMode 0) and logged once per mode: titles do not check XGCreateTextureComputer for a
+ * mode they request, so refusing it crashed one.
  */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -54,7 +56,7 @@ enum : uint32_t { kPlaneUnused = 0, kPlaneDefault = 1, kPlaneDepth = 7, kPlaneSt
 // the public D3D12 standard-swizzle xBytesMask 0xAA8F without its two intra-texel bits, and the y
 // mask equals D3D12's 0x5570. Each row is a bijection over its tile. How tiles are ordered across a
 // larger surface is not established from public sources, so only surfaces that fit in one tile
-// are addressed; larger ones are refused and logged.
+// are addressed; larger ones fall back to the logged linear layout.
 struct Sw64kbS {
     uint32_t bytes;
     uint32_t x_mask;
@@ -355,30 +357,56 @@ public:
         // smaller rest are packed into a mip tail per array slice, as on the console, whose titles
         // expect few standard mips. Tiles are numbered over the subresources in order (mip-major
         // within a slice), each slice's packed tail after its standard mips.
+        // 3D resources use the D3D12 standard 3D tile shapes (64x32x32 one-byte elements down to
+        // 16x16x16 sixteen-byte ones), 1D textures a 64 KiB row of elements, buffers 64 KiB.
         const uint32_t bpe = layout_.Plane[0].BytesPerElement;
-        uint32_t tile_w = 128, tile_h = 128;
-        switch (bpe) {
-            case 1: tile_w = 256; tile_h = 256; break;
-            case 2: tile_w = 256; tile_h = 128; break;
-            case 4: tile_w = 128; tile_h = 128; break;
-            case 8: tile_w = 128; tile_h = 64; break;
-            case 16: tile_w = 64; tile_h = 64; break;
-            default: break;
+        const bool volume = layout_.Dimension == kDimTexture3D;
+        uint32_t tile_w = 128, tile_h = 128, tile_d = 1;
+        if (layout_.Dimension == kDimBuffer) {
+            tile_w = 65536;
+            tile_h = 1;
+        } else if (layout_.Dimension == kDimTexture1D) {
+            tile_w = 65536 / (bpe ? bpe : 1) * block_;
+            tile_h = 1;
+        } else if (volume) {
+            switch (bpe) {
+                case 1: tile_w = 64; tile_h = 32; tile_d = 32; break;
+                case 2: tile_w = 32; tile_h = 32; tile_d = 32; break;
+                case 4: tile_w = 32; tile_h = 32; tile_d = 16; break;
+                case 8: tile_w = 32; tile_h = 16; tile_d = 16; break;
+                case 16: tile_w = 16; tile_h = 16; tile_d = 16; break;
+                default: tile_w = 32; tile_h = 32; tile_d = 16; break;
+            }
+            tile_w *= block_;
+            tile_h *= block_;
+        } else {
+            switch (bpe) {
+                case 1: tile_w = 256; tile_h = 256; break;
+                case 2: tile_w = 256; tile_h = 128; break;
+                case 4: tile_w = 128; tile_h = 128; break;
+                case 8: tile_w = 128; tile_h = 64; break;
+                case 16: tile_w = 64; tile_h = 64; break;
+                default: break;
+            }
+            tile_w *= block_;
+            tile_h *= block_;
         }
-        tile_w *= block_;
-        tile_h *= block_;
+        auto depth_of = [&](UINT32 m) { return volume ? layout_.Plane[0].MipLayout[m].DepthOrArraySize : 1u; };
         const UINT32 mips = layout_.MipLevels;
         UINT32 standard = 0;
         while (standard < mips && layout_.Plane[0].MipLayout[standard].WidthPixels >= tile_w &&
-               layout_.Plane[0].MipLayout[standard].HeightPixels >= tile_h) {
+               layout_.Plane[0].MipLayout[standard].HeightPixels >= tile_h && depth_of(standard) >= tile_d) {
             ++standard;
         }
         uint64_t tail_bytes = 0;
-        for (UINT32 m = standard; m < mips; ++m) tail_bytes += layout_.Plane[0].MipLayout[m].Slice2DSizeBytes;
+        for (UINT32 m = standard; m < mips; ++m) {
+            tail_bytes += volume ? layout_.Plane[0].MipLayout[m].SizeBytes : layout_.Plane[0].MipLayout[m].Slice2DSizeBytes;
+        }
         const UINT32 tail_tiles = standard < mips ? static_cast<UINT32>((tail_bytes + kResourceAlign - 1) / kResourceAlign) : 0;
         auto tiles_of = [&](UINT32 m) {
             const XgMipLevelLayout& l = layout_.Plane[0].MipLayout[m];
-            return ((l.WidthPixels + tile_w - 1) / tile_w) * ((l.HeightPixels + tile_h - 1) / tile_h);
+            return ((l.WidthPixels + tile_w - 1) / tile_w) * ((l.HeightPixels + tile_h - 1) / tile_h) *
+                   ((depth_of(m) + tile_d - 1) / tile_d);
         };
         UINT32 per_slice = tail_tiles;
         for (UINT32 m = 0; m < standard; ++m) per_slice += tiles_of(m);
@@ -389,7 +417,7 @@ public:
             *packed = {static_cast<UINT8>(standard), static_cast<UINT8>(mips - standard), tail_tiles,
                        standard < mips ? standard_tiles : 0};
         }
-        if (shape) *shape = {tile_w, tile_h, 1};
+        if (shape) *shape = {tile_w, tile_h, tile_d};
         if (count) {
             const UINT32 total = mips * slices_;
             UINT32 written = 0;
@@ -403,7 +431,8 @@ public:
                 for (UINT32 k = 0; k < m; ++k) start += tiles_of(k);
                 const XgMipLevelLayout& l = layout_.Plane[0].MipLayout[m];
                 tilings[written] = {(l.WidthPixels + tile_w - 1) / tile_w,
-                                    static_cast<UINT16>((l.HeightPixels + tile_h - 1) / tile_h), 1, start};
+                                    static_cast<UINT16>((l.HeightPixels + tile_h - 1) / tile_h),
+                                    static_cast<UINT16>((depth_of(m) + tile_d - 1) / tile_d), start};
             }
             *count = written;
         }
@@ -433,7 +462,7 @@ private:
         const XgPlaneLayout& p = layout_.Plane[plane];
         const XgMipLevelLayout& m = p.MipLayout[mip];
         const bool volume = layout_.Dimension == kDimTexture3D;
-        if (!volume && slice >= slices_) return E_INVALIDARG;
+        if (slice >= slices_) return E_INVALIDARG;   // slices_ is 1 for a volume: its subresources are its mips
         const UINT32 depth = volume ? m.DepthOrArraySize : 1;
         if (swizzled_) {   // one 2D tile, one mip, one slice: element by element
             if (subresource != 0) return E_INVALIDARG;
@@ -480,6 +509,21 @@ HRESULT LayoutComputer::create(const XgResourceDesc& d, XGTextureAddressComputer
     if (d.Dimension < kDimBuffer || d.Dimension > kDimTexture3D || d.Width == 0) {
         log_rejected(&d, "invalid description");
         return E_INVALIDARG;
+    }
+    // The public D3D12 resource limits (D3D12_REQ_TEXTURE1D/2D_U_DIMENSION 16384,
+    // D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION 2048, D3D12_REQ_TEXTURE1D/2D_ARRAY_AXIS_DIMENSION
+    // 2048). Within them every pitch fits 32 bits and no size computation overflows. A buffer
+    // only needs its 64 KiB-aligned size to fit 64 bits.
+    {
+        const bool volume = d.Dimension == kDimTexture3D;
+        const uint64_t max_xy = volume ? 2048 : 16384;
+        const uint32_t height = d.Dimension == kDimTexture1D ? 1 : d.Height;
+        const bool too_big = buffer ? d.Width > UINT64_MAX - kResourceAlign
+                                    : d.Width > max_xy || height > max_xy || d.DepthOrArraySize > 2048;
+        if (too_big) {
+            log_rejected(&d, "dimension past the D3D12 resource limits");
+            return E_INVALIDARG;
+        }
     }
     auto* c = new (std::nothrow) LayoutComputer();
     if (!c) return E_OUTOFMEMORY;

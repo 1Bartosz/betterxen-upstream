@@ -469,3 +469,178 @@ fn samples_run_for_the_whole_quad() {
     let sample = ps.find(".Sample(").expect("a sample");
     assert!(!ps[..sample].contains("if (exec)"), "{ps}");
 }
+
+// ---- Root signature layouts (#715) ---------------------------------------------------------
+// The layout rules are measured in docs/research/console-shader-abi.md ("Graphics stages"): root
+// arguments are packed 32-bit values in parameter order (table pointer 1, root CBV/SRV/UAV 2,
+// constants 1 each); value d is s(8 + d), or byte 4 * d of root data addressed through s0 and the
+// low byte of s1. The programs below are our own assembly (llvm-mc, gfx1030), not compiler
+// output; the expected lines follow from those rules and each program's comments.
+
+use gfx10_translate::{RootKind, RootLayout, RootParameter, translate_pair_rooted};
+
+/// A table, a root SRV at t3 space 2, two constants at b1 space 0, a root CBV at b2 space 1.
+fn mixed_layout(memory_based: bool) -> RootLayout {
+    let p = |kind, values, register, space| RootParameter {
+        kind,
+        values,
+        register,
+        space,
+    };
+    RootLayout {
+        parameters: vec![
+            p(RootKind::Table, 0, 0, 0),
+            p(RootKind::Srv, 0, 3, 2),
+            p(RootKind::Constants, 2, 1, 0),
+            p(RootKind::Cbv, 0, 2, 1),
+        ],
+        memory_based,
+    }
+}
+
+/// v_mov_b32 v0, 1.0 ; exp mrt0 v0, v0, v0, v0 done vm ; s_endpgm
+const FLAT_PS: &str = "7e0002f2 f800180f 00000000 bf810000";
+
+// Root values: 0 table pointer (s8); 1, 2 SRV address (s9, s10); 3, 4 constants (s11, s12);
+// 5, 6 CBV address (s13, s14).
+//   s0 = s9 ; s1 = s10 | (16 << 16) ; s2 = -1 ; s3 = 0x11014fac      the SRV's descriptor, stride 16
+//   buffer_load_dwordx4 v[0:3], v0, s[0:3], 0 idxen                   element v0 (the vertex index)
+//   s4 = s13 ; s5 = s14 | (16 << 16) ; s6 = -1 ; s7 = 0x11014fac     the CBV's descriptor
+//   s_buffer_load_dwordx4 s[4:7], s[4:7], 0x10                        its bytes 16..31
+//   s9 = 0 ; s_load_dwordx4 s[16:19], s[8:9], 0x20                    entry 1 of the table
+//   s_buffer_load_dwordx4 s[16:19], s[16:19], 0
+//   v0 *= s11 ; v1 *= s12 ; v2 += s4 ; v3 += s16 ; exp pos0 ; s_endpgm
+const REGISTER_FORM_VS: &str = "be800309 8801ff0a 00100000 be8203c1 be8303ff 11014fac e0382000 80000000 be84030d 8805ff0e 00100000 \
+     be8603c1 be8703ff 11014fac f4280102 fa000010 be890380 f4080404 fa000020 f4280408 fa000000 1000000b 1002020c 06040404 06060610 \
+     f80008cf 03020100 bf810000";
+
+#[test]
+fn root_layout_register_form() {
+    let vs = decode(&words(REGISTER_FORM_VS)).unwrap();
+    let ps = decode(&words(FLAT_PS)).unwrap();
+    let t = translate_pair_rooted(&vs, &ps, Some(&mixed_layout(false)))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.vs_hlsl;
+    let has = |line: &str| assert!(h.contains(line), "missing `{line}` in\n{h}");
+    // Each root parameter at the title's own register and space; the table in space 100 + 0.
+    has("ByteAddressBuffer rootbuf1 : register(t3, space2);");
+    has("cbuffer ROOTC2 : register(b1, space0) { uint rootc2_0; uint rootc2_1; };");
+    has("cbuffer ROOTCB3 : register(b2, space1) { uint4 rootcb3[4096]; };");
+    has("cbuffer CB1 : register(b1, space100) { uint4 cb1[4096]; };");
+    // The SRV read: element v0 of 16 bytes, and v0 on entry is the vertex index.
+    has("uint vertex_id : SV_VertexID");
+    has("uint v0 = vertex_id;");
+    has("rootbuf1.Load((v0 * 16u + 0u) + 0u)");
+    has("rootbuf1.Load((v0 * 16u + 0u) + 12u)");
+    // The CBV read at byte 16, the constants in their registers, the table entry.
+    has("s4 = rootcb3_word(((16u) >> 2) + 0u);");
+    has("uint s11 = rootc2_0;");
+    has("uint s12 = rootc2_1;");
+    has("s16 = cb1_word(0);");
+    assert_eq!(t.layout, "USE CB 1\nUSE ROOT 1\nUSE ROOT 2\nUSE ROOT 3\n");
+}
+
+#[test]
+fn root_layout_decides_what_a_register_holds() {
+    let vs = decode(&words(REGISTER_FORM_VS)).unwrap();
+    let ps = decode(&words(FLAT_PS)).unwrap();
+    // Without a layout every parameter is taken for a table, and this shader is refused.
+    assert!(translate_pair(&vs, &ps).is_err());
+    // With a layout in which s9 is a table pointer, building a buffer from it is refused too.
+    let p = |kind| RootParameter {
+        kind,
+        values: 0,
+        register: 0,
+        space: 0,
+    };
+    let tables = RootLayout {
+        parameters: vec![p(RootKind::Table); 7],
+        memory_based: false,
+    };
+    assert!(translate_pair_rooted(&vs, &ps, Some(&tables)).is_err());
+    // A shader that reads past the root signature is refused: here s9 and s10 are beyond a
+    // signature of one table.
+    let short = RootLayout {
+        parameters: vec![p(RootKind::Table)],
+        memory_based: false,
+    };
+    assert!(translate_pair_rooted(&vs, &ps, Some(&short)).is_err());
+}
+
+// The same parameters with the root data in memory:
+//   s3 = s1 & 0xff ; s2 = s0                           the address of the root data
+//   s_load_dwordx2 s[10:11], s[2:3], 0x4               values 1, 2: the SRV address
+//   s_load_dwordx2 s[8:9], s[2:3], 0xc                 values 3, 4: the constants
+//   s_load_dword s6, s[2:3], 0 ; s7 = 0                value 0: the table pointer
+//   s0 = s10 ; s1 = s11 | (4 << 16) ; s2 = -1 ; s3 = 0x11014fac    the SRV's descriptor, stride 4
+//   buffer_load_dword v0, v0, s[0:3], 0 idxen
+//   s_load_dwordx4 s[16:19], s[6:7], 0x40              entry 2 of the table
+//   s_buffer_load_dword s16, s[16:19], 0
+//   v1 = s8 * v0 ; v2 = s9 * v0 ; v3 = s16 ; exp pos0 ; s_endpgm
+const MEMORY_FORM_VS: &str = "8703ff01 000000ff be820300 f4040281 fa000004 f4040201 fa00000c f4000181 fa000000 be870380 be80030a \
+     8801ff0b 00040000 be8203c1 be8303ff 11014fac e0302000 80000000 f4080403 fa000040 f4200408 fa000000 10020008 10040009 7e060210 \
+     f80008cf 03020100 bf810000";
+
+#[test]
+fn root_layout_memory_form() {
+    let vs = decode(&words(MEMORY_FORM_VS)).unwrap();
+    let ps = decode(&words(FLAT_PS)).unwrap();
+    let t = translate_pair_rooted(&vs, &ps, Some(&mixed_layout(true)))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.vs_hlsl;
+    let has = |line: &str| assert!(h.contains(line), "missing `{line}` in\n{h}");
+    has("ByteAddressBuffer rootbuf1 : register(t3, space2);");
+    has("cbuffer ROOTC2 : register(b1, space0) { uint rootc2_0; uint rootc2_1; };");
+    has("cbuffer CB2 : register(b2, space100) { uint4 cb2[4096]; };");
+    // The constants are assigned where they are loaded, not on entry: s8 and s9 are ordinary
+    // registers in this form.
+    has("s8 = rootc2_0;");
+    has("s9 = rootc2_1;");
+    assert!(!h.contains("uint s8 = rootc2_0;"), "{h}");
+    has("rootbuf1.Load((v0 * 4u + 0u) + 0u)");
+    has("s16 = cb2_word(0);");
+    assert_eq!(t.layout, "USE CB 2\nUSE ROOT 1\nUSE ROOT 2\n");
+    // Read as the register form, the same code loads from s0 as from the vertex-buffer table
+    // and is refused.
+    assert!(translate_pair_rooted(&vs, &ps, Some(&mixed_layout(false))).is_err());
+}
+
+#[test]
+fn root_buffer_byte_offsets_and_the_vertex_index() {
+    // One root SRV at t5 (s8, s9), a byte-addressed buffer (stride 1):
+    //   s0 = s8 ; s1 = s9 | (1 << 16) ; s2 = -1 ; s3 = 0x11014fac
+    //   v1 = v0 + v0                                     v0 on entry: the vertex index
+    //   buffer_load_dwordx3 v[1:3], v1, s[0:3], 8 offen offset:4
+    //                                                    three dwords at byte v1 + 8 + 4: the
+    //                                                    scalar offset operand and the immediate
+    //   v4 = 1.0 ; exp pos0, v1, v2, v3, v4 done ; s_endpgm
+    let vs = decode(&words(
+        "be800308 8801ff09 00010000 be8203c1 be8303ff 11014fac 4a020100 e03c1004 88000101 7e0802f2 f80008cf 04030201 bf810000",
+    ))
+    .unwrap();
+    let ps = decode(&words(FLAT_PS)).unwrap();
+    let layout = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Srv,
+            values: 0,
+            register: 5,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let t = translate_pair_rooted(&vs, &ps, Some(&layout)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.vs_hlsl;
+    assert!(
+        h.contains("ByteAddressBuffer rootbuf0 : register(t5, space0);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("VSOut main(uint vertex_id : SV_VertexID)"),
+        "{h}"
+    );
+    assert!(h.contains("uint v0 = vertex_id;"), "{h}");
+    assert!(h.contains("v1 = v0 + v0;"), "{h}");
+    assert!(h.contains("rootbuf0.Load((v1 + 8u + 4u) + 0u)"), "{h}");
+    assert!(h.contains("rootbuf0.Load((v1 + 8u + 4u) + 8u)"), "{h}");
+    assert_eq!(t.layout, "USE ROOT 0\n");
+}

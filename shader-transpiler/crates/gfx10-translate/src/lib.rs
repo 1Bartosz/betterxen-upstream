@@ -23,7 +23,10 @@ pub mod opcodes;
 pub mod translate;
 
 pub use decode::{Format, Inst, Operand, decode};
-pub use translate::{Stage, Translation, Unsupported, translate_pair};
+pub use translate::{
+    RootKind, RootLayout, RootParameter, Stage, Translation, Unsupported, translate_pair,
+    translate_pair_rooted,
+};
 
 /// Decodes and translates a VS/PS pair given as console containers or raw code blobs.
 pub fn translate_blobs(vs: &[u8], ps: &[u8]) -> Result<Translation, Unsupported> {
@@ -33,4 +36,18 @@ pub fn translate_blobs(vs: &[u8], ps: &[u8]) -> Result<Translation, Unsupported>
     let vs = decode(&words(vs, "VS")?).map_err(|e| Unsupported(format!("VS decode: {e}")))?;
     let ps = decode(&words(ps, "PS")?).map_err(|e| Unsupported(format!("PS decode: {e}")))?;
     translate_pair(&vs, &ps)
+}
+
+/// As `translate_blobs`, given the layout of the pipeline's root signature.
+pub fn translate_blobs_rooted(
+    vs: &[u8],
+    ps: &[u8],
+    root: &RootLayout,
+) -> Result<Translation, Unsupported> {
+    let words = |blob: &[u8], what: &str| {
+        container::code_words(blob).map_err(|e| Unsupported(format!("{what}: {e}")))
+    };
+    let vs = decode(&words(vs, "VS")?).map_err(|e| Unsupported(format!("VS decode: {e}")))?;
+    let ps = decode(&words(ps, "PS")?).map_err(|e| Unsupported(format!("PS decode: {e}")))?;
+    translate_pair_rooted(&vs, &ps, Some(root))
 }

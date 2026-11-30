@@ -264,3 +264,37 @@ fn integer_conversion_and_lane_instructions() {
         );
     }
 }
+
+/// Descriptor tables of further root parameters (#715): s9 is root parameter 1's table pointer,
+/// read through `s_mov_b32 s10, s9; s_mov_b32 s11, 0`. Its entry 2 (byte 0x40, 32-byte entries)
+/// is a constant buffer in register space 101; a constant-buffer load with a register offset is
+/// an indexed read. Encodings from llvm-mc (gfx1030).
+#[test]
+fn root_parameter_tables_and_register_offsets() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    // s_mov_b32 s10, s9; s_mov_b32 s11, 0; s_load_dwordx4 s[0:3], s[10:11], 0x40;
+    // s_buffer_load_dword s4, s[0:3], 0x8; s_buffer_load_dword s5, s[0:3], s6;
+    // v_mov_b32_e32 v0, s4; v_mov_b32_e32 v1, s5; exp mrt0, v0, v1, off, off done; s_endpgm
+    let ps = decode(&words(
+        "be8a0309 be8b0380 f4080005 fa000040 f4200100 fa000008 f4200140 0c000000 7e000204 7e020205 f8000803 00000100 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        t.ps_hlsl
+            .contains("cbuffer CB1_2 : register(b2, space101) { uint4 cb1_2[4096]; };"),
+        "{}",
+        t.ps_hlsl
+    );
+    assert!(
+        t.ps_hlsl.contains("    s4 = cb1_2_word(2);\n"),
+        "{}",
+        t.ps_hlsl
+    );
+    assert!(
+        t.ps_hlsl.contains("    s5 = cb1_2_word((s6 >> 2) + 0u);\n"),
+        "{}",
+        t.ps_hlsl
+    );
+    assert_eq!(t.layout, "FETCH 1\nUSE CB 1 2\n");
+}

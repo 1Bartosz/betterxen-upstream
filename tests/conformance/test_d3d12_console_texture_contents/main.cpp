@@ -25,13 +25,16 @@
  *      (fake_xg.cpp) whose layout stores the rows bottom row first; the test writes the texels in
  *      that order by hand. So this checks that the shim untiles through XG's CopyFromSubresource,
  *      not what the console's tiling is.
+ * The linear texture's view is made with CreateShaderResourceView, the tiled one's with
+ * CreatePlacedShaderResourceViewX (the PC description followed by the 8-byte resource location),
+ * the two ways a title makes a view of a placed texture.
  * Each is drawn into its own target and read back; the expected image is the texel formula above,
  * independent of the shim. Without the copy the texture is empty and the draw is black.
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
  * 14 CreateDescriptorHeap, 16 CreateRootSignature, 17 CreateConstantBufferView,
  * 18 CreateShaderResourceView, 20 CreateRenderTargetView, 27 CreateCommittedResource,
- * 36 CreateFence, 44 CreatePlacedResourceX, 48 CreateCommandQueueX, 73 CreateCommandListX,
+ * 36 CreateFence, 44 CreatePlacedResourceX, 46 CreatePlacedShaderResourceViewX, 48 CreateCommandQueueX, 73 CreateCommandListX,
  * 86 CreatePipelineState; resource 8 Map, 11 GetGPUVirtualAddress; descriptor heap 9
  * GetCPUDescriptorHandleForHeapStart; command list 9 Close, 12 DrawInstanced,
  * 16 CopyTextureRegion, 20 IASetPrimitiveTopology, 21 RSSetViewports, 22 RSSetScissorRects,
@@ -58,6 +61,7 @@ constexpr int kRelease = 2;
 constexpr int kDevCreateCommandAllocator = 9, kDevCreateDescriptorHeap = 14, kDevCreateRootSignature = 16;
 constexpr int kDevCreateConstantBufferView = 17, kDevCreateShaderResourceView = 18, kDevCreateRenderTargetView = 20;
 constexpr int kDevCreateCommittedResource = 27, kDevCreateFence = 36, kDevCreatePlacedResourceX = 44;
+constexpr int kDevCreatePlacedShaderResourceViewX = 46;
 constexpr int kDevCreateCommandQueueX = 48, kDevCreateCommandListX = 73, kDevCreatePipelineState = 86;
 constexpr int kResMap = 8, kResGetGpuVirtualAddress = 11, kHeapGetCpuStart = 9;
 constexpr int kListClose = 9, kListDrawInstanced = 12, kListCopyTextureRegion = 16;
@@ -126,6 +130,7 @@ using HeapStartFn = D3D12_CPU_DESCRIPTOR_HANDLE(STDMETHODCALLTYPE*)(void*);
 using CreateRootFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const void*, SIZE_T, REFIID, void**);
 using CreateRtvFn = void(STDMETHODCALLTYPE*)(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreateSrvFn = void(STDMETHODCALLTYPE*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+using CreatePlacedSrvXFn = void(STDMETHODCALLTYPE*)(void*, void*, const void*, D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreateCbvFn = void(STDMETHODCALLTYPE*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreateStreamFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
 using MapFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RANGE*, void**);
@@ -509,7 +514,15 @@ int main() {
     for (int i = 0; i < 2; ++i) {
         const SIZE_T base = view_start.ptr + static_cast<SIZE_T>(2 * i) * 32;
         slot<CreateCbvFn>(dev, kDevCreateConstantBufferView)(dev, &cbv, {base});
-        slot<CreateSrvFn>(dev, kDevCreateShaderResourceView)(dev, textures[i], &srv, {base + 32});
+        if (i == 0) {
+            slot<CreateSrvFn>(dev, kDevCreateShaderResourceView)(dev, textures[i], &srv, {base + 32});
+        } else {
+            struct alignas(8) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC pc;
+                uint64_t location;
+            } xbox_srv{srv, reinterpret_cast<uint64_t>(tiled_bytes)};
+            slot<CreatePlacedSrvXFn>(dev, kDevCreatePlacedShaderResourceViewX)(dev, textures[i], &xbox_srv, {base + 32});
+        }
         tables[i].ptr = base;
     }
 

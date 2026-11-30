@@ -322,9 +322,11 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_srv_x(void* self, ID3D12Reso
     D3D12_SHADER_RESOURCE_VIEW_DESC pc{};
     if (xbox_desc) std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
     BxHostFormat<D3D12_SHADER_RESOURCE_VIEW_DESC> host;
-    bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(
-        bx_xbox_unwrap_as(resource), xbox_desc ? host.of(&pc, "CreatePlacedShaderResourceViewX") : nullptr,
-        bx_xbox_host_cpu_handle(dest));
+    ID3D12Resource* host_resource = bx_xbox_unwrap_as(resource);
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc = xbox_desc ? host.of(&pc, "CreatePlacedShaderResourceViewX") : nullptr;
+    bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
+    // Translated draws find the view through its marker, as for CreateShaderResourceView (#745).
+    bx_console_mark_srv(dest.ptr, host_resource, host_desc);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Resource* resource, const void* xbox_desc,

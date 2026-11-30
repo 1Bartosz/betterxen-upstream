@@ -9,6 +9,7 @@ The active BetterXen Rust workspace (`Cargo.toml` / `Cargo.lock`) is original `G
 | Files | Origin | License |
 | --- | --- | --- |
 | `shims/xcrdapi/dstorage/dstorage.h`, `shims/xcrdapi/dstorage/dstorageerr.h` | Microsoft DirectStorage SDK headers, NuGet `Microsoft.Direct3D.DirectStorage` 1.4.0, unmodified (#483). Provenance and hashes: [shims/xcrdapi/dstorage/README.md](shims/xcrdapi/dstorage/README.md). | MIT, per-file notice. The package's `LICENSE-CODE.txt` is kept next to the headers and reproduced under [DirectStorage headers MIT license text](#directstorage-headers-mit-license-text) below. |
+| `shims/xg_xs/third_party/addrlib/` | AMD addrlib from Mesa `src/amd/addrlib`, tag `mesa-25.2.0`, commit `0b97dcdd9424fce130054e1972a610b765644003`, unmodified (#756). Provenance: [shims/xg_xs/third_party/addrlib/README.md](shims/xg_xs/third_party/addrlib/README.md). | MIT. 42 of 44 files carry `SPDX-License-Identifier: MIT`. `src/core/addrswizzler.cpp` and `src/core/addrswizzler.h` have the AMD 2024 copyright block and no SPDX line; `meson.build`, which lists them, is SPDX MIT. |
 
 ## External Host Tools & Runtime Dependencies (Never Bundled)
 

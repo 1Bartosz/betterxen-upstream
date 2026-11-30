@@ -11,12 +11,13 @@
  * offsets, texel addresses and copies agree with each other. Data a title stores pre-tiled for
  * the console's swizzle modes is not detiled by this layer.
  *
- * The one exception is an explicit request for XG_TEXTURE_LAYOUT_SWIZZLE_MODE_64KB_S on a 2D
- * texture that fits in one 64 KiB tile (one mip, one slice, 4-, 8- or 16-byte elements): that
- * gets the RDNA 2 SW_64KB_S addresses (see Sw64kbS). Any other explicit swizzle mode, and
- * SW_64KB_S on a texture larger than one tile, is laid out linearly, reported as LINEAR
- * (SwizzleMode 0) and logged once per mode: titles do not check XGCreateTextureComputer for a
- * mode they request, so refusing it crashed one.
+ * An explicit request for XG_TEXTURE_LAYOUT_SWIZZLE_MODE_64KB_S on a 2D texture that fits in
+ * one 64 KiB tile (one mip, one slice, 4-, 8- or 16-byte elements) uses the public RDNA 2
+ * SW_64KB_S pattern (see Sw64kbS), which matches Microsoft's D3D12 standard swizzle at 4 bytes
+ * per element. Every other explicit swizzle mode is computed by the vendored AMD addrlib
+ * (xg_addr.cpp). Addrlib refusing a description still lays that texture out linearly and logs
+ * it: titles do not check XGCreateTextureComputer for a mode they request, so refusing it
+ * crashed one.
  */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -31,6 +32,7 @@
 #include <new>
 
 #include "bx_log.h"
+#include "xg_addr.h"
 
 namespace {
 
@@ -301,6 +303,7 @@ public:
         const XgPlaneLayout& p = layout_.Plane[plane];
         const XgMipLevelLayout& m = p.MipLayout[mip];
         const uint64_t ex = x / block_, ey = y / block_;
+        if (addr_) return xg_addr_texel(addr_lay_, plane, mip, x, y, z, sample, bit_position);
         if (swizzled_) {
             if (ex >= sw_.tile_x || ey >= sw_.tile_y) return 0;
             return m.OffsetBytes + element_offset(static_cast<uint32_t>(ex), static_cast<uint32_t>(ey));
@@ -310,6 +313,7 @@ public:
     }
     HRESULT GetTexelCoordinate(UINT64 offset, UINT32* plane, UINT32* mip, UINT64* x, UINT32* y, UINT32* z,
                                UINT32* sample) override {
+        if (addr_) return xg_addr_coord(addr_lay_, offset, plane, mip, x, y, z, sample) ? S_OK : E_FAIL;
         for (UINT32 pi = 0; pi < layout_.Planes; ++pi) {
             const XgPlaneLayout& p = layout_.Plane[pi];
             for (UINT32 mi = 0; mi < layout_.MipLevels; ++mi) {
@@ -464,6 +468,25 @@ private:
         const bool volume = layout_.Dimension == kDimTexture3D;
         if (slice >= slices_) return E_INVALIDARG;   // slices_ is 1 for a volume: its subresources are its mips
         const UINT32 depth = volume ? m.DepthOrArraySize : 1;
+        if (addr_) {
+            const uint32_t block = addr_lay_.block ? addr_lay_.block : 1;
+            const uint32_t depth = volume ? m.DepthOrArraySize : 1;
+            for (UINT32 zz = 0; zz < depth; ++zz) {
+                const UINT32 z = volume ? zz : slice;
+                for (UINT32 row = 0; row < m.HeightElements; ++row) {
+                    for (UINT32 col = 0; col < m.WidthElements; ++col) {
+                        uint8_t* t = tiled + xg_addr_texel(addr_lay_, plane, mip, static_cast<uint64_t>(col) * block,
+                                                          row * block, z, 0, nullptr);
+                        const uint64_t lin = static_cast<uint64_t>(zz) * slice_pitch +
+                                             static_cast<uint64_t>(row) * row_pitch +
+                                             static_cast<uint64_t>(col) * p.BytesPerElement;
+                        if (into) std::memcpy(t, linear + lin, p.BytesPerElement);
+                        else std::memcpy(linear_out + lin, t, p.BytesPerElement);
+                    }
+                }
+            }
+            return S_OK;
+        }
         if (swizzled_) {   // one 2D tile, one mip, one slice: element by element
             if (subresource != 0) return E_INVALIDARG;
             for (UINT32 row = 0; row < m.HeightElements; ++row) {
@@ -492,9 +515,11 @@ private:
     uint32_t element_offset(uint32_t ex, uint32_t ey) const { return pdep(ex, sw_.x_mask) | pdep(ey, sw_.y_mask); }
 
     XgResourceLayout layout_{};
+    XgAddrLayout addr_lay_{};
     uint32_t block_ = 1;
     uint32_t slices_ = 1;
     bool swizzled_ = false;   // SW_64KB_S, one tile (see Sw64kbS)
+    bool addr_ = false;       // every other requested swizzle mode, from addrlib
     Sw64kbS sw_{};
     std::atomic<ULONG> refs_{1};
 };
@@ -578,7 +603,63 @@ HRESULT LayoutComputer::create(const XgResourceDesc& d, XGTextureAddressComputer
     const bool single_tile_s = d.Layout == (kLayoutSwizzleFlag | kSwizzleMode64KbS) && d.Dimension == kDimTexture2D &&
                                mips == 1 && depth_or_array == 1 && samples == 1 && !fi.stencil &&
                                sw64kb_s_params(fi.bytes, &sw) && width_el <= sw.tile_x && height_el <= sw.tile_y;
-    if (requested && !single_tile_s) log_linear_instead(&d);
+    if (requested && !single_tile_s) {
+        XgAddrRequest req{};
+        req.dimension = d.Dimension;
+        req.block = fi.block;
+        req.bytes = fi.bytes;
+        req.stencil = fi.stencil;
+        req.width = d.Width;
+        req.height = height;
+        req.depth_or_array = depth_or_array;
+        req.mips = mips;
+        req.samples = samples;
+        req.swizzle = d.Layout & 0xffu;
+        req.alignment = d.Alignment;
+        if (xg_addr_compute(req, &c->addr_lay_)) {
+            const XgAddrLayout& a = c->addr_lay_;
+            c->addr_ = true;
+            L.MipLevels = a.mips;
+            L.Planes = a.planes;
+            L.BaseAlignmentBytes = a.alignment;
+            L.SizeBytes = a.size;
+            for (uint32_t pi = 0; pi < a.planes; ++pi) {
+                const XgAddrPlane& ap = a.plane[pi];
+                XgPlaneLayout& p = L.Plane[pi];
+                p.Usage = fi.stencil ? (pi == 0 ? kPlaneDepth : kPlaneStencil) : kPlaneDefault;
+                p.BytesPerElement = ap.bytes;
+                p.StandardMipCount = a.mips;
+                p.BaseOffsetBytes = ap.base_offset;
+                p.BaseAlignmentBytes = ap.alignment;
+                p.SizeBytes = ap.size;
+                p.SliceSizeBytes = ap.slice_size;
+                for (uint32_t mi = 0; mi < a.mips; ++mi) {
+                    const XgAddrMip& am = ap.mip[mi];
+                    XgMipLevelLayout& m = p.MipLayout[mi];
+                    m.WidthPixels = mip_extent(d.Width, mi);
+                    m.HeightPixels = mip_extent(height, mi);
+                    m.DepthOrArraySize = d.Dimension == kDimTexture3D ? mip_extent(depth_or_array, mi) : depth_or_array;
+                    m.WidthElements = (m.WidthPixels + fi.block - 1) / fi.block;
+                    m.HeightElements = (m.HeightPixels + fi.block - 1) / fi.block;
+                    m.SampleCount = samples;
+                    m.PitchBytes = am.pitch_elements * ap.bytes;
+                    m.PitchPixels = am.pitch_pixels;
+                    m.PaddedWidthElements = am.pitch_elements;
+                    m.PaddedHeightElements = am.height_elements;
+                    m.PaddedDepthOrArraySize = am.depth;
+                    m.SliceDepthElements = 1;
+                    m.AlignmentBytes = static_cast<UINT32>(ap.alignment > 0xffffffffu ? 0xffffffffu : ap.alignment);
+                    m.SwizzleMode = a.swizzle;
+                    m.Slice2DSizeBytes = am.slice2d;
+                    m.SizeBytes = am.size;
+                    m.OffsetBytes = ap.base_offset + am.offset;
+                }
+            }
+            *out = c;
+            return S_OK;
+        }
+        log_linear_instead(&d);
+    }
     if (single_tile_s) {
         c->swizzled_ = true;
         c->sw_ = sw;
@@ -664,7 +745,7 @@ __declspec(dllexport) HRESULT WINAPI XGCreateTextureComputer(const XgResourceDes
         if ((n & (n - 1)) == 0) {
             char detail[200];
             std::snprintf(detail, sizeof(detail),
-                          "BetterXen linear layout (not console tiling): dim=%u %llux%u x%u mips=%u format=%u layout=0x%x size=%llu; total created=%llu",
+                          "texture computer: dim=%u %llux%u x%u mips=%u format=%u layout=0x%x size=%llu; total created=%llu",
                           desc->Dimension, static_cast<unsigned long long>(desc->Width), desc->Height,
                           desc->DepthOrArraySize, desc->MipLevels, desc->Format, desc->Layout,
                           static_cast<unsigned long long>((*out)->GetResourceSizeBytes()), static_cast<unsigned long long>(n));
@@ -676,8 +757,56 @@ __declspec(dllexport) HRESULT WINAPI XGCreateTextureComputer(const XgResourceDes
 
 __declspec(dllexport) HRESULT WINAPI XGSuggestSwizzleMode(const XgResourceDesc* desc, uint32_t, uint32_t* layout) {
     if (!desc || !layout) return E_INVALIDARG;
-    *layout = kLayoutSwizzleLinear;   // this layer lays every texture out linearly
+    if (desc->Dimension == kDimBuffer || desc->Dimension < kDimBuffer || desc->Dimension > kDimTexture3D) {
+        *layout = kLayoutSwizzleLinear;
+        return S_OK;
+    }
+    FormatInfo fi{1, 1, 0};
+    const uint32_t mode = format_info(desc->Format, &fi) && fi.stencil ? 8u : kSwizzleMode64KbS;
+    *layout = kLayoutSwizzleFlag | mode;
     return S_OK;
+}
+
+struct XgTexture2DDesc {
+    UINT Width;
+    UINT Height;
+    UINT MipLevels;
+    UINT ArraySize;
+    uint32_t Format;
+    XgSampleDesc SampleDesc;
+    uint32_t Usage;
+    UINT BindFlags;
+    UINT CPUAccessFlags;
+    UINT MiscFlags;
+    uint32_t SwizzleMode;
+    UINT Pitch;
+};
+
+/* Not exported: abi/defs/xg_xs.def lists only the two functions titles import. An [ABI] change
+   would publish these. XGEnableExclusiveLocking records the caller's request; addrlib calls are
+   serialized regardless. XGComputeTexture2DLayout is the 2D-desc form of the computer. */
+extern "C" void XGEnableExclusiveLocking(BOOL locks_enabled) {
+    xg_addr_set_exclusive_locking(locks_enabled != FALSE);
+}
+
+extern "C" HRESULT XGComputeTexture2DLayout(const XgTexture2DDesc* desc, XgResourceLayout* layout) {
+    if (!desc || !layout || desc->Width == 0) return E_INVALIDARG;
+    XgResourceDesc d{};
+    d.Dimension = kDimTexture2D;
+    d.Width = desc->Width;
+    d.Height = desc->Height ? desc->Height : 1;
+    d.DepthOrArraySize = desc->ArraySize ? static_cast<UINT16>(desc->ArraySize) : 1;
+    d.MipLevels = static_cast<UINT16>(desc->MipLevels);
+    d.Format = desc->Format;
+    d.SampleDesc = desc->SampleDesc;
+    d.MiscFlags = desc->MiscFlags;
+    d.Layout = desc->SwizzleMode ? (kLayoutSwizzleFlag | desc->SwizzleMode) : kLayoutSwizzleLinear;
+    XGTextureAddressComputer* computer = nullptr;
+    const HRESULT hr = LayoutComputer::create(d, &computer);
+    if (FAILED(hr) || !computer) return hr;
+    const HRESULT got = computer->GetResourceLayout(layout);
+    computer->Release();
+    return got;
 }
 
 } // extern "C"

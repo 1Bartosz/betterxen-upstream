@@ -76,6 +76,67 @@ bx_shader_status_t bx_shader_prepare_for_d3dmetal(
 
 void bx_shader_free_buffer(uint8_t* ptr, size_t len);
 
+/*
+ * Translation of a console graphics pipeline's vertex and pixel shader to HLSL (#720).
+ *
+ * The inputs are the two stages as the title hands them to a pipeline: RDNA 2 code in the
+ * console's shader container, or the bare code. d3d12_xs calls this when such a pipeline is
+ * first drawn, compiles the HLSL with the public DXC (entry point `main`, profiles `vs_6_0` and
+ * `ps_6_0`) and keeps the result on disk under `<vs_key>_<ps_key>` (16 lower-case hex digits
+ * each).
+ *
+ * All text is UTF-8 without a terminator. A buffer that is not NULL belongs to the caller, who
+ * frees it with bx_shader_free_buffer(ptr, len); bx_shader_free_pair_translation frees all of
+ * them and clears the structure.
+ */
+typedef struct bx_shader_pair_translation {
+    /* 64-bit FNV-1a (offset basis 0xcbf29ce484222325, prime 0x100000001b3) of each input, as
+       passed. Set whenever both inputs are readable, also when translation is refused. */
+    uint64_t vs_key;
+    uint64_t ps_key;
+    /* On BX_SHADER_OK: the two HLSL sources. */
+    uint8_t* vs_hlsl;
+    size_t   vs_hlsl_len;
+    uint8_t* ps_hlsl;
+    size_t   ps_hlsl_len;
+    /*
+     * On BX_SHADER_OK: what the host pipeline needs, one line each, '\n' after every line:
+     *   FETCH <n>                           the vertex shader reads its n attributes through the
+     *                                       console vertex-fetch call; the host input layout is
+     *                                       the pipeline's own, with semantics ATTR0..ATTR<n-1>
+     *   ATTR <semantic index> <DXGI_FORMAT> <slot> <byte offset>
+     *                                       an input element (semantic name ATTR) the vertex
+     *                                       shader loads itself from vertex buffer <slot>
+     *   USE CB <entry>                      a constant buffer: entry <entry> of root parameter
+     *   USE CB <root parameter> <entry>     0's descriptor table (two numbers: of that root
+     *   USE TEX <entry>                     parameter's), declared as register b<entry> or
+     *   USE TEX <root parameter> <entry>    t<entry> in space 100 + <root parameter>
+     * Unknown lines must be ignored by the caller, so lines can be added.
+     */
+    uint8_t* layout;
+    size_t   layout_len;
+    /* On BX_SHADER_ERR_UNSUPPORTED: one line saying what the translator does not model yet. */
+    uint8_t* reason;
+    size_t   reason_len;
+} bx_shader_pair_translation_t;
+
+/*
+ * BX_SHADER_OK: translated. BX_SHADER_ERR_UNSUPPORTED: an input uses something not modelled
+ * (`reason` says what); the pipeline then stays untranslated. BX_SHADER_ERR_INVALID_BLOB: a NULL
+ * or empty input, a NULL `out`, or an input that is not console shader code.
+ * BX_SHADER_ERR_TRANSLATE: an internal failure. `*out` is cleared first in every case.
+ * Thread-safe; holds no state between calls.
+ */
+bx_shader_status_t bx_shader_translate_pair(
+    const uint8_t* vs_bytes,
+    size_t vs_len,
+    const uint8_t* ps_bytes,
+    size_t ps_len,
+    bx_shader_pair_translation_t* out
+);
+
+void bx_shader_free_pair_translation(bx_shader_pair_translation_t* translation);
+
 #ifdef __cplusplus
 }
 #endif

@@ -57,15 +57,10 @@ fn refuses_what_it_does_not_model() {
             .unwrap()
             .starts_with("instruction 'v_cmp_lt_f32_e32")
     );
-    // v_add_f32_e64 v0, v1, v2 clamp: output modifiers are refused, not dropped.
+    // v_add_nc_u32_e64 v0, v1, v2 clamp: saturating integer arithmetic is refused, not dropped
+    // (float clamp and omod are translated; see vop3_float_modifiers).
     assert!(
-        refusal(Stage::Pixel, "d5038000 02020501 bf810000")
-            .unwrap()
-            .starts_with("modifier in")
-    );
-    // v_mul_f32_e64 v0, v1, v2 mul:2
-    assert!(
-        refusal(Stage::Pixel, "d5080000 0a020501 bf810000")
+        refusal(Stage::Pixel, "d5258000 02020501 bf810000")
             .unwrap()
             .starts_with("modifier in")
     );
@@ -184,4 +179,162 @@ fn wave32_mask_bookkeeping_and_half_compressed_exports() {
         "the mask copy must not be emitted:\n{}",
         t.ps_hlsl
     );
+}
+
+/// VOP3 modifiers (#719): input abs then neg on float sources, omod then clamp on a float
+/// result; clamp on an integer instruction (saturating arithmetic) stays refused. Encodings from
+/// llvm-mc (gfx1030).
+#[test]
+fn vop3_float_modifiers() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let hlsl = |inst: &str| {
+        let ps = decode(&words(&format!("{inst} f8000801 00000000 bf810000"))).unwrap();
+        translate_pair(&vs, &ps).map(|t| t.ps_hlsl)
+    };
+
+    // v_max_f32_e64 v0, v1, v2 clamp
+    let t = hlsl("d5108000 02020501").unwrap();
+    assert!(
+        t.contains("    v0 = asuint(saturate(max(asfloat(v1), asfloat(v2))));\n"),
+        "{t}"
+    );
+    // v_mul_f32_e64 v0, v1, v2 mul:2
+    let t = hlsl("d5080000 0a020501").unwrap();
+    assert!(
+        t.contains("    v0 = asuint((asfloat(v1) * asfloat(v2)) * 2.0f);\n"),
+        "{t}"
+    );
+    // v_add_f32_e64 v0, |v1|, -|v2|: abs first, then neg.
+    let t = hlsl("d5030300 42020501").unwrap();
+    assert!(t.contains("asfloat((asuint(abs(asfloat(v1)))))"), "{t}");
+    assert!(
+        t.contains("asfloat((asuint(-asfloat((asuint(abs(asfloat(v2))))))))"),
+        "{t}"
+    );
+    // v_mul_legacy_f32_e64 v0, |v1|, |v2|
+    let t = hlsl("d5070300 02020501").unwrap();
+    assert!(
+        t.contains("abs(asfloat(v1))") && t.contains("abs(asfloat(v2))"),
+        "{t}"
+    );
+    // v_add_nc_u32_e64 v0, v1, v2 clamp: integer saturation is a different operation.
+    let err = hlsl("d5258000 02020501").unwrap_err();
+    assert!(err.0.starts_with("modifier in"), "{err}");
+}
+
+/// Integer, conversion and lane instructions (#716). Encodings from llvm-mc (gfx1030); each
+/// expected line follows the instruction's ISA definition.
+#[test]
+fn integer_conversion_and_lane_instructions() {
+    // (instruction words, register moved to v0 before the export, expected line)
+    let cases: &[(&str, &str, &str)] = &[
+        ("81000201", "7e000200", "s0 = (s1 + s2);"),
+        (
+            "8300c201",
+            "7e000200",
+            "s0 = (uint)min((int)s1, (int)4294967294u);",
+        ),
+        (
+            "7e000f01",
+            "",
+            "v0 = (isnan(asfloat(v1)) ? 0u : (asfloat(v1) >= 4294967296.0f ? 0xffffffffu : (uint)max(asfloat(v1), 0.0f)));",
+        ),
+        ("7e002301", "", "v0 = asuint((float)(v1 & 0xffu));"),
+        ("7e002701", "", "v0 = asuint((float)((v1 >> 16) & 0xffu));"),
+        ("7e005701", "", "v0 = asuint((1.0f / asfloat(v1)));"),
+        ("d7460000 04090501", "", "v0 = ((v1 << (2u & 31u)) + v2);"),
+        (
+            "d5480000 02111101",
+            "",
+            "v0 = (((4u & 31u) == 0u) ? 0u : ((8u & 31u) + (4u & 31u) >= 32u ? (v1 >> (8u & 31u)) : ((v1 >> (8u & 31u)) & ((1u << (4u & 31u)) - 1u))));",
+        ),
+        ("d54a0000 040e0501", "", "v0 = ((v1 & v2) | (~v1 & v3));"),
+        ("d76d0000 000e0501", "", "v0 = (v1 + v2 + s3);"),
+        ("7e080501", "7e000204", "s4 = WaveReadLaneFirst(v1);"),
+    ];
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    for (inst, mov, line) in cases {
+        // PS: <instruction>; [v_mov_b32_e32 v0, sN]; exp mrt0, v0, off, off, off done; s_endpgm
+        let ps = decode(&words(&format!("{inst} {mov} f8000801 00000000 bf810000"))).unwrap();
+        let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{inst}: {e}"));
+        assert!(
+            t.ps_hlsl.contains(&format!("    {line}\n")),
+            "{inst}:\n{}",
+            t.ps_hlsl
+        );
+    }
+}
+
+/// Descriptor tables of further root parameters (#715): s9 is root parameter 1's table pointer,
+/// read through `s_mov_b32 s10, s9; s_mov_b32 s11, 0`. Its entry 2 (byte 0x40, 32-byte entries)
+/// is a constant buffer in register space 101; a constant-buffer load with a register offset is
+/// an indexed read. Encodings from llvm-mc (gfx1030).
+#[test]
+fn root_parameter_tables_and_register_offsets() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    // s_mov_b32 s10, s9; s_mov_b32 s11, 0; s_load_dwordx4 s[0:3], s[10:11], 0x40;
+    // s_buffer_load_dword s4, s[0:3], 0x8; s_buffer_load_dword s5, s[0:3], s6;
+    // v_mov_b32_e32 v0, s4; v_mov_b32_e32 v1, s5; exp mrt0, v0, v1, off, off done; s_endpgm
+    let ps = decode(&words(
+        "be8a0309 be8b0380 f4080005 fa000040 f4200100 fa000008 f4200140 0c000000 7e000204 7e020205 f8000803 00000100 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        t.ps_hlsl
+            .contains("cbuffer CB1_2 : register(b2, space101) { uint4 cb1_2[4096]; };"),
+        "{}",
+        t.ps_hlsl
+    );
+    assert!(
+        t.ps_hlsl.contains("    s4 = cb1_2_word(2);\n"),
+        "{}",
+        t.ps_hlsl
+    );
+    assert!(
+        t.ps_hlsl.contains("    s5 = cb1_2_word((s6 >> 2) + 0u);\n"),
+        "{}",
+        t.ps_hlsl
+    );
+    assert_eq!(t.layout, "FETCH 1\nUSE CB 1 2\n");
+}
+
+/// image_load and image_gather4_lz (#718): integer-coordinate loads from 2D and 3D textures
+/// (declared by the dimension they are read with) and a green-channel gather. Textures come from
+/// root table 0 entries 1 and 2. Encodings from llvm-mc (gfx1030).
+#[test]
+fn image_loads_and_gathers() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    // s_load_dwordx8 s[20:27], s[8:9], 0x20; s_load_dwordx8 s[28:35], s[8:9], 0x40;
+    // image_load v[0:3], v[4:5], s[20:27] dmask:0xf dim:2D; image_load v6, v[4:6], s[28:35] dmask:0x1 dim:3D;
+    // image_gather4_lz v[8:11], v[4:5], s[20:27], s[36:39] dmask:0x2 dim:2D;
+    // exp mrt0, v0, v6, v8, v11 done; s_endpgm
+    let ps = decode(&words(
+        "f40c0504 fa000020 f40c0704 fa000040 f0000f08 00050004 f0000110 00070604 f11c0208 01250804 f800080f 0b080600 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    assert!(
+        h.contains("Texture2D<float4> tex1 : register(t1, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("Texture3D<float4> tex2 : register(t2, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("{ float4 r = tex1.Load(int3(asint(v4), asint(v5), 0));"),
+        "{h}"
+    );
+    assert!(
+        h.contains("{ float4 r = tex2.Load(int4(asint(v4), asint(v5), asint(v6), 0));"),
+        "{h}"
+    );
+    assert!(
+        h.contains("{ float4 r = tex1.GatherGreen(smp0, float2(asfloat(v4), asfloat(v5)));"),
+        "{h}"
+    );
+    assert!(h.contains("  v11 = asuint(r.w);"), "{h}");
+    assert_eq!(t.layout, "FETCH 1\nUSE TEX 1\nUSE TEX 2\n");
 }

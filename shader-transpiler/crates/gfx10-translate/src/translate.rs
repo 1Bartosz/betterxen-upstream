@@ -55,9 +55,11 @@ enum Prov {
     /// Loaded through a descriptor whose own origin is not modelled (sampler tables).
     Smp(String),
     VertexBuffer(u32),
-    ConstantBuffer(u32),
-    Texture(u32),
-    CbWord(u32, u32),
+    /// A constant-buffer descriptor: entry `.1` of root parameter `.0`'s table.
+    ConstantBuffer(u32, u32),
+    /// A texture descriptor: entry `.1` of root parameter `.0`'s table.
+    Texture(u32, u32),
+    CbWord(u32, u32, u32),
 }
 
 /// A vertex input element the host input layout provides.
@@ -141,6 +143,7 @@ pub const VOP1_FLOAT: &[(&str, &str)] = &[
     ("v_cvt_f32_u32", "(float)asuint({a})"),
     ("v_cvt_f32_i32", "(float)asint({a})"),
     ("v_sin_f32", "sin({a} * 6.2831853f)"),
+    ("v_rcp_iflag_f32", "(1.0f / {a})"),
     ("v_cos_f32", "cos({a} * 6.2831853f)"),
 ];
 
@@ -155,6 +158,48 @@ pub const SOP2_UINT: &[(&str, &str)] = &[
     ("s_lshr_b32", "({a} >> ({b} & 31u))"),
     ("s_min_u32", "min({a}, {b})"),
     ("s_max_u32", "max({a}, {b})"),
+    // Signed forms: the same bits for add and subtract; signed compare for min and max.
+    ("s_add_i32", "({a} + {b})"),
+    ("s_sub_i32", "({a} - {b})"),
+    ("s_min_i32", "(uint)min((int){a}, (int){b})"),
+    ("s_max_i32", "(uint)max((int){a}, (int){b})"),
+    (
+        "s_mul_hi_u32",
+        "(uint)(((uint64_t){a} * (uint64_t){b}) >> 32)",
+    ),
+];
+
+/// One-source conversions from a uint expression `{a}` to a float result.
+pub const VOP1_FROM_UINT: &[(&str, &str)] = &[
+    ("v_cvt_f32_ubyte0", "(float)({a} & 0xffu)"),
+    ("v_cvt_f32_ubyte1", "(float)(({a} >> 8) & 0xffu)"),
+    ("v_cvt_f32_ubyte2", "(float)(({a} >> 16) & 0xffu)"),
+    ("v_cvt_f32_ubyte3", "(float)({a} >> 24)"),
+];
+
+/// One-source conversions from a float expression `{a}` to a uint result. v_cvt_u32_f32 rounds
+/// toward zero and clamps as the ISA defines: NaN and negative values give 0, values of 2^32 and
+/// above give 0xffffffff.
+pub const VOP1_TO_UINT: &[(&str, &str)] = &[(
+    "v_cvt_u32_f32",
+    "(isnan({a}) ? 0u : ({a} >= 4294967296.0f ? 0xffffffffu : (uint)max({a}, 0.0f)))",
+)];
+
+/// Three-source integer operations (VOP3 only): `{a}`, `{b}`, `{c}` are uint expressions.
+/// v_bfe_u32 extracts {c}[4:0] bits from bit {b}[4:0]; a width of 0 gives 0.
+pub const VOP3_UINT3: &[(&str, &str)] = &[
+    ("v_lshl_add_u32", "(({a} << ({b} & 31u)) + {c})"),
+    ("v_add_lshl_u32", "(({a} + {b}) << ({c} & 31u))"),
+    ("v_lshl_or_b32", "(({a} << ({b} & 31u)) | {c})"),
+    ("v_and_or_b32", "(({a} & {b}) | {c})"),
+    ("v_or3_b32", "({a} | {b} | {c})"),
+    ("v_xor3_b32", "({a} ^ {b} ^ {c})"),
+    ("v_add3_u32", "({a} + {b} + {c})"),
+    ("v_bfi_b32", "(({a} & {b}) | (~{a} & {c}))"),
+    (
+        "v_bfe_u32",
+        "((({c} & 31u) == 0u) ? 0u : (({b} & 31u) + ({c} & 31u) >= 32u ? ({a} >> ({b} & 31u)) : (({a} >> ({b} & 31u)) & ((1u << ({c} & 31u)) - 1u))))",
+    ),
 ];
 
 /// Instructions with no HLSL counterpart (scheduling, waits, helper-lane bookkeeping).
@@ -185,16 +230,43 @@ fn base_name(name: &str) -> (&str, &str) {
     }
 }
 
+/// The user-data SGPRs that hold root-parameter descriptor-table pointers: s8 is root parameter
+/// 0's table, s9 root parameter 1's, and so on (inference from the console compiler's listings and
+/// the target build: tables are read through `s_mov_b32 sN, s(8+k); s_mov_b32 sN+1, 0`).
+const FIRST_TABLE_SGPR: u16 = 8;
+const TABLE_COUNT: u16 = 8;
+
+/// The HLSL name suffix of entry `entry` of root parameter `table`'s table: `{entry}` for table 0
+/// (the names the prototype used), `{table}_{entry}` for the others. Registers are entry `entry`
+/// in space `100 + table`.
+fn res_suffix(table: u32, entry: u32) -> String {
+    if table == 0 {
+        format!("{entry}")
+    } else {
+        format!("{table}_{entry}")
+    }
+}
+
 fn fill(template: &str, a: &str, b: &str) -> String {
     template.replace("{a}", a).replace("{b}", b)
+}
+
+fn fill3(template: &str, a: &str, b: &str, c: &str) -> String {
+    template
+        .replace("{a}", a)
+        .replace("{b}", b)
+        .replace("{c}", c)
 }
 
 pub struct Translator {
     pub stage: Stage,
     lines: Vec<String>,
     sprov: HashMap<u16, Prov>,
-    pub cbs: BTreeSet<u32>,
-    pub textures: BTreeSet<u32>,
+    /// (root parameter, table entry) of every constant buffer and texture read.
+    pub cbs: BTreeSet<(u32, u32)>,
+    pub textures: BTreeSet<(u32, u32)>,
+    /// The image dimension each texture is read with (MIMG `dim`: 1 = 2D, 2 = 3D, 5 = 2D array).
+    texture_dims: BTreeMap<(u32, u32), u8>,
     pub inputs: Vec<InputElement>,
     pub attrs: BTreeSet<u32>,
     exports: BTreeMap<String, Vec<String>>,
@@ -216,6 +288,7 @@ impl Translator {
             sprov: HashMap::new(),
             cbs: BTreeSet::new(),
             textures: BTreeSet::new(),
+            texture_dims: BTreeMap::new(),
             inputs: Vec::new(),
             attrs: BTreeSet::new(),
             exports: BTreeMap::new(),
@@ -269,11 +342,23 @@ impl Translator {
             1 + i
         };
         let neg = inst.format == Format::Vop3 && inst.mods.neg & (1 << i) != 0;
+        let abs = inst.format == Format::Vop3 && inst.mods.abs & (1 << i) != 0;
         let op = inst
             .ops
             .get(at)
             .ok_or_else(|| Unsupported(format!("missing source in '{inst}'")))?
             .clone();
+        if abs {
+            // |x| applies before negation (ISA: input modifiers abs, then neg).
+            let e = self.src(&op, false, false)?;
+            let e = format!("(asuint(abs(asfloat({e}))))");
+            let e = if neg {
+                format!("(asuint(-asfloat({e})))")
+            } else {
+                e
+            };
+            return Ok(if float { format!("asfloat({e})") } else { e });
+        }
         self.src(&op, neg, float)
     }
 
@@ -304,18 +389,59 @@ impl Translator {
                     "instruction '{name}' (SDWA/DPP forms are not translated yet)"
                 ));
             }
+            // VOP3 modifiers. abs and neg act on float sources; omod (x2, x4, /2) and then clamp
+            // (saturate to [0, 1]) act on a 32-bit float result. On integer instructions clamp
+            // means saturating integer arithmetic and abs has no meaning: those, and op_sel
+            // (16-bit halves), are refused.
+            let float_op = inst.name.contains("_f32");
+            let result_mods =
+                inst.format == Format::Vop3 && (inst.mods.clamp || inst.mods.omod != 0);
             if inst.format == Format::Vop3 {
                 let m = &inst.mods;
-                if m.clamp || m.omod != 0 || m.op_sel != 0 || m.abs != 0 {
+                if m.op_sel != 0 || (!float_op && (m.clamp || m.omod != 0 || m.abs != 0)) {
                     return refuse(format!("modifier in '{inst}'"));
                 }
             }
+            let before = self.lines.len();
             self.step(inst)?;
+            if result_mods {
+                self.apply_result_modifiers(inst, before)?;
+            }
         }
         Ok(())
     }
 
+    /// Applies a VOP3 instruction's omod and clamp to the one line its rule emitted, which must
+    /// have the form `vN = asuint(<float expression>);`.
+    fn apply_result_modifiers(&mut self, inst: &Inst, before: usize) -> Result<(), Unsupported> {
+        let line = match self.lines.get(before..) {
+            Some([line]) => line.clone(),
+            _ => return refuse(format!("modifier in '{inst}'")),
+        };
+        let Some((lhs, rhs)) = line.split_once(" = asuint(") else {
+            return refuse(format!("modifier in '{inst}'"));
+        };
+        let Some(expr) = rhs.strip_suffix(");") else {
+            return refuse(format!("modifier in '{inst}'"));
+        };
+        let mut e = expr.to_string();
+        match inst.mods.omod {
+            1 => e = format!("({e}) * 2.0f"),
+            2 => e = format!("({e}) * 4.0f"),
+            3 => e = format!("({e}) * 0.5f"),
+            _ => {}
+        }
+        if inst.mods.clamp {
+            e = format!("saturate({e})");
+        }
+        self.lines[before] = format!("{lhs} = asuint({e});");
+        Ok(())
+    }
+
     fn table_of(&self, base: &Operand) -> Result<&'static str, Unsupported> {
+        const ROOT_TABLES: [&str; TABLE_COUNT as usize] = [
+            "root0", "root1", "root2", "root3", "root4", "root5", "root6", "root7",
+        ];
         let Some((n, _)) = base.sgpr() else {
             return refuse(format!("descriptor load from {base}"));
         };
@@ -323,8 +449,10 @@ impl Translator {
         if p == Prov::Sgpr(0) && self.stage == Stage::Vertex {
             return Ok("vbtable");
         }
-        if p == Prov::Sgpr(8) {
-            return Ok("root0");
+        if let Prov::Sgpr(r) = p
+            && (FIRST_TABLE_SGPR..FIRST_TABLE_SGPR + TABLE_COUNT).contains(&r)
+        {
+            return Ok(ROOT_TABLES[usize::from(r - FIRST_TABLE_SGPR)]);
         }
         refuse(format!("descriptor load from '{base}' (provenance {p:?})"))
     }
@@ -348,14 +476,27 @@ impl Translator {
         let off = match inst.ops[2] {
             Operand::Imm(off) => off as u32,
             Operand::Special("null") => 0, // no offset
+            // A computed descriptor index. A 4-dword descriptor is kept as before (unknown
+            // origin; an error only if it is later read as a constant buffer). An 8-dword one is
+            // an indexed texture array, not modelled.
+            _ if ndw == 4 => {
+                for i in 0..ndw {
+                    self.sprov.insert(d + i, Prov::Smp(inst.ops[1].to_string()));
+                }
+                return Ok(());
+            }
             _ => return refuse(format!("register offset in '{inst}'")),
         };
+        let root = table
+            .strip_prefix("root")
+            .and_then(|k| k.parse::<u32>().ok())
+            .unwrap_or(0);
         let prov = if table == "vbtable" {
             Prov::VertexBuffer(off / 16)
         } else if ndw == 4 {
-            Prov::ConstantBuffer(off / 32)
+            Prov::ConstantBuffer(root, off / 32)
         } else if ndw == 8 {
-            Prov::Texture(off / 32)
+            Prov::Texture(root, off / 32)
         } else {
             return refuse(format!("'{inst}'"));
         };
@@ -372,21 +513,41 @@ impl Translator {
         let (desc, _) = inst.ops[1]
             .sgpr()
             .ok_or_else(|| Unsupported(format!("descriptor in '{inst}'")))?;
-        let cb = match self.sprov.get(&desc) {
-            Some(Prov::ConstantBuffer(cb)) => *cb,
+        let (table, cb) = match self.sprov.get(&desc) {
+            Some(Prov::ConstantBuffer(t, cb)) => (*t, *cb),
             p => return refuse(format!("s_buffer_load from {p:?}")),
         };
-        self.cbs.insert(cb);
-        let off = match inst.ops[2] {
-            Operand::Imm(off) => off,
-            Operand::Special("null") => 0, // no offset
+        self.cbs.insert((table, cb));
+        let name = res_suffix(table, cb);
+        // The byte offset is an immediate, or a register (an index computed by the shader). The
+        // immediate offset of the SMEM encoding is added to the register (decode keeps it in
+        // mods.offset).
+        let base: Result<u32, String> = match inst.ops[2] {
+            Operand::Imm(off) => Ok(off as u32),
+            Operand::Special("null") => Ok(0),
+            Operand::Sgpr { n, count: 1 } => {
+                self.used_s.insert(n);
+                Err(if inst.mods.offset != 0 {
+                    format!("((s{n} + {}u) >> 2)", inst.mods.offset)
+                } else {
+                    format!("(s{n} >> 2)")
+                })
+            }
             _ => return refuse(format!("register offset in '{inst}'")),
         };
         for i in 0..ndw {
-            let word = off as u32 / 4 + i;
             let reg = d + i as u16;
-            self.sprov.insert(reg, Prov::CbWord(cb, word));
-            self.emit(format!("s{reg} = cb{cb}_word({word});"));
+            match &base {
+                Ok(off) => {
+                    let word = off / 4 + i;
+                    self.sprov.insert(reg, Prov::CbWord(table, cb, word));
+                    self.emit(format!("s{reg} = cb{name}_word({word});"));
+                }
+                Err(index) => {
+                    self.sprov.insert(reg, Prov::Unknown);
+                    self.emit(format!("s{reg} = cb{name}_word({index} + {i}u);"));
+                }
+            }
             self.used_s.insert(reg);
         }
         Ok(())
@@ -400,11 +561,12 @@ impl Translator {
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
         let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
-        if let Some(Prov::ConstantBuffer(cb)) = self.sprov.get(&rsrc).cloned()
+        if let Some(Prov::ConstantBuffer(table, cb)) = self.sprov.get(&rsrc).cloned()
             && inst.mods.offset == 0
         {
-            // An indexed load from a buffer bound through the root table: element i is 16 bytes.
-            self.cbs.insert(cb);
+            // An indexed load from a buffer bound through a root table: element i is 16 bytes.
+            self.cbs.insert((table, cb));
+            let cb = res_suffix(table, cb);
             let idx = self.src(&inst.ops[1].clone(), false, false)?;
             let t = self.ntmp;
             for i in 0..usize::from(count) {
@@ -502,6 +664,30 @@ impl Translator {
         }
         if let Some(&(_, t)) = SOP2_UINT.iter().find(|(n, _)| *n == name) {
             return self.sop2(inst, t);
+        }
+        if let Some(&(_, t)) = VOP1_FROM_UINT.iter().find(|(n, _)| *n == base)
+            && !suffix.is_empty()
+        {
+            let a = self.source(inst, 0, false)?;
+            let d = self.dst(&ops[0])?;
+            self.emit(format!("{d} = asuint({});", fill(t, &a, "")));
+            return Ok(());
+        }
+        if let Some(&(_, t)) = VOP1_TO_UINT.iter().find(|(n, _)| *n == base)
+            && !suffix.is_empty()
+        {
+            let a = self.source(inst, 0, true)?;
+            let d = self.dst(&ops[0])?;
+            self.emit(format!("{d} = {};", fill(t, &a, "")));
+            return Ok(());
+        }
+        if let Some(&(_, t)) = VOP3_UINT3.iter().find(|(n, _)| *n == name) {
+            let a = self.source(inst, 0, false)?;
+            let b = self.source(inst, 1, false)?;
+            let c = self.source(inst, 2, false)?;
+            let d = self.dst(&ops[0])?;
+            self.emit(format!("{d} = {};", fill3(t, &a, &b, &c)));
+            return Ok(());
         }
 
         match name {
@@ -630,7 +816,7 @@ impl Translator {
                 };
                 self.fetch(inst, format, float)?;
             }
-            "v_fmac_f32_e32" => {
+            "v_fmac_f32_e32" | "v_fmac_f32_e64" => {
                 let d = self.dst(&ops[0])?;
                 let a = self.source(inst, 0, true)?;
                 let b = self.source(inst, 1, true)?;
@@ -685,6 +871,15 @@ impl Translator {
                 ));
             }
             "v_interp_p1_f32_e32" => {}
+            // The value of the first active lane, as a scalar.
+            "v_readfirstlane_b32" => {
+                let a = self.source(inst, 0, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = WaveReadLaneFirst({a});"));
+            }
             // Multiply-add. v_mac/v_mad (GFX10.1 forms the console compiler still emits) are
             // unfused and v_fma* fused; HLSL `mad` lets the compiler choose, as for v_fma_f32.
             "v_mac_f32_e32" | "v_mac_f32_e64" => {
@@ -728,6 +923,8 @@ impl Translator {
                 self.fma_mix(inst, name == "v_fma_mixhi_f16")?
             }
             "image_sample" | "image_sample_lz" => self.image_sample(inst)?,
+            "image_load" => self.image_load(inst)?,
+            "image_gather4_lz" => self.image_gather(inst)?,
             "exp" => self.export(inst)?,
             _ => return refuse(format!("instruction '{inst}'")),
         }
@@ -771,7 +968,9 @@ impl Translator {
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
         let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
         let tex = match self.sprov.get(&rsrc) {
-            Some(Prov::Texture(t)) if inst.mods.dim == 1 && inst.mods.dmask != 0 => *t,
+            Some(Prov::Texture(table, t)) if inst.mods.dim == 1 && inst.mods.dmask != 0 => {
+                (*table, *t)
+            }
             _ => return refuse(format!("'{inst}'")),
         };
         let comps: Vec<&str> = (0..4)
@@ -782,6 +981,7 @@ impl Translator {
             return refuse(format!("dmask and destination size differ: '{inst}'"));
         }
         self.textures.insert(tex);
+        let tex = res_suffix(tex.0, tex.1);
         self.used_v.insert(c);
         self.used_v.insert(c + 1);
         let coords = format!("float2(asfloat(v{c}), asfloat(v{}))", c + 1);
@@ -792,6 +992,92 @@ impl Translator {
         };
         self.emit(format!("{{ float4 r = tex{tex}.{call};"));
         for (i, comp) in comps.iter().enumerate() {
+            let reg = d + i as u16;
+            self.emit(format!("  v{reg} = asuint(r.{comp});"));
+            self.used_v.insert(reg);
+        }
+        self.emit("}");
+        Ok(())
+    }
+
+    /// The texture an image instruction reads, recorded with its dimension. A texture read with
+    /// two different dimensions, and 16-bit addresses or data, are refused.
+    fn image_texture(&mut self, inst: &Inst, dims: &[u8]) -> Result<String, Unsupported> {
+        if inst.mods.a16 || inst.mods.d16 || inst.mods.tfe || !dims.contains(&inst.mods.dim) {
+            return refuse(format!("'{inst}'"));
+        }
+        let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
+        let tex = match self.sprov.get(&rsrc) {
+            Some(Prov::Texture(table, t)) => (*table, *t),
+            _ => return refuse(format!("'{inst}'")),
+        };
+        if *self.texture_dims.entry(tex).or_insert(inst.mods.dim) != inst.mods.dim {
+            return refuse(format!("texture read with two dimensions: '{inst}'"));
+        }
+        self.textures.insert(tex);
+        Ok(res_suffix(tex.0, tex.1))
+    }
+
+    /// image_load: texels at integer coordinates, mip 0 (`Load`). 2D: x, y; 3D: x, y, z; 2D array:
+    /// x, y, slice.
+    fn image_load(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        let tex = self.image_texture(inst, &[1, 2, 5])?;
+        let (d, count) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let (c, _) = inst.ops[1]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let comps: Vec<&str> = (0..4)
+            .filter(|i| inst.mods.dmask & (1 << i) != 0)
+            .map(|i| ["x", "y", "z", "w"][i])
+            .collect();
+        if comps.is_empty() || comps.len() != usize::from(count) {
+            return refuse(format!("dmask and destination size differ: '{inst}'"));
+        }
+        let coords = if inst.mods.dim == 1 {
+            self.used_v.extend([c, c + 1]);
+            format!("int3(asint(v{c}), asint(v{}), 0)", c + 1)
+        } else {
+            self.used_v.extend([c, c + 1, c + 2]);
+            format!("int4(asint(v{c}), asint(v{}), asint(v{}), 0)", c + 1, c + 2)
+        };
+        self.emit(format!("{{ float4 r = tex{tex}.Load({coords});"));
+        for (i, comp) in comps.iter().enumerate() {
+            let reg = d + i as u16;
+            self.emit(format!("  v{reg} = asuint(r.{comp});"));
+            self.used_v.insert(reg);
+        }
+        self.emit("}");
+        Ok(())
+    }
+
+    /// image_gather4_lz on a 2D texture: the four texels around the coordinates, one component
+    /// (the single dmask bit) each, at mip 0, in Direct3D's Gather order.
+    fn image_gather(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        let tex = self.image_texture(inst, &[1])?;
+        let (d, count) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let (c, _) = inst.ops[1]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let call = match inst.mods.dmask {
+            1 => "GatherRed",
+            2 => "GatherGreen",
+            4 => "GatherBlue",
+            8 => "GatherAlpha",
+            _ => return refuse(format!("'{inst}'")),
+        };
+        if count != 4 {
+            return refuse(format!("'{inst}'"));
+        }
+        self.used_v.extend([c, c + 1]);
+        self.emit(format!(
+            "{{ float4 r = tex{tex}.{call}(smp0, float2(asfloat(v{c}), asfloat(v{})));",
+            c + 1
+        ));
+        for (i, comp) in ["x", "y", "z", "w"].iter().enumerate() {
             let reg = d + i as u16;
             self.emit(format!("  v{reg} = asuint(r.{comp});"));
             self.used_v.insert(reg);
@@ -843,17 +1129,26 @@ impl Translator {
 
     fn resources(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for cb in &self.cbs {
+        for &(table, entry) in &self.cbs {
+            let n = res_suffix(table, entry);
+            let space = 100 + table;
             out.push(format!(
-                "cbuffer CB{cb} : register(b{cb}, space100) {{ uint4 cb{cb}[4096]; }};"
+                "cbuffer CB{n} : register(b{entry}, space{space}) {{ uint4 cb{n}[4096]; }};"
             ));
             out.push(format!(
-                "uint cb{cb}_word(uint w) {{ return cb{cb}[w >> 2][w & 3]; }}"
+                "uint cb{n}_word(uint w) {{ return cb{n}[w >> 2][w & 3]; }}"
             ));
         }
-        for t in &self.textures {
+        for &(table, entry) in &self.textures {
+            let n = res_suffix(table, entry);
+            let space = 100 + table;
+            let kind = match self.texture_dims.get(&(table, entry)) {
+                Some(2) => "Texture3D",
+                Some(5) => "Texture2DArray",
+                _ => "Texture2D",
+            };
             out.push(format!(
-                "Texture2D<float4> tex{t} : register(t{t}, space100);"
+                "{kind}<float4> tex{n} : register(t{entry}, space{space});"
             ));
         }
         if !self.textures.is_empty() {
@@ -983,11 +1278,20 @@ pub fn translate_pair(vs: &[Inst], ps: &[Inst]) -> Result<Translation, Unsupport
             e.offset
         ));
     }
-    for cb in vt.cbs.union(&pt.cbs) {
-        layout.push_str(&format!("USE CB {cb}\n"));
+    // `USE CB <entry>` / `USE TEX <entry>` for root parameter 0 (the prototype's lines); other
+    // root parameters add the parameter first: `USE CB <root parameter> <entry>`.
+    let use_line = |kind: &str, (table, entry): (u32, u32)| {
+        if table == 0 {
+            format!("USE {kind} {entry}\n")
+        } else {
+            format!("USE {kind} {table} {entry}\n")
+        }
+    };
+    for &cb in vt.cbs.union(&pt.cbs) {
+        layout.push_str(&use_line("CB", cb));
     }
-    for tex in vt.textures.union(&pt.textures) {
-        layout.push_str(&format!("USE TEX {tex}\n"));
+    for &tex in vt.textures.union(&pt.textures) {
+        layout.push_str(&use_line("TEX", tex));
     }
     Ok(Translation {
         vs_hlsl,

@@ -94,7 +94,7 @@ sandbox-exec -p "$PROFILE" /usr/bin/curl -sS -m 5 https://example.com >/dev/null
 # 3. Run the title inside the same profile. Every process it starts, including the new
 #    wineserver, inherits the sandbox.
 env -i HOME="$HOME" USER="$USER" TMPDIR="$TMPDIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-  BX_TRACE_D3D=0 BX_NULL_RENDER=1 \
+  BX_TRACE_D3D=0 BX_NULL_RENDER=1 BX_PRESENT_DUMP='Z:\<frames folder>' BX_INPUT_SCRIPT=A@40,A@50 \
   sandbox-exec -p "$PROFILE" target/debug/bx-cli run --inherit-env \
     --bottle "$BOTTLE" --backend d3dmetal --profile <profile> \
     --log <run>.jsonl --shims build-shims/bin --exe <path to the title executable>
@@ -116,6 +116,8 @@ All switches are off unless set, and none changes behaviour beyond what its row 
 | `BX_NULL_RENDER=1` | `d3d12_xs` | Pipelines that cannot be built become null pipelines; their draws and dispatches are skipped and logged |
 | `BX_PRESENT_DUMP=<folder>` | `d3d12_xs` | Writes presented frames as BMP files, every Nth present (`BX_PRESENT_DUMP_EVERY`, default 64) |
 | `BX_XMEM_TRACE=1` | `xmem` | Logs physical page allocations, frees and mappings |
+| `BX_INPUT_SCRIPT=<presses>` | `GameInput` | Scripted gamepad presses for unattended runs, without window focus: comma-separated `BUTTON@SECONDS` (`A@40,DOWN@50.5,A@52`), each held 300 ms, timed from the first gamepad reading. Buttons `MENU VIEW A B X Y UP DOWN LEFT RIGHT`. Each press is logged (`input_script`), and so is each entry that cannot be read |
+| `BX_CONTINUE_ASSERTS=1` | `bx_runtime_veh` | Steps over an `int3` in the title's own executable (a continuable assert) instead of letting it reach the title's crash reporter. Each address is logged once (`assert_continued`), so the report still lists every assert. Use it to get past a known assert to the next blocker, and say so in the evidence |
 
 Their output can contain title addresses and file names, so it goes only into the private evidence store.
 

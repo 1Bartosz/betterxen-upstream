@@ -1,0 +1,27 @@
+#pragma once
+/* Console texture layouts through the GDK's own XG library.
+ *
+ * Console textures are laid out in tiled swizzle modes (D3D12XBOX_TEXTURE_LAYOUT / XG_TEXTURE_LAYOUT,
+ * 0x100 | XG_SWIZZLE_MODE). A title sizes its loads and placements from those layouts, so a
+ * linear answer makes it read less than the tiled data it stored. The layouts are computed by
+ * Microsoft's xg_xs.dll from the collaborator's own GDK, staged by `bx-cli run` in place of
+ * BetterXen's xg_xs shim (which exports only the two functions titles import). Nothing from the
+ * GDK is shipped. Without it these helpers report that no console layout is available.
+ */
+#include <windows.h>
+#include <d3d12.h>
+#include <cstdint>
+
+/* True when Microsoft's XG library is the loaded xg_xs.dll (it exports XGComputeTexture2DLayout). */
+bool bx_gdk_xg_available();
+
+/* A console texture layout (Layout >= 0x100) that the GDK's XG can describe. */
+bool bx_is_console_texture_layout(const D3D12_RESOURCE_DESC& desc);
+
+/* Size and base alignment of `desc` in the console layout. False when XG is not available or
+   refuses the description; `size` and `alignment` are then untouched. */
+bool bx_gdk_xg_layout_size(const D3D12_RESOURCE_DESC& desc, uint64_t* size, uint64_t* alignment);
+
+/* Enables XG's internal lock (XGEnableExclusiveLocking) before any texture computer is created,
+   so the title's threads and the shim can both create computers. Called at device creation. */
+extern "C" void bx_gdk_xg_enable_locking();

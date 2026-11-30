@@ -8,6 +8,7 @@ bx_add_shim_dll(d3d12_xs d3d12_xs d3d12_xs.def
     xbox_facade.cpp
     frame_pacing.cpp
     placed_x.cpp
+    gdk_xg.cpp
     descriptor_heaps.cpp
     committed.cpp
     console_formats.cpp

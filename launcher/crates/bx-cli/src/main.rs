@@ -1,6 +1,7 @@
 //! Track A (M1-A1): Native ARM64 macOS CLI for BetterXen hybrid execution.
 
 mod drives;
+mod gdk_libs;
 mod stage;
 mod supervise;
 
@@ -72,8 +73,8 @@ fn usage_text() -> &'static str {
        bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, disk space. Fails if anything is missing\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
        bx-cli report <log.jsonl>...          Run report per log (one log = one run), then a summary with blocker signatures\n\
-       bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend d3dmetal|dxmt|dxvk|wined3d (needs --bottle)]\n\
-       (shims default to build-shims/bin; a timeout or signal stops the whole bottle or prefix)\n"
+       bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend d3dmetal|dxmt|dxvk|wined3d (needs --bottle)] [--gdk-libraries | --no-gdk-libraries]\n\
+       (shims default to build-shims/bin; a timeout or signal stops the whole bottle or prefix; the GDK's XG and BCPack libraries are staged for the configured target build)\n"
 }
 
 fn run_capture(program: &str, args: &[&str]) -> Option<String> {
@@ -1050,6 +1051,9 @@ struct RunArgs {
     inherit_env: bool,
     timeout: Option<Duration>,
     backend: Option<String>,
+    /// The GDK's texture libraries (gdk_libs): `Some` when asked for or refused, `None` to use
+    /// them only for the configured target build.
+    gdk_libraries: Option<bool>,
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
@@ -1062,6 +1066,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut inherit_env = false;
     let mut timeout = None;
     let mut backend: Option<String> = None;
+    let mut gdk_libraries: Option<bool> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1122,6 +1127,14 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                 inherit_env = true;
                 i += 1;
             }
+            "--gdk-libraries" => {
+                gdk_libraries = Some(true);
+                i += 1;
+            }
+            "--no-gdk-libraries" => {
+                gdk_libraries = Some(false);
+                i += 1;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -1146,6 +1159,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         inherit_env,
         timeout,
         backend,
+        gdk_libraries,
     })
 }
 
@@ -1463,6 +1477,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         inherit_env,
         timeout,
         backend,
+        gdk_libraries,
     } = run;
 
     let cx_root = Path::new("/Applications/CrossOver.app/Contents/SharedSupport/CrossOver");
@@ -1473,8 +1488,62 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let abs_shims = fs::canonicalize(&shims_dir).unwrap_or(shims_dir);
+    let mut abs_shims = fs::canonicalize(&shims_dir).unwrap_or(shims_dir);
     let abs_exe = fs::canonicalize(&exe).unwrap_or(exe);
+
+    // The GDK's texture libraries (gdk_libs.rs, ADR 0010): staged for the configured target
+    // build, or with --gdk-libraries, from the GDK configured on this machine.
+    let config = local_config_path()
+        .map(|p| read_local_config(&p))
+        .unwrap_or_default();
+    let is_target = local_setting("BX_TARGET_EXE", TARGET_EXE_KEY, &config)
+        .and_then(|t| fs::canonicalize(t).ok())
+        .is_some_and(|t| t == abs_exe);
+    let mut staged_bcpack: Option<PathBuf> = None;
+    let mut gdk_shims_dir: Option<PathBuf> = None;
+    if gdk_libraries.unwrap_or(is_target) {
+        match local_setting("BX_GDK_ROOT", GDK_ROOT_KEY, &config) {
+            Some(root) => {
+                let libs = gdk_libs::find(Path::new(&root));
+                let out = env::temp_dir().join(format!("bx-gdk-shims-{}", std::process::id()));
+                match gdk_libs::merge_shims(&abs_shims, &libs, &out) {
+                    Ok(bcpack) => {
+                        diag(format_args!(
+                            "bx-cli: GDK texture libraries: XG {}, BCPack {}",
+                            if libs.xg.is_some() {
+                                "staged"
+                            } else {
+                                "not found"
+                            },
+                            if bcpack.is_some() {
+                                "staged"
+                            } else {
+                                "not found"
+                            }
+                        ));
+                        staged_bcpack = bcpack;
+                        abs_shims = out.clone();
+                        gdk_shims_dir = Some(out);
+                    }
+                    Err(e) => diag(format_args!(
+                        "warning: GDK texture libraries not staged: {e}"
+                    )),
+                }
+            }
+            None => diag(
+                "warning: GDK texture libraries not staged: no GDK configured (bx-cli setup --find)",
+            ),
+        }
+    }
+    struct RemoveOnDrop(Option<PathBuf>);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            if let Some(dir) = &self.0 {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+    let _gdk_shims_cleanup = RemoveOnDrop(gdk_shims_dir);
     let wine_shims_path = unix_to_wine_z_path(&abs_shims);
 
     let resolved_prefix =
@@ -1668,6 +1737,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
         .env("WINEDLLOVERRIDES", SHIM_DLL_OVERRIDES)
         .env("WINEPATH", &wine_shims_path)
         .env("BX_PROFILE", &profile);
+    if let Some(bcpack) = &staged_bcpack {
+        cmd.env("BX_BCPACK_DLL", unix_to_wine_z_path(bcpack));
+    }
 
     let abs_log = log_file.map(|lf| {
         if lf.is_absolute() {

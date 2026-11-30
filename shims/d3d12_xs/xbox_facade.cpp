@@ -314,4 +314,16 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyTextureRegion(dst ? &d : nullptr, x, y, z, src ? &s : nullptr, box);
 }
 
+/* CopyTextureRegionX (GDK d3d12_xs.h): CopyTextureRegion plus D3D12XBOX_COPY_FLAGS, which only
+   steer the console's compression metadata (HTILE resummarize, forced decompress, clear
+   propagation). The host keeps no such metadata, so the copy is the PC one. Leaving the call a
+   stub left the copy undone, and the target build then stalled its frame until its hang
+   watchdog ended the process (#722). */
+void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region_x(void* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
+                                                          UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
+                                                          const D3D12_BOX* box, UINT /*flags*/) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "CopyTextureRegionX");
+    bx_xbox_list_copy_texture_region(self, dst, x, y, z, src, box);
+}
+
 } // extern "C"

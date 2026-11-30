@@ -88,6 +88,9 @@ struct Output {
     uint8_t* data;
     size_t size;
     size_t pos = 0;
+    // Prefix mode: decoding stops, successfully, once the output is full.
+    bool prefix = false;
+    bool full() const { return prefix && pos == size; }
 };
 
 BxInflateResult codes(Bits& in, Output& out, const Huffman& lit, const Huffman& dist) {
@@ -97,6 +100,7 @@ BxInflateResult codes(Bits& in, Output& out, const Huffman& lit, const Huffman& 
         if (symbol < 256) {
             if (out.pos >= out.size) return BxInflateResult::output_mismatch;
             out.data[out.pos++] = static_cast<uint8_t>(symbol);
+            if (out.full()) return BxInflateResult::ok;
             continue;
         }
         if (symbol == 256) return BxInflateResult::ok;
@@ -109,8 +113,14 @@ BxInflateResult codes(Bits& in, Output& out, const Huffman& lit, const Huffman& 
         const size_t distance = kDistBase[ds] + in.get(kDistExtra[ds]);
         if (in.overrun) return BxInflateResult::truncated;
         if (distance > out.pos) return BxInflateResult::bad_data;
-        if (length > out.size - out.pos) return BxInflateResult::output_mismatch;
+        if (length > out.size - out.pos) {
+            if (!out.prefix) return BxInflateResult::output_mismatch;
+            const size_t fit = out.size - out.pos;   // the copy crosses the end: keep what fits
+            for (size_t i = 0; i < fit; ++i, ++out.pos) out.data[out.pos] = out.data[out.pos - distance];
+            return BxInflateResult::ok;
+        }
         for (size_t i = 0; i < length; ++i, ++out.pos) out.data[out.pos] = out.data[out.pos - distance];
+        if (out.full()) return BxInflateResult::ok;
     }
 }
 
@@ -191,7 +201,8 @@ uint32_t adler32(const uint8_t* data, size_t size) {
 
 } // namespace
 
-BxInflateResult inflate_impl(const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size, size_t* produced) {
+BxInflateResult inflate_impl(const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size, size_t* produced,
+                             bool prefix = false) {
     // RFC 1950 2.2: CMF (method 8 = deflate, window <= 32 KiB), FLG (check bits, no FDICT).
     if (!input || input_size < 6 || (!output && output_size)) return BxInflateResult::bad_header;
     const uint8_t cmf = input[0], flg = input[1];
@@ -200,6 +211,7 @@ BxInflateResult inflate_impl(const uint8_t* input, size_t input_size, uint8_t* o
     }
     Bits in{input + 2, input_size - 2};
     Output out{output, output_size};
+    out.prefix = prefix;
     for (;;) {
         const uint32_t final_block = in.get(1);
         const uint32_t type = in.get(2);
@@ -212,8 +224,10 @@ BxInflateResult inflate_impl(const uint8_t* input, size_t input_size, uint8_t* o
             if ((len ^ 0xFFFFu) != nlen) return BxInflateResult::bad_data;
             // After aligning, the bit buffer is empty: copy straight from the byte stream.
             if (len > in.size - in.pos) return BxInflateResult::truncated;
-            if (len > out.size - out.pos) return BxInflateResult::output_mismatch;
-            for (uint32_t i = 0; i < len; ++i) out.data[out.pos++] = in.data[in.pos++];
+            if (len > out.size - out.pos && !out.prefix) return BxInflateResult::output_mismatch;
+            const size_t take = len < out.size - out.pos ? len : out.size - out.pos;
+            for (size_t i = 0; i < take; ++i) out.data[out.pos++] = in.data[in.pos++];
+            in.pos += len - take;
             r = BxInflateResult::ok;
         } else if (type == 1) {
             r = fixed_block(in, out);
@@ -223,6 +237,12 @@ BxInflateResult inflate_impl(const uint8_t* input, size_t input_size, uint8_t* o
             return BxInflateResult::bad_data;
         }
         if (r != BxInflateResult::ok) return r;
+        // Prefix mode: the requested bytes are complete. The rest of the stream, and with it the
+        // Adler-32 trailer over the whole output, is not decoded.
+        if (out.full()) {
+            if (produced) *produced = out.pos;
+            return BxInflateResult::ok;
+        }
         if (final_block) break;
     }
     if (produced) *produced = out.pos;
@@ -241,10 +261,13 @@ BxInflateResult bx_zlib_inflate(const uint8_t* input, size_t input_size, uint8_t
     return inflate_impl(input, input_size, output, output_size, nullptr);
 }
 
-BxInflateResult bx_zlib_inflate_any(const uint8_t* input, size_t input_size, uint8_t* output, size_t capacity, size_t* produced) {
-    *produced = 0;
-    return inflate_impl(input, input_size, output, capacity, produced);
+BxInflateResult bx_zlib_inflate_prefix(const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size) {
+    size_t produced = 0;
+    const BxInflateResult r = inflate_impl(input, input_size, output, output_size, &produced, true);
+    if (r == BxInflateResult::ok && produced != output_size) return BxInflateResult::output_mismatch;
+    return r;
 }
+
 
 const char* bx_inflate_result_name(BxInflateResult result) {
     switch (result) {

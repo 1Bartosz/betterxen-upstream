@@ -69,8 +69,8 @@ fn usage_text() -> &'static str {
        bx-cli doctor                         Inspect Apple Silicon host, Rosetta 2, CrossOver & mingw-w64\n\
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
-       bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>]   Remember where the target build and the GDK are on this machine (saved outside the repository); --find searches the home folder for them\n\
-       bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, disk space. Fails if anything is missing\n\
+       bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>] [--ghidra-results <dir>]   Remember where the target build, the GDK and the target build's Ghidra results are on this machine (saved outside the repository); --find searches the home folder for them\n\
+       bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, the Ghidra results, disk space. Fails if anything is missing\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
        bx-cli report <log.jsonl>...          Run report per log (one log = one run), then a summary with blocker signatures\n\
        bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend d3dmetal|dxmt|dxvk|wined3d (needs --bottle)] [--gdk-libraries | --no-gdk-libraries]\n\
@@ -239,6 +239,57 @@ fn local_setting(env_name: &str, key: &str, config: &BTreeMap<String, String>) -
 
 const TARGET_EXE_KEY: &str = "target_exe";
 const GDK_ROOT_KEY: &str = "gdk_root";
+const GHIDRA_RESULTS_KEY: &str = "ghidra_results";
+
+/// The static-analysis results of the target build, recognised by structure: a folder with the
+/// run's `RUN_REPORT.md`, a `decompiled/` folder, and `exports/<program>/` folders each holding a
+/// `manifest.json` (naming the program) and a `functions.csv`.
+const GHIDRA_REPORT: &str = "RUN_REPORT.md";
+
+/// The `"program"` value of an exports manifest, read without a JSON parser.
+fn manifest_program(text: &str) -> Option<String> {
+    let rest = &text[text.find("\"program\"")? + "\"program\"".len()..];
+    let rest = rest
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    Some(rest[..rest.find('"')?].to_owned())
+}
+
+/// The programs a Ghidra results folder covers, or `None` when it is not one.
+fn ghidra_programs(root: &Path) -> Option<Vec<String>> {
+    if !root.join(GHIDRA_REPORT).is_file() || !root.join("decompiled").is_dir() {
+        return None;
+    }
+    let mut programs = Vec::new();
+    for entry in fs::read_dir(root.join("exports")).ok()?.flatten() {
+        let dir = entry.path();
+        if !dir.join("functions.csv").is_file() {
+            continue;
+        }
+        if let Some(program) = fs::read_to_string(dir.join("manifest.json"))
+            .ok()
+            .and_then(|text| manifest_program(&text))
+        {
+            programs.push(program);
+        }
+    }
+    (!programs.is_empty()).then_some(programs)
+}
+
+/// Whether the results cover the executable at `target` (by its file name, compared on this
+/// machine only).
+fn ghidra_covers(root: &Path, target: &Path) -> bool {
+    let Some(name) = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    ghidra_programs(root)
+        .is_some_and(|programs| programs.iter().any(|p| p.to_ascii_lowercase() == name))
+}
 
 /// An Xbox Series title's executable is recognised by structure, never by name: a large PE32+
 /// file that imports the console's D3D12 library. BetterXen's own test executables import it
@@ -279,6 +330,7 @@ fn gdk_root_for(home: &Path, header: &Path) -> Option<PathBuf> {
 struct Found {
     gdk_roots: Vec<PathBuf>,
     target_exes: Vec<PathBuf>,
+    ghidra_results: Vec<PathBuf>,
     /// The search gave up before visiting everything.
     truncated: bool,
 }
@@ -324,7 +376,13 @@ fn search_for_materials(home: &Path) -> Found {
                     stack.push((path, depth + 1));
                 }
             } else if kind.is_file() {
-                if name_text == GDK_MARKER {
+                if name_text == GHIDRA_REPORT {
+                    if let Some(dir) = path.parent()
+                        && ghidra_programs(dir).is_some()
+                    {
+                        found.ghidra_results.push(dir.to_path_buf());
+                    }
+                } else if name_text == GDK_MARKER {
                     if let Some(root) = gdk_root_for(home, &path)
                         && !found.gdk_roots.contains(&root)
                         && check_gdk_root(root.to_str()).is_ok()
@@ -341,6 +399,7 @@ fn search_for_materials(home: &Path) -> Found {
     }
     found.gdk_roots.sort();
     found.target_exes.sort();
+    found.ghidra_results.sort();
     // The GDK ships tools that import the same library; they are not titles.
     let roots = found.gdk_roots.clone();
     found
@@ -415,7 +474,12 @@ fn distinct_builds_by(candidates: Vec<PathBuf>, siblings: impl Fn(&Path) -> usiz
 fn find_materials(config: &mut BTreeMap<String, String>) -> bool {
     let need_target = check_target_exe(config.get(TARGET_EXE_KEY).map(String::as_str)).is_err();
     let need_gdk = check_gdk_root(config.get(GDK_ROOT_KEY).map(String::as_str)).is_err();
-    if !need_target && !need_gdk {
+    let need_ghidra = check_ghidra_for_target(
+        config.get(GHIDRA_RESULTS_KEY).map(String::as_str),
+        config.get(TARGET_EXE_KEY).map(String::as_str),
+    )
+    .is_err();
+    if !need_target && !need_gdk && !need_ghidra {
         return false;
     }
     let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
@@ -423,7 +487,7 @@ fn find_materials(config: &mut BTreeMap<String, String>) -> bool {
         return false;
     };
     println!(
-        "Searching the home folder for the GDK and the target build (this can take a minute)..."
+        "Searching the home folder for the GDK, the target build and its Ghidra results (this can take a minute)..."
     );
     let found = search_for_materials(&home);
     let mut changed = false;
@@ -459,6 +523,30 @@ fn find_materials(config: &mut BTreeMap<String, String>) -> bool {
             }
         }
     }
+    if need_ghidra {
+        // Results are only useful for the build being worked on: the first that covers it.
+        let target = config.get(TARGET_EXE_KEY).map(PathBuf::from);
+        let covering = target
+            .as_deref()
+            .and_then(|t| found.ghidra_results.iter().find(|r| ghidra_covers(r, t)));
+        match (covering, target.is_some(), found.ghidra_results.is_empty()) {
+            (Some(results), _, _) => {
+                config.insert(
+                    GHIDRA_RESULTS_KEY.to_owned(),
+                    results.to_string_lossy().into_owned(),
+                );
+                changed = true;
+                println!("  Ghidra results: found and saved");
+            }
+            (None, false, _) => {
+                println!("  Ghidra results: set the target build first, then run --find again")
+            }
+            (None, true, true) => println!("  Ghidra results: not found in the home folder"),
+            (None, true, false) => {
+                println!("  Ghidra results: found, but none covers the target build")
+            }
+        }
+    }
     if found.truncated {
         println!("  (the search stopped early: the home folder has too many entries)");
     }
@@ -486,6 +574,7 @@ fn cmd_setup(args: &[String]) -> ExitCode {
         let (key, check): (&str, SettingCheck) = match args[i].as_str() {
             "--target-exe" => (TARGET_EXE_KEY, check_target_exe),
             "--gdk-root" => (GDK_ROOT_KEY, check_gdk_root),
+            "--ghidra-results" => (GHIDRA_RESULTS_KEY, check_ghidra_results),
             other => {
                 eprintln!("error: unknown argument: {other}");
                 return ExitCode::FAILURE;
@@ -526,6 +615,10 @@ fn cmd_setup(args: &[String]) -> ExitCode {
         state(TARGET_EXE_KEY, check_target_exe)
     );
     println!("  GDK          : {}", state(GDK_ROOT_KEY, check_gdk_root));
+    println!(
+        "  Ghidra results: {}",
+        state(GHIDRA_RESULTS_KEY, check_ghidra_results)
+    );
     println!("They are kept outside the repository. Run `bx-cli preflight` to check everything.");
     ExitCode::SUCCESS
 }
@@ -541,6 +634,33 @@ fn check_target_exe(value: Option<&str>) -> Result<String, String> {
         Ok(()) if &magic == b"MZ" => Ok("present".to_owned()),
         Ok(()) => Err("the saved path does not name a Windows executable".to_owned()),
         Err(e) => Err(format!("the saved path cannot be read: {e}")),
+    }
+}
+
+/// The Ghidra results: the setting must be a results folder (see [`ghidra_programs`]).
+fn check_ghidra_results(value: Option<&str>) -> Result<String, String> {
+    let root = value.filter(|v| !v.is_empty()).ok_or(
+        "not set; run `bx-cli setup --find`, or `bx-cli setup --ghidra-results <folder with RUN_REPORT.md, exports/ and decompiled/>`",
+    )?;
+    match ghidra_programs(Path::new(root)) {
+        Some(programs) => Ok(format!("present ({} programs analysed)", programs.len())),
+        None => Err("that folder is not a Ghidra results folder (RUN_REPORT.md, exports/*/manifest.json, decompiled/)".to_owned()),
+    }
+}
+
+/// Preflight's view of the Ghidra results: present, and covering the configured target build.
+fn check_ghidra_for_target(results: Option<&str>, target: Option<&str>) -> Result<String, String> {
+    let found = check_ghidra_results(results)?;
+    match target.filter(|t| !t.is_empty()) {
+        Some(target)
+            if ghidra_covers(Path::new(results.unwrap_or_default()), Path::new(target)) =>
+        {
+            Ok(found)
+        }
+        Some(_) => {
+            Err("the results do not cover the configured target build's executable".to_owned())
+        }
+        None => Err("cannot be matched: the target build is not set".to_owned()),
     }
 }
 
@@ -594,7 +714,7 @@ fn render_preflight(requirements: &[Requirement]) -> (String, bool) {
         "Ready to work.\n"
     } else {
         "Not ready. Fix what you can yourself (AGENTS.md section 0, step 1): `bx-cli setup --find` for the \
-         target build and the GDK, Homebrew for missing tools, your own scratch files for disk space. \
+         target build, the GDK and the Ghidra results, Homebrew for missing tools, your own scratch files for disk space. \
          Stop only for what is not on this machine.\n"
     });
     (out, ready)
@@ -655,6 +775,13 @@ fn cmd_preflight() -> ExitCode {
         (
             "GDK",
             check_gdk_root(local_setting("BX_GDK_ROOT", GDK_ROOT_KEY, &config).as_deref()),
+        ),
+        (
+            "Ghidra results",
+            check_ghidra_for_target(
+                local_setting("BX_GHIDRA_RESULTS", GHIDRA_RESULTS_KEY, &config).as_deref(),
+                local_setting("BX_TARGET_EXE", TARGET_EXE_KEY, &config).as_deref(),
+            ),
         ),
         (
             "Free disk space",
@@ -2736,6 +2863,44 @@ sub setup_bottle_wineprefix {
         );
         fs::write(dir.join("a/b/include").join(GDK_MARKER), b"// header").unwrap();
         assert!(check_gdk_root(dir.to_str()).unwrap().contains("found"));
+
+        // Ghidra results: unset, not a results folder, results for another program, results
+        // covering the target build (matched by its file name, whatever the case).
+        assert!(check_ghidra_results(None).unwrap_err().contains("not set"));
+        let results = dir.join("results");
+        fs::create_dir_all(results.join("exports/other")).unwrap();
+        assert!(
+            check_ghidra_results(results.to_str())
+                .unwrap_err()
+                .contains("not a Ghidra results folder")
+        );
+        fs::create_dir_all(results.join("decompiled")).unwrap();
+        fs::write(results.join(GHIDRA_REPORT), b"# RUN_REPORT").unwrap();
+        fs::write(results.join("exports/other/functions.csv"), b"").unwrap();
+        fs::write(
+            results.join("exports/other/manifest.json"),
+            br#"{"program": "other.dll", "rows": {}}"#,
+        )
+        .unwrap();
+        assert!(check_ghidra_results(results.to_str()).is_ok());
+        assert!(
+            check_ghidra_for_target(results.to_str(), pe.to_str())
+                .unwrap_err()
+                .contains("do not cover")
+        );
+        assert!(
+            check_ghidra_for_target(results.to_str(), None)
+                .unwrap_err()
+                .contains("target build is not set")
+        );
+        fs::create_dir_all(results.join("exports/t")).unwrap();
+        fs::write(results.join("exports/t/functions.csv"), b"").unwrap();
+        fs::write(
+            results.join("exports/t/manifest.json"),
+            br#"{"program":"TITLE.exe"}"#,
+        )
+        .unwrap();
+        assert!(check_ghidra_for_target(results.to_str(), pe.to_str()).is_ok());
 
         // One missing requirement makes the whole preflight not ready, and says so.
         let (text, ready) = render_preflight(&[

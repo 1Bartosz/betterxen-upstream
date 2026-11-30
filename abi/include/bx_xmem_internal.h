@@ -51,6 +51,18 @@ int bx_xmem_try_charge_external(uint64_t bytes);
  * unchanged and an external_charge error is logged. */
 void bx_xmem_release_charge_external(uint64_t bytes);
 
+/* The remap guard protects BetterXen reads and writes to title memory while
+ * XMemMapPhysicalPages, XMemMapPhysicalPagesScatter or XMemFreePhysicalPages
+ * replaces mapped views. Those operations wait for active guards and block
+ * new guards until the remap completes.
+ *
+ * Pair each enter with one leave on the same thread. Keep the guard short,
+ * avoid nesting it, and release it before calling an XMem function.
+ * Consumers that resolve the helpers dynamically must resolve both or
+ * call neither. */
+void bx_xmem_remap_guard_enter(void);
+void bx_xmem_remap_guard_leave(void);
+
 #ifdef __cplusplus
 }
 #endif

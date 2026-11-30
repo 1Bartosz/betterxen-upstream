@@ -212,11 +212,48 @@ void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
     list->ResourceBarrier(1, &barrier);
 }
 
-HRESULT read_bytes(HANDLE file, UINT64 offset, void* destination, const void* source, DWORD size) {
+// Title memory can be temporarily inaccessible while xmem replaces a mapped view. Keep reads
+// and writes out of that window. Never nest guards or hold one across an XMem call.
+class RemapGuard {
+public:
+    explicit RemapGuard(bool needed = true) {
+        if (!needed) return;
+        const HMODULE xmem = GetModuleHandleW(L"xmem.dll");
+        if (!xmem) return;
+        const auto enter = resolve(xmem, "bx_xmem_remap_guard_enter");
+        leave_ = resolve(xmem, "bx_xmem_remap_guard_leave");
+        if (enter && leave_) {
+            enter();
+        } else {
+            leave_ = nullptr;
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                bx_log_emit(BX_LOG_WARN, "xcrdapi", "dstorage_remap_guard",
+                            "loaded xmem.dll does not provide both remap guard exports");
+            }
+        }
+    }
+    ~RemapGuard() {
+        if (leave_) leave_();
+    }
+    RemapGuard(const RemapGuard&) = delete;
+    RemapGuard& operator=(const RemapGuard&) = delete;
+
+private:
+    using Fn = void (*)();
+    static Fn resolve(HMODULE module, const char* name) {
+        return reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+    }
+    Fn leave_ = nullptr;
+};
+
+HRESULT read_bytes(HANDLE file, UINT64 offset, void* destination, const void* source, DWORD size,
+                   bool title_destination = false) {
     if (!size) return S_OK;
     if (!destination) return E_INVALIDARG;
     if (!file) {
         if (!source) return E_INVALIDARG;
+        RemapGuard remap_guard;
         std::memmove(destination, source, size);
         return S_OK;
     }
@@ -229,6 +266,7 @@ HRESULT read_bytes(HANDLE file, UINT64 offset, void* destination, const void* so
 
     DWORD bytes = 0;
     HRESULT result = S_OK;
+    RemapGuard remap_guard(title_destination);
     if (!ReadFile(file, destination, size, &bytes, &operation)) {
         const DWORD error = GetLastError();
         if (error != ERROR_IO_PENDING) {
@@ -252,7 +290,7 @@ HRESULT write_mapped(HANDLE file, const Request& request) {
         return E_FAIL;
     }
     auto* destination = static_cast<unsigned char*>(mapped) + static_cast<SIZE_T>(request.resource_offset);
-    const HRESULT read_hr = read_bytes(file, request.file_offset, destination, request.source, request.size);
+    const HRESULT read_hr = read_bytes(file, request.file_offset, destination, request.source, request.size, true);
     D3D12_RANGE written{
         static_cast<SIZE_T>(request.resource_offset),
         static_cast<SIZE_T>(request.resource_offset + request.size)};
@@ -424,6 +462,7 @@ HRESULT inflate_request(HANDLE file, const Request& request) {
     if (!compressed) return E_OUTOFMEMORY;
     HRESULT hr = read_bytes(file, request.file_offset, compressed, request.source, request.size);
     if (SUCCEEDED(hr)) {
+        RemapGuard remap_guard;
         const BxInflateResult r = bx_zlib_inflate(compressed, request.size, static_cast<uint8_t*>(request.destination),
                                                   request.output_size);
         if (r != BxInflateResult::ok) {
@@ -461,7 +500,10 @@ CopyResult fulfill(HANDLE file, const Request& request) {
     if (traced.fetch_add(1) >= 20000) return result;
     const DWORD out = request.compression == compression_zlib ? request.output_size : request.size;
     uint64_t head[2] = {0, 0};
-    if (SUCCEEDED(result.hr) && request.destination && out >= 16) std::memcpy(head, request.destination, 16);
+    if (SUCCEEDED(result.hr) && request.destination && out >= 16) {
+        RemapGuard remap_guard;
+        std::memcpy(head, request.destination, 16);
+    }
     char detail[220];
     std::snprintf(detail, sizeof(detail), "dst=%p..%p out=%lu src=%lu offset=0x%llx compression=%u hr=0x%08lx head=%016llx %016llx",
                   request.destination, static_cast<const uint8_t*>(request.destination) + out, out, request.size,
@@ -483,7 +525,7 @@ CopyResult fulfill_request(HANDLE file, const Request& request) {
     }
     if (!request.size) return {};
     if (!request.resource) {
-        return {read_bytes(file, request.file_offset, request.destination, request.source, request.size), false};
+        return {read_bytes(file, request.file_offset, request.destination, request.source, request.size, true), false};
     }
 
     const D3D12_RESOURCE_DESC desc = request.resource->GetDesc();
@@ -511,6 +553,37 @@ CopyResult fulfill_request(HANDLE file, const Request& request) {
 // before Submit: a full queue stalls the enqueuer until Submit is called on
 // another thread and the drain frees a slot. The public DirectStorage queues use
 // both; the BetterXen synthetic queues use neither.
+// Xbox physical-page destinations (DSTORAGE_REQUEST.DestinationPageArray, authorized GDK header):
+// 64 KB page numbers from XMemAllocatePhysicalPages. The request writes through a span of its own:
+// xmem.dll's XMemMapPhysicalPages with a NULL address (a BetterXen extension, see
+// shims/xmem/physical_pages.cpp) maps the pages contiguously, and the same call with a NULL page
+// array unmaps the span. The pages are sections, so the title's own views see the bytes.
+using MapPhysicalPagesFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+
+MapPhysicalPagesFn map_physical_pages() {
+    static const MapPhysicalPagesFn fn = [] {
+        HMODULE xmem = GetModuleHandleW(L"xmem.dll");
+        if (!xmem) xmem = LoadLibraryW(L"xmem.dll");
+        return xmem ? reinterpret_cast<MapPhysicalPagesFn>(
+                          reinterpret_cast<void*>(GetProcAddress(xmem, "XMemMapPhysicalPages")))
+                    : nullptr;
+    }();
+    return fn;
+}
+
+void unmap_page_span(Request& request) {
+    if (!request.page_span) return;
+    const MapPhysicalPagesFn map = map_physical_pages();
+    if (!map || !map(request.page_span, request.page_span_count, nullptr)) {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "unmapping %llu destination pages failed error=%lu",
+                      static_cast<unsigned long long>(request.page_span_count), GetLastError());
+        bx_log_emit(BX_LOG_WARN, "xcrdapi", "dstorage_page_destination", detail);
+    }
+    request.page_span = nullptr;
+    request.page_span_count = 0;
+}
+
 class WorkQueue final : public Object<Queue, queue_iid> {
 public:
     WorkQueue(Entry* entries, UINT capacity, bool blocking = false, UINT auto_submit = 0)
@@ -729,6 +802,7 @@ private:
                 case Kind::request: {
                     const CopyResult outcome = fulfill(entry.handle, entry.request);
                     result = outcome.hr;
+                    unmap_page_span(entry.request);
                     if (entry.handle) CloseHandle(entry.handle);
                     // keep_destination holds the AddRef taken at enqueue. Releasing
                     // it while the staged copy is still on the GPU frees the dest.
@@ -1362,8 +1436,10 @@ static_assert(offsetof(XboxQueueDesc, flags) == 0x18, "flags offset");
 
 struct XboxRequest {
     UINT64 options;          // +0x00: bit 22 (0x400000) = memory source, bit 0 = compressed
-    void* destination;       // +0x08
-    UINT64 destination_pad;  // +0x10
+    void* destination;       // +0x08: buffer, or the 64 KB page-number array (DestinationIsPhysicalPages)
+    UINT16 destination_page_offset;  // +0x10: offset into the first page (DestinationIsPhysicalPages)
+    UINT16 reserved12;
+    UINT32 reserved14;
     UINT32 destination_size; // +0x18
     UINT32 reserved1c;       // +0x1c
     void* source_ptr;        // +0x20: IXboxDStorageFile* (file) or const void* (memory)
@@ -1374,6 +1450,7 @@ struct XboxRequest {
 static_assert(sizeof(XboxRequest) == 56, "XboxRequest must be 56 bytes");
 static_assert(offsetof(XboxRequest, options) == 0x00, "options offset");
 static_assert(offsetof(XboxRequest, destination) == 0x08, "destination offset");
+static_assert(offsetof(XboxRequest, destination_page_offset) == 0x10, "destination_page_offset offset");
 static_assert(offsetof(XboxRequest, destination_size) == 0x18, "destination_size offset");
 static_assert(offsetof(XboxRequest, source_ptr) == 0x20, "source_ptr offset");
 static_assert(offsetof(XboxRequest, file_offset) == 0x28, "file_offset offset");
@@ -1531,11 +1608,12 @@ public:
             reject(E_NOTIMPL, Kind::request, "EnqueueRequest");
             return;
         }
-        if (request->options & (kXboxRequestDestinationPagesBit | kXboxRequestSourcePagesBit)) {
-            BX_VTABLE_STUB_LOG("IDStorageQueueX", 3u, "EnqueueRequest_physical_pages");
+        if (request->options & kXboxRequestSourcePagesBit) {
+            BX_VTABLE_STUB_LOG("IDStorageQueueX", 3u, "EnqueueRequest_physical_page_source");
             reject(E_NOTIMPL, Kind::request, "EnqueueRequest");
             return;
         }
+        const bool to_pages = (request->options & kXboxRequestDestinationPagesBit) != 0;
         const bool zlib = (request->options & kXboxRequestCompressedBit) != 0;
         if (!request->destination || (zlib ? request->source_size >= request->destination_size
                                            : request->source_size != request->destination_size)) {
@@ -1565,7 +1643,30 @@ public:
             translated.file = file->inner();
             translated.file_offset = request->file_offset;
         }
-        accept(queue_->EnqueueRequest(&translated), Kind::request, "EnqueueRequest");
+        if (to_pages) {
+            // DestinationSize bytes from DestinationPageOffset in the first page, across as many
+            // 64 KB pages of the array as that covers.
+            constexpr UINT64 page = 64 * 1024;
+            const UINT64 end = static_cast<UINT64>(request->destination_page_offset) + request->destination_size;
+            const ULONG_PTR count = static_cast<ULONG_PTR>((end + page - 1) / page);
+            const MapPhysicalPagesFn map = map_physical_pages();
+            void* span = map ? map(nullptr, count, static_cast<PULONG_PTR>(request->destination)) : nullptr;
+            if (!span) {
+                const DWORD error = map ? GetLastError() : ERROR_PROC_NOT_FOUND;
+                char detail[128];
+                std::snprintf(detail, sizeof(detail), "mapping %llu destination pages failed error=%lu",
+                              static_cast<unsigned long long>(count), error);
+                bx_log_emit(BX_LOG_WARN, "xcrdapi", "dstorage_page_destination", detail);
+                reject(HRESULT_FROM_WIN32(error), Kind::request, "EnqueueRequest");
+                return;
+            }
+            translated.destination = static_cast<BYTE*>(span) + request->destination_page_offset;
+            translated.page_span = span;
+            translated.page_span_count = count;
+        }
+        const HRESULT queued = queue_->EnqueueRequest(&translated);
+        if (FAILED(queued)) unmap_page_span(translated);
+        accept(queued, Kind::request, "EnqueueRequest");
     }
 
     void STDMETHODCALLTYPE EnqueueStatus(IXboxDStorageStatusArray* status_array, UINT32 index) override {

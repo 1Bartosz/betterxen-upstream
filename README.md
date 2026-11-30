@@ -15,7 +15,7 @@
 </div>
 
 > [!IMPORTANT]
-> **Experimental. No game is playable.** The goal is one project-authorized target build, fully playable on Apple Silicon Macs with 16 GB of memory. Today that build boots, reaches its frame loop and its first menus, and translates its own shaders at run time, but it shows almost no picture yet. CrossOver, Rosetta 2 and D3DMetal are installed separately and are never bundled or redistributed.
+> **Experimental.** The goal is one project-authorized target build, fully playable on Apple Silicon Macs with 16 GB of memory. Today that build boots, reaches its frame loop and its first menus, and translates its own shaders at run time, but it shows almost no picture yet. CrossOver, Rosetta 2 and D3DMetal are installed separately and are never bundled or redistributed.
 
 ## Where it stands
 
@@ -123,7 +123,7 @@ Design decisions are recorded as ADRs in [docs/adr/](docs/adr/): the CrossOver-b
 
 ## Repository layout
 
-Work is split into tracks with their own directories, around one frozen `abi/` contract, so several contributors and coding agents can work at once.
+Work is split into tracks with their own directories, around one frozen `abi/` contract, so several contributors and coding agents can work at once ([docs/architecture/parallel-tracks.md](docs/architecture/parallel-tracks.md)).
 
 | Directory | Track | Stack | Contents |
 | --- | --- | --- | --- |

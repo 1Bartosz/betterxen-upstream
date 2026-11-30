@@ -31,6 +31,7 @@ remains unsupported.
 - `dxbc-accc` no longer classifies `DXIL` chunks whose bitcode payload starts with the `NOBC` header-only placeholder as executable DXIL (Track D prerequisite from ADR 0008 / `docs/roadmap.md`). `inspect_dxbc` and `bx_shader_inspect` still report the container's `dxil_chunk_size`, stage, and shader model, but leave `kind` as `Unknown` (or `AcccOnly` when paired with an `ACCC` chunk) instead of `Dxil` or `DualDxilAndAccc`, and `bx_shader_prepare_for_d3dmetal` returns `BX_SHADER_ERR_UNSUPPORTED` rather than passing a bitcode-less container through. Covered by synthetic `NOBC`, mixed-chunk, and bounds-safety unit tests in `dxbc-accc`; live CrossOver execution is unchanged.
 
 ### Added
+- **`gfx10-translate`: VOP3 modifiers on 32-bit float instructions** (#719). Input `abs` is applied before `neg` on each source, and `omod` (×2, ×4, ÷2) then `clamp` (`saturate`) on the result. `clamp` or `abs` on integer instructions and `op_sel` stay refused. The test `vop3_float_modifiers` uses llvm-mc encodings. Locally 811 of the target build's 4,331 shaders translate; the shaders that stopped on `clamp` now mostly stop on descriptor tables (#715).
 - **`gfx10-translate`: integer, conversion and lane instructions** (#716).
   - **Scalar:** `s_add_i32`, `s_sub_i32`, `s_min_i32`, `s_max_i32`.
   - **Conversions:** `v_cvt_u32_f32`, with the ISA's clamping of NaN, negative and too-large values; `v_cvt_f32_ubyte0`–`3`; `v_rcp_iflag_f32`.

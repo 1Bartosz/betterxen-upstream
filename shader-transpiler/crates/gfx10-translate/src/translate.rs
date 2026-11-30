@@ -247,6 +247,86 @@ fn res_suffix(table: u32, entry: u32) -> String {
     }
 }
 
+/// `vN = <value>;` as `vN = exec ? (<value>) : vN;`, keeping the line's indentation.
+fn select_register_write(line: &str) -> Option<String> {
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let t = line.trim();
+    let (lhs, rhs) = t.strip_suffix(';')?.split_once(" = ")?;
+    let reg = lhs
+        .strip_prefix('v')
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    reg.then(|| format!("{indent}{lhs} = exec ? ({rhs}) : {lhs};"))
+}
+
+/// Instructions that need structured mode (#717).
+fn needs_structure(name: &str) -> bool {
+    name.starts_with("v_cmp")
+        || name.starts_with("s_cmp_")
+        || name.starts_with("s_cbranch")
+        || name == "s_branch"
+        || name.starts_with("v_cndmask")
+        || name.starts_with("s_cselect")
+        || name.contains("saveexec")
+        || name.starts_with("s_andn2")
+        || name.starts_with("s_orn2")
+        || name.starts_with("s_not_b")
+}
+
+/// The word a SOPP branch goes to: the next instruction plus SIMM16 words.
+fn branch_target(inst: &Inst) -> Option<usize> {
+    if inst.format != Format::Sopp
+        || !(inst.name == "s_branch" || inst.name.starts_with("s_cbranch_"))
+    {
+        return None;
+    }
+    let Some(Operand::Int(simm)) = inst.ops.first() else {
+        return None;
+    };
+    Some((inst.at as i64 + 1 + i64::from(*simm)) as usize)
+}
+
+/// Instructions that act per lane and so run only where `exec` is set. Compares and the
+/// structured instructions handle exec themselves; exports and scalar instructions are not lane
+/// instructions.
+fn is_lane_instruction(inst: &Inst) -> bool {
+    let lane_format = matches!(
+        inst.format,
+        Format::Vop1
+            | Format::Vop2
+            | Format::Vop3
+            | Format::Vop3p
+            | Format::Vintrp
+            | Format::Mubuf
+            | Format::Mtbuf
+            | Format::Mimg
+    );
+    lane_format && !inst.name.starts_with("v_cmp") && !inst.name.starts_with("v_readfirstlane")
+}
+
+/// A compare condition (GFX10 VOPC names) on expressions `a`, `b`.
+fn compare(op: &str, a: &str, b: &str, float: bool) -> Option<String> {
+    Some(match op {
+        "f" => "false".into(),
+        "t" | "tru" => "true".into(),
+        "lt" => format!("{a} < {b}"),
+        "eq" => format!("{a} == {b}"),
+        "le" => format!("{a} <= {b}"),
+        "gt" => format!("{a} > {b}"),
+        "ge" => format!("{a} >= {b}"),
+        "ne" => format!("{a} != {b}"),
+        "lg" if float => format!("({a} < {b} || {a} > {b})"),
+        "o" if float => format!("(!isnan({a}) && !isnan({b}))"),
+        "u" if float => format!("(isnan({a}) || isnan({b}))"),
+        "nge" if float => format!("!({a} >= {b})"),
+        "nlg" if float => format!("!({a} < {b} || {a} > {b})"),
+        "ngt" if float => format!("!({a} > {b})"),
+        "nle" if float => format!("!({a} <= {b})"),
+        "neq" if float => format!("!({a} == {b})"),
+        "nlt" if float => format!("!({a} < {b})"),
+        _ => return None,
+    })
+}
+
 fn fill(template: &str, a: &str, b: &str) -> String {
     template.replace("{a}", a).replace("{b}", b)
 }
@@ -278,6 +358,15 @@ pub struct Translator {
     nexp: usize,
     ntmp: usize,
     tmps: Vec<(usize, usize)>,
+    /// Structured mode (compares, masks or branches present): see `run_structured`.
+    structured: bool,
+    /// SGPRs (first register of a pair) holding a per-lane mask, declared `bool m{n}`.
+    masks: BTreeSet<u16>,
+    /// Every SGPR that held a mask at some point (each gets a `bool m{n}` declaration).
+    mask_decls: BTreeSet<u16>,
+    /// Exports assigned inside blocks, declared before the block loop.
+    hoisted: Vec<String>,
+    uses_class: bool,
 }
 
 impl Translator {
@@ -300,6 +389,11 @@ impl Translator {
             nexp: 0,
             ntmp: 0,
             tmps: Vec::new(),
+            structured: false,
+            masks: BTreeSet::new(),
+            mask_decls: BTreeSet::new(),
+            hoisted: Vec::new(),
+            uses_class: false,
         }
     }
 
@@ -338,6 +432,9 @@ impl Translator {
     fn source(&mut self, inst: &Inst, i: usize, float: bool) -> Result<String, Unsupported> {
         let at = if matches!(inst.format, Format::Vop3 | Format::Vop3p) {
             inst.first_src + i
+        } else if matches!(inst.format, Format::Vopc | Format::Sopc) {
+            // Compares: the two sources are the last operands (a vcc destination may be shown).
+            (inst.ops.len() + i).saturating_sub(2)
         } else {
             1 + i
         };
@@ -366,6 +463,7 @@ impl Translator {
         match *op {
             Operand::Sgpr { n, count: 1 } => {
                 self.used_s.insert(n);
+                self.masks.remove(&n); // now holds data, not a mask
                 Ok(format!("s{n}"))
             }
             Operand::Vgpr { n, count: 1 } => {
@@ -378,9 +476,129 @@ impl Translator {
     }
 
     pub fn run(&mut self, insts: &[Inst]) -> Result<(), Unsupported> {
+        if insts.iter().any(|i| needs_structure(i.name)) {
+            return self.run_structured(insts);
+        }
         for inst in insts {
-            if IGNORED.contains(&inst.name) {
-                continue;
+            self.one(inst)?;
+        }
+        Ok(())
+    }
+
+    /// Structured mode, for shaders with compares, execution masks or branches (#717).
+    ///
+    /// Each HLSL invocation is one lane, so `exec` (is this lane active), `vcc` and every mask
+    /// held in SGPRs become per-lane `bool`s. Vector instructions run under `if (exec)`; compares
+    /// write `exec && condition`. The code is split into blocks at branch targets and after
+    /// branches, each block numbered by its first word, and run by a dispatch loop:
+    /// `while (blk != END) { if (blk == 0u) { ... blk = next; } else if ... }`. Branch
+    /// conditions are wave-uniform (scc, or WaveActiveAnyTrue of a mask), so `blk` is too.
+    fn run_structured(&mut self, insts: &[Inst]) -> Result<(), Unsupported> {
+        self.structured = true;
+        let mut starts: BTreeSet<usize> = BTreeSet::from([insts.first().map_or(0, |i| i.at)]);
+        for (k, inst) in insts.iter().enumerate() {
+            if let Some(target) = branch_target(inst) {
+                starts.insert(target);
+                if let Some(next) = insts.get(k + 1) {
+                    starts.insert(next.at);
+                }
+            }
+        }
+        let known: BTreeSet<usize> = insts.iter().map(|i| i.at).collect();
+        if let Some(bad) = starts.iter().find(|t| !known.contains(t)) {
+            return refuse(format!("branch to word {bad}, which starts no instruction"));
+        }
+        let body = std::mem::take(&mut self.lines);
+        let mut blocks: Vec<(usize, Vec<String>)> = Vec::new();
+        let mut open = false;
+        for (k, inst) in insts.iter().enumerate() {
+            let next = insts.get(k + 1).map(|i| i.at);
+            if starts.contains(&inst.at) {
+                if open {
+                    self.lines.push(format!("    blk = {}u;", inst.at));
+                    let lines = std::mem::take(&mut self.lines);
+                    blocks.last_mut().expect("open block").1 = lines;
+                }
+                blocks.push((inst.at, Vec::new()));
+                open = true;
+            }
+            if !open {
+                continue; // unreachable code after an unconditional branch or s_endpgm
+            }
+            let next_word = next.map_or_else(|| "0xffffffffu".to_string(), |n| format!("{n}u"));
+            match inst.name {
+                "s_endpgm" => {
+                    self.lines.push("    blk = 0xffffffffu;".into());
+                    open = false;
+                }
+                "s_branch" => {
+                    let t = branch_target(inst).expect("branch target");
+                    self.lines.push(format!("    blk = {t}u;"));
+                    open = false;
+                }
+                _ if branch_target(inst).is_some() => {
+                    let t = branch_target(inst).expect("branch target");
+                    let taken = match inst.name {
+                        "s_cbranch_scc0" => "!scc".to_string(),
+                        "s_cbranch_scc1" => "scc".to_string(),
+                        "s_cbranch_vccz" => "!WaveActiveAnyTrue(vcc)".to_string(),
+                        "s_cbranch_vccnz" => "WaveActiveAnyTrue(vcc)".to_string(),
+                        "s_cbranch_execz" => "!WaveActiveAnyTrue(exec)".to_string(),
+                        "s_cbranch_execnz" => "WaveActiveAnyTrue(exec)".to_string(),
+                        _ => return refuse(format!("instruction '{inst}'")),
+                    };
+                    self.lines
+                        .push(format!("    blk = ({taken}) ? {t}u : {next_word};"));
+                    open = false;
+                }
+                _ => {
+                    let before = self.lines.len();
+                    self.one(inst)?;
+                    if is_lane_instruction(inst) && self.lines.len() > before {
+                        let inner: Vec<String> = self.lines.drain(before..).collect();
+                        self.predicate(inst, inner);
+                    }
+                }
+            }
+            if !open || next.is_none() {
+                if open {
+                    self.lines.push("    blk = 0xffffffffu;".into());
+                    open = false;
+                }
+                let lines = std::mem::take(&mut self.lines);
+                blocks.last_mut().expect("block").1 = lines;
+            }
+        }
+        let mut out = body;
+        out.push("    uint blk = 0u;".into());
+        out.push(format!("    blk = {}u;", blocks.first().map_or(0, |b| b.0)));
+        out.push("    [loop] while (blk != 0xffffffffu) {".into());
+        for (k, (id, lines)) in blocks.iter().enumerate() {
+            out.push(format!(
+                "        {}if (blk == {id}u) {{",
+                if k == 0 { "" } else { "else " }
+            ));
+            out.extend(lines.iter().map(|l| format!("        {l}")));
+            out.push("        }".into());
+        }
+        out.push("        else { blk = 0xffffffffu; }".into());
+        out.push("    }".into());
+        self.lines = out;
+        Ok(())
+    }
+
+    /// Whether the shader needed structured mode (compares, masks or branches).
+    pub fn is_structured(&self) -> bool {
+        self.structured
+    }
+
+    /// One instruction outside the block structure.
+    fn one(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        {
+            // In structured mode s_wqm writes a mask that later instructions read.
+            let wqm = self.structured && inst.name.starts_with("s_wqm");
+            if IGNORED.contains(&inst.name) && !wqm {
+                return Ok(());
             }
             if inst.ext.is_some() {
                 let shown = inst.to_string();
@@ -409,6 +627,292 @@ impl Translator {
             }
         }
         Ok(())
+    }
+
+    /// Makes a lane instruction's lines act only where `exec` is set. Image instructions run in
+    /// whole-quad mode on the GPU (their derivatives use the quad's other lanes), so they are
+    /// computed in uniform control flow and only their register writes are selected:
+    /// `vN = exec ? <value> : vN;`. Other instructions go under `if (exec) { ... }`.
+    fn predicate(&mut self, inst: &Inst, lines: Vec<String>) {
+        if inst.format == Format::Mimg {
+            // Each emitted string may hold several lines (`{ float4 r = ...;\n  v4 = ...;\n}`).
+            // Register writes become selects; braces and local declarations stay as they are.
+            let mut ok = true;
+            let selected: Vec<String> = lines
+                .iter()
+                .map(|text| {
+                    text.split('\n')
+                        .map(|l| match select_register_write(l) {
+                            Some(sel) => sel,
+                            None => {
+                                let t = l.trim().trim_start_matches("{ ").trim();
+                                let local = t.is_empty()
+                                    || t == "}"
+                                    || (t.starts_with("float4 ") || t.starts_with("uint4 "))
+                                        && !t.contains(" v")
+                                        && t.matches(" = ").count() == 1;
+                                ok &= local;
+                                l.to_string()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect();
+            if ok {
+                self.lines.extend(selected);
+                return;
+            }
+        }
+        self.lines.push("    if (exec) {".into());
+        self.lines
+            .extend(lines.into_iter().map(|l| format!("    {l}")));
+        self.lines.push("    }".into());
+    }
+
+    /// A per-lane mask operand: vcc, exec, an SGPR (pair) holding a mask, or a constant.
+    fn mask_src(&mut self, op: &Operand) -> Result<String, Unsupported> {
+        Ok(match *op {
+            Operand::Special("vcc" | "vcc_lo") => "vcc".into(),
+            Operand::Special("exec" | "exec_lo") => "exec".into(),
+            Operand::Sgpr { n, .. } if self.masks.contains(&n) => format!("m{n}"),
+            Operand::Int(0) => "false".into(),
+            Operand::Int(-1) => "true".into(),
+            _ => return refuse(format!("mask operand {op}")),
+        })
+    }
+
+    /// A per-lane mask destination, or None for `null`.
+    fn mask_dst(&mut self, op: &Operand) -> Result<Option<String>, Unsupported> {
+        Ok(match *op {
+            Operand::Special("vcc" | "vcc_lo") => Some("vcc".into()),
+            Operand::Special("exec" | "exec_lo") => Some("exec".into()),
+            Operand::Special("null") => None,
+            Operand::Sgpr { n, .. } => {
+                self.masks.insert(n);
+                self.mask_decls.insert(n);
+                self.sprov.insert(n, Prov::Unknown);
+                Some(format!("m{n}"))
+            }
+            _ => return refuse(format!("mask destination {op}")),
+        })
+    }
+
+    /// Whether `op` is a per-lane mask (so a 32-bit scalar operation on it is a mask operation).
+    fn is_mask(&self, op: &Operand) -> bool {
+        match *op {
+            Operand::Special(s) => matches!(s, "vcc" | "vcc_lo" | "exec" | "exec_lo"),
+            Operand::Sgpr { n, .. } => self.masks.contains(&n),
+            _ => false,
+        }
+    }
+
+    /// Compares, selects and scalar mask operations (structured mode). Returns Ok(false) when
+    /// `inst` is none of those.
+    fn control(&mut self, inst: &Inst) -> Result<bool, Unsupported> {
+        let name = inst.name;
+        let ops = &inst.ops;
+        // v_cmp / v_cmpx: a per-lane condition.
+        if let Some(rest) = name
+            .strip_prefix("v_cmpx_")
+            .or_else(|| name.strip_prefix("v_cmp_"))
+        {
+            let exec_form = name.starts_with("v_cmpx_");
+            let rest = rest.trim_end_matches("_e32").trim_end_matches("_e64");
+            let (op, ty) = rest
+                .rsplit_once('_')
+                .ok_or_else(|| Unsupported(format!("instruction '{inst}'")))?;
+            let cond = if op == "class" && ty == "f32" {
+                self.uses_class = true;
+                let a = self.source(inst, 0, true)?;
+                let m = self.source(inst, 1, false)?;
+                format!("bx_class({a}, {m})")
+            } else {
+                let float = ty == "f32";
+                if !matches!(ty, "f32" | "u32" | "i32") {
+                    return refuse(format!("instruction '{inst}'"));
+                }
+                let (a, b) = (self.source(inst, 0, float)?, self.source(inst, 1, float)?);
+                let (a, b) = if ty == "i32" {
+                    (format!("asint({a})"), format!("asint({b})"))
+                } else {
+                    (a, b)
+                };
+                compare(op, &a, &b, float)
+                    .ok_or_else(|| Unsupported(format!("instruction '{inst}'")))?
+            };
+            if exec_form {
+                self.emit(format!("exec = exec && ({cond});"));
+            } else {
+                let dst = if inst.format == Format::Vopc {
+                    Some("vcc".to_string())
+                } else {
+                    self.mask_dst(&ops[0].clone())?
+                };
+                if let Some(d) = dst {
+                    self.emit(format!("{d} = exec && ({cond});"));
+                }
+            }
+            return Ok(true);
+        }
+        match name {
+            "v_cndmask_b32_e32" | "v_cndmask_b32_e64" => {
+                let a = self.source(inst, 0, false)?;
+                let b = self.source(inst, 1, false)?;
+                let m = if inst.format == Format::Vop3 {
+                    let op = ops[inst.first_src + 2].clone();
+                    self.mask_src(&op)?
+                } else {
+                    "vcc".into()
+                };
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = {m} ? {b} : {a};"));
+                Ok(true)
+            }
+            "s_cselect_b32" if !self.is_mask(&ops[1]) && !self.is_mask(&ops[2]) => {
+                let a = self.source(inst, 0, false)?;
+                let b = self.source(inst, 1, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = scc ? {a} : {b};"));
+                Ok(true)
+            }
+            "s_cselect_b32" | "s_cselect_b64" => {
+                let a = self.mask_src(&ops[1].clone())?;
+                let b = self.mask_src(&ops[2].clone())?;
+                if let Some(d) = self.mask_dst(&ops[0].clone())? {
+                    self.emit(format!("{d} = scc ? {a} : {b};"));
+                }
+                Ok(true)
+            }
+            _ if name.starts_with("s_cmp_") => {
+                let rest = &name["s_cmp_".len()..];
+                let (op, ty) = rest
+                    .rsplit_once('_')
+                    .ok_or_else(|| Unsupported(format!("instruction '{inst}'")))?;
+                if !matches!(ty, "u32" | "i32") {
+                    return refuse(format!("instruction '{inst}'"));
+                }
+                let (a, b) = (self.source(inst, 0, false)?, self.source(inst, 1, false)?);
+                let (a, b) = if ty == "i32" {
+                    (format!("asint({a})"), format!("asint({b})"))
+                } else {
+                    (a, b)
+                };
+                let op = if op == "lg" { "ne" } else { op };
+                let cond = compare(op, &a, &b, false)
+                    .ok_or_else(|| Unsupported(format!("instruction '{inst}'")))?;
+                self.emit(format!("scc = {cond};"));
+                Ok(true)
+            }
+            _ => self.mask_op(inst),
+        }
+    }
+
+    /// Scalar operations on per-lane masks: 64-bit forms (wave64), and 32-bit forms whose
+    /// operands are masks (wave32). SCC is whether any lane is set.
+    fn mask_op(&mut self, inst: &Inst) -> Result<bool, Unsupported> {
+        let name = inst.name;
+        let ops = inst.ops.clone();
+        const MASK_BASES: &[&str] = &[
+            "s_mov",
+            "s_not",
+            "s_and",
+            "s_or",
+            "s_xor",
+            "s_andn2",
+            "s_orn2",
+            "s_nand",
+            "s_nor",
+            "s_xnor",
+            "s_wqm",
+            "s_and_saveexec",
+            "s_or_saveexec",
+            "s_andn2_saveexec",
+            "s_orn2_saveexec",
+        ];
+        let base = name.trim_end_matches("_b64").trim_end_matches("_b32");
+        // A mask operation has a known base and at least one mask operand (exec, vcc or an SGPR
+        // that holds a mask); the same instructions on ordinary data keep their data rules.
+        if base == name || !MASK_BASES.contains(&base) || !ops[1..].iter().any(|o| self.is_mask(o))
+        {
+            return Ok(false);
+        }
+        let needed = match base {
+            "s_mov" | "s_not" | "s_wqm" => 2,
+            b if b.ends_with("_saveexec") => 2,
+            _ => 3,
+        };
+        if ops.len() < needed {
+            return refuse(format!("instruction '{inst}'"));
+        }
+        if base == "s_wqm" {
+            // Whole-quad mode: a lane is set if any lane of its 2x2 quad is.
+            if self.stage != Stage::Pixel {
+                return refuse(format!("instruction '{inst}' outside a pixel shader"));
+            }
+            let m = self.mask_src(&ops[1])?;
+            if let Some(d) = self.mask_dst(&ops[0])? {
+                self.emit(format!(
+                    "{d} = {m} || QuadReadAcrossX(uint({m})) != 0u || QuadReadAcrossY(uint({m})) != 0u || QuadReadAcrossDiagonal(uint({m})) != 0u;"
+                ));
+                self.emit(format!("scc = WaveActiveAnyTrue({d});"));
+            }
+            return Ok(true);
+        }
+        let saveexec = base.strip_suffix("_saveexec");
+        if let Some(kind) = saveexec {
+            let src = self.mask_src(&ops[1])?;
+            let new_exec = match kind {
+                "s_and" => format!("exec && {src}"),
+                "s_or" => format!("exec || {src}"),
+                "s_andn2" => format!("{src} && !exec"),
+                "s_orn2" => format!("{src} || !exec"),
+                _ => return refuse(format!("instruction '{}'", inst)),
+            };
+            let d = self.mask_dst(&ops[0])?;
+            self.emit("{ bool old_exec = exec;");
+            self.emit(format!("  exec = {new_exec};"));
+            if let Some(d) = d {
+                self.emit(format!("  {d} = old_exec;"));
+            }
+            self.emit("  scc = WaveActiveAnyTrue(exec); }");
+            return Ok(true);
+        }
+        let expr = match base {
+            "s_mov" => self.mask_src(&ops[1])?,
+            "s_not" => format!("!{}", self.mask_src(&ops[1])?),
+            _ => {
+                let a = self.mask_src(&ops[1])?;
+                let b = self.mask_src(&ops[2])?;
+                match base {
+                    "s_and" => format!("{a} && {b}"),
+                    "s_or" => format!("{a} || {b}"),
+                    "s_xor" => format!("{a} != {b}"),
+                    "s_andn2" => format!("{a} && !{b}"),
+                    "s_orn2" => format!("{a} || !{b}"),
+                    "s_nand" => format!("!({a} && {b})"),
+                    "s_nor" => format!("!({a} || {b})"),
+                    "s_xnor" => format!("{a} == {b}"),
+                    _ => return refuse(format!("instruction '{inst}'")),
+                }
+            }
+        };
+        let d = self.mask_dst(&ops[0])?;
+        match d {
+            Some(d) => {
+                self.emit(format!("{d} = {expr};"));
+                if base != "s_mov" {
+                    self.emit(format!("scc = WaveActiveAnyTrue({d});"));
+                }
+            }
+            // A null destination still sets SCC (whether any lane of the result is set).
+            None if base != "s_mov" => self.emit(format!("scc = WaveActiveAnyTrue({expr});")),
+            None => {}
+        }
+        Ok(true)
     }
 
     /// Applies a VOP3 instruction's omod and clamp to the one line its rule emitted, which must
@@ -627,6 +1131,9 @@ impl Translator {
     }
 
     fn step(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if self.structured && self.control(inst)? {
+            return Ok(());
+        }
         let name = inst.name;
         let (base, suffix) = base_name(name);
         let ops = &inst.ops;
@@ -1113,10 +1620,27 @@ impl Translator {
             }
             ex
         };
-        // Registers are reused after an export: take the values now.
-        let name = format!("exp{}_{target}", self.nexp);
+        // Registers are reused after an export: take the values now. In structured mode each
+        // target has one variable, assigned by whichever block exports it.
+        let name = if self.structured {
+            format!("exp_{target}")
+        } else {
+            format!("exp{}_{target}", self.nexp)
+        };
         self.nexp += 1;
-        self.emit(format!("float4 {name} = float4({});", ex.join(", ")));
+        if self.structured {
+            // The pixel shader's final export with the valid-mask bit: lanes no longer in exec
+            // were killed.
+            if self.stage == Stage::Pixel && inst.mods.vm {
+                self.emit("if (!exec) discard;");
+            }
+            if !self.hoisted.contains(&name) {
+                self.hoisted.push(name.clone());
+            }
+            self.emit(format!("{name} = float4({});", ex.join(", ")));
+        } else {
+            self.emit(format!("float4 {name} = float4({});", ex.join(", ")));
+        }
         self.exports.insert(
             target,
             ["x", "y", "z", "w"]
@@ -1151,6 +1675,17 @@ impl Translator {
                 "{kind}<float4> tex{n} : register(t{entry}, space{space});"
             ));
         }
+        if self.uses_class {
+            // v_cmp_class_f32: bit c of the mask tests class c of the value (0 signaling NaN,
+            // 1 quiet NaN, 2 -inf, 3 -normal, 4 -denormal, 5 -0, 6 +0, 7 +denormal, 8 +normal,
+            // 9 +inf).
+            out.push(
+                "bool bx_class(float x, uint m) { uint u = asuint(x); bool n = (u >> 31) != 0u; uint e = (u >> 23) & 0xffu; \
+uint f = u & 0x7fffffu; uint c = e == 0xffu ? (f != 0u ? ((f & 0x400000u) != 0u ? 1u : 0u) : (n ? 2u : 9u)) \
+: (e == 0u ? (f == 0u ? (n ? 5u : 6u) : (n ? 4u : 7u)) : (n ? 3u : 8u)); return ((m >> c) & 1u) != 0u; }"
+                    .into(),
+            );
+        }
         if !self.textures.is_empty() {
             out.push("SamplerState smp0 : register(s0, space100);".into());
         }
@@ -1173,6 +1708,21 @@ impl Translator {
         decl.extend(self.used_s.iter().map(|n| format!("uint s{n} = 0;")));
         for &(n, count) in &self.tmps {
             decl.extend((0..count).map(|i| format!("uint t{n}_{i} = 0;")));
+        }
+        if self.structured {
+            decl.push("bool exec = true;".into());
+            decl.push("bool vcc = false;".into());
+            decl.push("bool scc = false;".into());
+            decl.extend(
+                self.mask_decls
+                    .iter()
+                    .map(|n| format!("bool m{n} = false;")),
+            );
+            decl.extend(
+                self.hoisted
+                    .iter()
+                    .map(|n| format!("float4 {n} = float4(0.0f, 0.0f, 0.0f, 0.0f);")),
+            );
         }
         decl.into_iter().map(|d| format!("    {d}")).collect()
     }

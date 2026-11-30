@@ -312,14 +312,24 @@ fn count_of(name: &str) -> u8 {
     if is_64(name) { 2 } else { 1 }
 }
 
-/// Decodes a shader until (and including) `s_endpgm`.
+/// Decodes a shader until (and including) its last `s_endpgm`: an `s_endpgm` ends the program
+/// unless a branch decoded so far goes past it (an early exit with more code after it).
 pub fn decode(words: &[u32]) -> Result<Vec<Inst>, DecodeError> {
     let mut out = Vec::new();
     let mut at = 0;
+    let mut furthest = 0usize;
     while at < words.len() {
         let inst = decode_one(words, at)?;
         at += inst.words.len();
-        let end = inst.name == "s_endpgm";
+        if inst.format == Format::Sopp
+            && (inst.name == "s_branch" || inst.name.starts_with("s_cbranch_"))
+        {
+            if let Some(Operand::Int(simm)) = inst.ops.first() {
+                let target = at as i64 + i64::from(*simm);
+                furthest = furthest.max(usize::try_from(target).unwrap_or(0));
+            }
+        }
+        let end = inst.name == "s_endpgm" && furthest < at;
         out.push(inst);
         if end {
             return Ok(out);

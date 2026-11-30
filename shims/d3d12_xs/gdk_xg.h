@@ -22,12 +22,13 @@ bool bx_is_console_texture_layout(const D3D12_RESOURCE_DESC& desc);
    refuses the description; `size` and `alignment` are then untouched. */
 bool bx_gdk_xg_layout_size(const D3D12_RESOURCE_DESC& desc, uint64_t* size, uint64_t* alignment);
 
-/* Copies every subresource of a texture laid out as `desc` (a console layout) from title memory at
-   `tiled` into `target`, a host texture of the same shape in a CPU-writable heap, untiled through
-   XG's CopyFromSubresource. *subresources is the number copied. E_NOTIMPL when XG is not
-   available or the format has no known element size; the caller checks that the XG size of
-   `desc` is readable at `tiled`. */
-HRESULT bx_gdk_xg_detile(const D3D12_RESOURCE_DESC& desc, const void* tiled, ID3D12Resource* target, UINT* subresources);
+/* Untiles every subresource of a texture laid out as `desc` (a console layout) from title memory at
+   `tiled` into CPU memory at `base`, subresource i at footprints[i] (D3D12 placed-footprint form,
+   as GetCopyableFootprints gives them for the host texture), through XG's CopyFromSubresource.
+   *subresources is the number untiled. E_NOTIMPL when XG is not available or the format has no
+   known element size; the caller checks that the XG size of `desc` is readable at `tiled`. */
+HRESULT bx_gdk_xg_detile(const D3D12_RESOURCE_DESC& desc, const void* tiled, uint8_t* base,
+                         const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* footprints, const UINT* rows, UINT count, UINT* subresources);
 
 /* Bytes per element (a texel, or a 4x4 block of a BC format) of the formats textures are copied
    for, or 0. *block is set for BC formats. */

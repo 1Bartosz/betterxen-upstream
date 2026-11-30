@@ -31,6 +31,12 @@ remains unsupported.
 - `dxbc-accc` no longer classifies `DXIL` chunks whose bitcode payload starts with the `NOBC` header-only placeholder as executable DXIL (Track D prerequisite from ADR 0008 / `docs/roadmap.md`). `inspect_dxbc` and `bx_shader_inspect` still report the container's `dxil_chunk_size`, stage, and shader model, but leave `kind` as `Unknown` (or `AcccOnly` when paired with an `ACCC` chunk) instead of `Dxil` or `DualDxilAndAccc`, and `bx_shader_prepare_for_d3dmetal` returns `BX_SHADER_ERR_UNSUPPORTED` rather than passing a bitcode-less container through. Covered by synthetic `NOBC`, mixed-chunk, and bounds-safety unit tests in `dxbc-accc`; live CrossOver execution is unchanged.
 
 ### Added
+- **`bx_shader_bridge.dll`: `bx_shader_translate_pair`** (#720, contract in `abi/include/bx_shader_bridge.h`, #732). Translates a console vertex/pixel pair to HLSL with `gfx10-translate`.
+  - Returns the two sources, the layout lines the host pipeline needs (`FETCH`, `ATTR`, `USE CB`, `USE TEX`) and the cache keys (64-bit FNV-1a of each input).
+  - A stage the translator does not model returns `BX_SHADER_ERR_UNSUPPORTED` with a one-line reason and the keys, so a refusal can be cached.
+  - `bx_shader_free_pair_translation` frees every buffer. The export list has both names (117 exports across the 17 DLLs).
+  - Nothing calls it yet: `d3d12_xs` using it at first draw, with DXC and a disk cache, is the next step of #720.
+  - Tests: `test_shader_bridge_translate` calls the built DLL (25 checks); `tests/translate_pair.rs` compares the output through the C entry point with the reference translator's golden files.
 - **`gfx10-translate`: compares, execution masks and branches** (#717). A shader with any of them is translated in structured mode.
   - Each lane's `exec`, `vcc` and every mask kept in SGPRs is a per-lane `bool`; `scc` is a wave-uniform `bool`.
   - Vector instructions act only where `exec` is set. Image instructions are computed for the whole quad, since their derivatives need it, and only their register writes are selected.

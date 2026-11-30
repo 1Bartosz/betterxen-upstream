@@ -72,7 +72,7 @@ fn usage_text() -> &'static str {
        bx-cli doctor                         Inspect Apple Silicon host, Rosetta 2, CrossOver & mingw-w64\n\
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
-       bx-cli shader translate <vs> <ps> --out <dir>   Translate a console VS/PS pair to HLSL (gfx10-translate)\n\
+       bx-cli shader translate <vs> <ps> --out <dir> [--root <layout>]   Translate a console VS/PS pair to HLSL (gfx10-translate); <layout> is the root signature's parameters, e.g. T,S:0:0,C2:1:0,B:2:0[,mem]\n\
        bx-cli shader coverage <dir>          Rank what blocks translation across a folder of *_VS.* / *_PS.* shaders\n\
        bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>] [--ghidra-results <dir>]   Remember where the target build, the GDK and the target build's Ghidra results are on this machine (saved outside the repository); --find searches the home folder for them\n\
        bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, the Ghidra results, disk space. Fails if anything is missing\n\
@@ -1993,11 +1993,54 @@ fn cmd_run(args: &[String]) -> ExitCode {
 /// or raw code blobs) with the gfx10-translate crate. Writes `<vs key>_<ps key>.vs.hlsl`,
 /// `.ps.hlsl` and `.il` (the host pipeline's input layout and resources), keyed by FNV-1a of each
 /// blob as the shim's shader cache expects. Compile the HLSL with the public DXC (vs_6_0/ps_6_0).
+/// A root signature layout from its short form: comma-separated parameters in order, `T` (a
+/// descriptor table), `C<n>:<register>:<space>` (n constants), `B:`, `S:` or `U:` followed by
+/// `<register>:<space>` (a root CBV, SRV or UAV), and a final `mem` when the signature sets
+/// D3D12XBOX_ROOT_SIGNATURE_FLAG_FORCE_MEMORY_BASED_ABI.
+fn parse_root_layout(text: &str) -> Option<gfx10_translate::RootLayout> {
+    use gfx10_translate::{RootKind, RootLayout, RootParameter};
+    let mut layout = RootLayout::default();
+    for item in text.split(',') {
+        if item == "mem" {
+            layout.memory_based = true;
+            continue;
+        }
+        let mut fields = item.split(':');
+        let head = fields.next()?;
+        let (kind, values) = match head.split_at_checked(1)? {
+            ("T", "") => (RootKind::Table, 0),
+            ("C", n) => (RootKind::Constants, n.parse().ok()?),
+            ("B", "") => (RootKind::Cbv, 0),
+            ("S", "") => (RootKind::Srv, 0),
+            ("U", "") => (RootKind::Uav, 0),
+            _ => return None,
+        };
+        let mut number = || fields.next().map_or(Some(0), |v| v.parse().ok());
+        let (register, space) = (number()?, number()?);
+        layout.parameters.push(RootParameter {
+            kind,
+            values,
+            register,
+            space,
+        });
+    }
+    Some(layout)
+}
+
 fn cmd_shader_translate(args: &[String]) -> ExitCode {
-    let (vs_path, ps_path, out) = match args {
-        [vs, ps, flag, out] if flag == "--out" => (vs, ps, out),
+    const USAGE: &str = "usage: bx-cli shader translate <vs container> <ps container> --out <dir> [--root <layout>]\n       \
+                         <layout>: the root parameters in order, e.g. T,S:0:0,C2:1:0,B:2:0[,mem]";
+    let (vs_path, ps_path, out, root) = match args {
+        [vs, ps, flag, out] if flag == "--out" => (vs, ps, out, None),
+        [vs, ps, flag, out, root_flag, root] if flag == "--out" && root_flag == "--root" => {
+            let Some(layout) = parse_root_layout(root) else {
+                eprintln!("error: cannot read the root layout '{root}'\n{USAGE}");
+                return ExitCode::FAILURE;
+            };
+            (vs, ps, out, Some(layout))
+        }
         _ => {
-            eprintln!("usage: bx-cli shader translate <vs container> <ps container> --out <dir>");
+            eprintln!("{USAGE}");
             return ExitCode::FAILURE;
         }
     };
@@ -2008,7 +2051,11 @@ fn cmd_shader_translate(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let t = match gfx10_translate::translate_blobs(&vs, &ps) {
+    let translated = match &root {
+        Some(layout) => gfx10_translate::translate_blobs_rooted(&vs, &ps, layout),
+        None => gfx10_translate::translate_blobs(&vs, &ps),
+    };
+    let t = match translated {
         Ok(t) => t,
         Err(e) => {
             eprintln!("unsupported: {e}");
@@ -2168,6 +2215,44 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod root_layout_tests {
+    use super::parse_root_layout;
+    use gfx10_translate::RootKind;
+
+    #[test]
+    fn reads_the_short_form() {
+        let layout = parse_root_layout("T,S:3:2,C2:1,B:2:1,mem").unwrap();
+        assert!(layout.memory_based);
+        let kinds: Vec<RootKind> = layout.parameters.iter().map(|p| p.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                RootKind::Table,
+                RootKind::Srv,
+                RootKind::Constants,
+                RootKind::Cbv
+            ]
+        );
+        assert_eq!(
+            (layout.parameters[1].register, layout.parameters[1].space),
+            (3, 2)
+        );
+        assert_eq!(
+            (
+                layout.parameters[2].values,
+                layout.parameters[2].register,
+                layout.parameters[2].space
+            ),
+            (2, 1, 0)
+        );
+        assert!(!parse_root_layout("T,S:0:0").unwrap().memory_based);
+        for bad in ["", "X", "C:0:0", "S:x", "T1"] {
+            assert!(parse_root_layout(bad).is_none(), "{bad}");
+        }
     }
 }
 

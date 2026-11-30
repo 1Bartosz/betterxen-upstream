@@ -60,6 +60,75 @@ enum Prov {
     /// A texture descriptor: entry `.1` of root parameter `.0`'s table.
     Texture(u32, u32),
     CbWord(u32, u32, u32),
+    /// Root value `.0` (a 32-bit value of the packed root arguments), read from memory.
+    Root(u32),
+    /// The high half of root parameter `.0`'s address with a buffer stride of `.1` bytes ORed
+    /// in: word 1 of the buffer descriptor a shader builds for a root CBV, SRV or UAV.
+    RootHigh(usize, u32),
+}
+
+/// What a root parameter is (D3D12_ROOT_PARAMETER_TYPE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootKind {
+    Table,
+    Constants,
+    Cbv,
+    Srv,
+    Uav,
+}
+
+/// One root parameter of the pipeline's root signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootParameter {
+    pub kind: RootKind,
+    /// Constants: how many 32-bit values. Otherwise unused.
+    pub values: u32,
+    /// Constants and root descriptors: the title's register and space.
+    pub register: u32,
+    pub space: u32,
+}
+
+/// The layout of a root signature (docs/research/console-shader-abi.md, "Graphics stages").
+///
+/// A shader receives its root arguments as packed 32-bit values in parameter order: one for a
+/// table pointer, two for a root CBV, SRV or UAV (a 64-bit address, low half first), one per
+/// constant. Value d is in s(8 + d), or with `memory_based` at byte 4 * d of root data whose
+/// address is in s0 and the low byte of s1.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RootLayout {
+    pub parameters: Vec<RootParameter>,
+    /// D3D12XBOX_ROOT_SIGNATURE_FLAG_FORCE_MEMORY_BASED_ABI.
+    pub memory_based: bool,
+}
+
+impl RootLayout {
+    fn size(p: &RootParameter) -> u32 {
+        match p.kind {
+            RootKind::Table => 1,
+            RootKind::Constants => p.values,
+            RootKind::Cbv | RootKind::Srv | RootKind::Uav => 2,
+        }
+    }
+
+    /// The parameter root value `d` belongs to, and which of its values it is.
+    fn locate(&self, d: u32) -> Option<(usize, u32)> {
+        let mut first = 0;
+        for (i, p) in self.parameters.iter().enumerate() {
+            let size = Self::size(p);
+            if d < first + size {
+                return Some((i, d - first));
+            }
+            first += size;
+        }
+        None
+    }
+}
+
+/// The table a descriptor is loaded from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableRef {
+    VertexBuffers,
+    Root(u32),
 }
 
 /// A vertex input element the host input layout provides.
@@ -367,6 +436,14 @@ pub struct Translator {
     /// Exports assigned inside blocks, declared before the block loop.
     hoisted: Vec<String>,
     uses_class: bool,
+    /// The root signature's layout, when the caller gave one.
+    root: Option<RootLayout>,
+    /// Root CBV, SRV and UAV parameters the shader reads as buffers.
+    root_buffers: BTreeSet<usize>,
+    /// Constants parameters the shader reads.
+    root_constants: BTreeSet<usize>,
+    /// The vertex shader indexes a root buffer with v0 as it is on entry: the vertex index.
+    reads_vertex_id: bool,
 }
 
 impl Translator {
@@ -394,6 +471,10 @@ impl Translator {
             mask_decls: BTreeSet::new(),
             hoisted: Vec::new(),
             uses_class: false,
+            root: None,
+            root_buffers: BTreeSet::new(),
+            root_constants: BTreeSet::new(),
+            reads_vertex_id: false,
         }
     }
 
@@ -412,6 +493,17 @@ impl Translator {
                 self.used_v.insert(n);
                 if self.fetch_call && n >= 4 && !self.written_v.contains(&n) {
                     self.fetch_attrs.insert((n - 4) / 4);
+                }
+                // On entry to a vertex shader that fetches its own data, v0 is the vertex index
+                // (console-shader-abi.md, probe g0). Only with a root layout: without one such
+                // a shader is refused earlier, and the output of the others must not change.
+                if n == 0
+                    && self.stage == Stage::Vertex
+                    && self.root.is_some()
+                    && !self.fetch_call
+                    && !self.written_v.contains(&0)
+                {
+                    self.reads_vertex_id = true;
                 }
                 format!("v{n}")
             }
@@ -472,6 +564,146 @@ impl Translator {
                 Ok(format!("v{n}"))
             }
             _ => refuse(format!("destination {op}")),
+        }
+    }
+
+    /// A translator that knows the pipeline's root signature layout.
+    pub fn with_root(stage: Stage, root: RootLayout) -> Self {
+        let mut t = Self::new(stage);
+        t.root = Some(root);
+        t
+    }
+
+    /// The root value a provenance stands for: one read from root data in memory, or, in the
+    /// register form, user-data register s(8 + d) as it is on entry.
+    fn root_value(&self, p: &Prov) -> Option<u32> {
+        let layout = self.root.as_ref()?;
+        match *p {
+            Prov::Root(d) => Some(d),
+            Prov::Sgpr(r) if !layout.memory_based && r >= FIRST_TABLE_SGPR => {
+                Some(u32::from(r - FIRST_TABLE_SGPR))
+            }
+            _ => None,
+        }
+    }
+
+    fn prov_of(&self, n: u16) -> Prov {
+        self.sprov.get(&n).cloned().unwrap_or(Prov::Sgpr(n))
+    }
+
+    /// The root CBV, SRV or UAV whose buffer descriptor a shader built in s[n : n+3]: the
+    /// parameter, its kind, and the stride the shader put in word 1 (0 when it is not known).
+    fn root_buffer(&self, n: u16) -> Option<(usize, RootKind, u32)> {
+        let layout = self.root.as_ref()?;
+        let d = self.root_value(&self.prov_of(n))?;
+        let (param, 0) = layout.locate(d)? else {
+            return None;
+        };
+        let kind = layout.parameters[param].kind;
+        if !matches!(kind, RootKind::Cbv | RootKind::Srv | RootKind::Uav) {
+            return None;
+        }
+        let stride = match self.prov_of(n + 1) {
+            Prov::RootHigh(p, stride) if p == param => stride,
+            _ => 0,
+        };
+        Some((param, kind, stride))
+    }
+
+    /// `s_or_b32 dst, <high half of a root address>, <stride << 16>` and `s_bitset1_b32` on the
+    /// high half: word 1 of a root buffer's descriptor. Returns whether `inst` was one.
+    fn root_high(&mut self, inst: &Inst) -> Result<bool, Unsupported> {
+        let Some(layout) = self.root.clone() else {
+            return Ok(false);
+        };
+        let is_high = |t: &Translator, n: u16| -> Option<(usize, u32)> {
+            match t.prov_of(n) {
+                Prov::RootHigh(p, stride) => Some((p, stride)),
+                other => {
+                    let (param, word) = layout.locate(t.root_value(&other)?)?;
+                    let buffer = matches!(
+                        layout.parameters[param].kind,
+                        RootKind::Cbv | RootKind::Srv | RootKind::Uav
+                    );
+                    (buffer && word == 1).then_some((param, 0))
+                }
+            }
+        };
+        let (dst, src, bits) = match (inst.name, inst.ops.as_slice()) {
+            (
+                "s_or_b32",
+                [
+                    Operand::Sgpr { n: dst, count: 1 },
+                    Operand::Sgpr { n: src, count: 1 },
+                    Operand::Literal(v),
+                ],
+            ) => (*dst, *src, *v),
+            ("s_bitset1_b32", [Operand::Sgpr { n: dst, count: 1 }, Operand::Int(bit)])
+                if (16..30).contains(bit) =>
+            {
+                (*dst, *dst, 1u32 << *bit)
+            }
+            _ => return Ok(false),
+        };
+        let Some((param, stride)) = is_high(self, src) else {
+            return Ok(false);
+        };
+        // STRIDE is bits 29:16 of word 1; the address's own high bits are below it.
+        if bits & 0xc000_ffff != 0 {
+            return refuse(format!("'{inst}' on the high half of a root address"));
+        }
+        self.sprov
+            .insert(dst, Prov::RootHigh(param, stride | (bits >> 16)));
+        Ok(true)
+    }
+
+    /// `s_load_dword*` from the root data in memory (`memory_based`): the destination registers
+    /// hold root values off / 4 and up. A constant gets its value; the rest are followed by
+    /// provenance. Returns whether `inst` was such a load.
+    fn root_data_load(&mut self, inst: &Inst, ndw: u16) -> Result<bool, Unsupported> {
+        let Some(layout) = self.root.clone() else {
+            return Ok(false);
+        };
+        let base = inst.ops[1].sgpr().map(|(n, _)| n);
+        if !layout.memory_based || base.map(|n| self.prov_of(n)) != Some(Prov::Sgpr(0)) {
+            return Ok(false);
+        }
+        let (d, _) = inst.ops[0]
+            .sgpr()
+            .ok_or_else(|| Unsupported(format!("destination in '{inst}'")))?;
+        let off = match inst.ops[2] {
+            Operand::Imm(off) => off as u32,
+            Operand::Special("null") => 0,
+            _ => return refuse(format!("register offset into root data in '{inst}'")),
+        };
+        if off % 4 != 0 {
+            return refuse(format!("unaligned root data offset in '{inst}'"));
+        }
+        for i in 0..ndw {
+            let value = off / 4 + u32::from(i);
+            let Some((param, word)) = layout.locate(value) else {
+                return refuse(format!(
+                    "root value {value}, beyond the root signature, in '{inst}'"
+                ));
+            };
+            let reg = d + i;
+            self.sprov.insert(reg, Prov::Root(value));
+            if layout.parameters[param].kind == RootKind::Constants {
+                self.root_constants.insert(param);
+                self.used_s.insert(reg);
+                self.emit(format!("s{reg} = rootc{param}_{word};"));
+            }
+        }
+        Ok(true)
+    }
+
+    /// A read of `count` dwords from a root buffer at byte expression `at`, as HLSL for word i.
+    fn root_buffer_word(&mut self, param: usize, kind: RootKind, at: &str, i: u32) -> String {
+        self.root_buffers.insert(param);
+        if kind == RootKind::Cbv {
+            format!("rootcb{param}_word((({at}) >> 2) + {i}u)")
+        } else {
+            format!("rootbuf{param}.Load(({at}) + {}u)", 4 * i)
         }
     }
 
@@ -942,26 +1174,46 @@ impl Translator {
         Ok(())
     }
 
-    fn table_of(&self, base: &Operand) -> Result<&'static str, Unsupported> {
-        const ROOT_TABLES: [&str; TABLE_COUNT as usize] = [
-            "root0", "root1", "root2", "root3", "root4", "root5", "root6", "root7",
-        ];
+    fn table_of(&self, base: &Operand) -> Result<TableRef, Unsupported> {
         let Some((n, _)) = base.sgpr() else {
             return refuse(format!("descriptor load from {base}"));
         };
         let p = self.sprov.get(&n).cloned().unwrap_or(Prov::Sgpr(n));
-        if p == Prov::Sgpr(0) && self.stage == Stage::Vertex {
-            return Ok("vbtable");
+        let memory_based = self.root.as_ref().is_some_and(|l| l.memory_based);
+        if p == Prov::Sgpr(0) && self.stage == Stage::Vertex && !memory_based {
+            return Ok(TableRef::VertexBuffers);
         }
-        if let Prov::Sgpr(r) = p
+        if let Some(layout) = &self.root {
+            // With a layout, the table is the parameter the pointer's root value belongs to.
+            if let Some(d) = self.root_value(&p) {
+                return match layout.locate(d) {
+                    Some((param, 0)) if layout.parameters[param].kind == RootKind::Table => {
+                        Ok(TableRef::Root(param as u32))
+                    }
+                    Some((param, _)) => refuse(format!(
+                        "descriptor load from '{base}': root value {d} belongs to root parameter {param}, which is not a table"
+                    )),
+                    None => refuse(format!(
+                        "descriptor load from '{base}': root value {d} is beyond the root signature"
+                    )),
+                };
+            }
+        } else if let Prov::Sgpr(r) = p
             && (FIRST_TABLE_SGPR..FIRST_TABLE_SGPR + TABLE_COUNT).contains(&r)
         {
-            return Ok(ROOT_TABLES[usize::from(r - FIRST_TABLE_SGPR)]);
+            // Without one, every root parameter is taken for a table.
+            return Ok(TableRef::Root(u32::from(r - FIRST_TABLE_SGPR)));
         }
         refuse(format!("descriptor load from '{base}' (provenance {p:?})"))
     }
 
     fn smem_load(&mut self, inst: &Inst, ndw: u16) -> Result<(), Unsupported> {
+        if self.root_data_load(inst, ndw)? {
+            return Ok(());
+        }
+        if ndw != 4 && ndw != 8 {
+            return refuse(format!("'{inst}'"));
+        }
         let (d, _) = inst.ops[0]
             .sgpr()
             .ok_or_else(|| Unsupported(format!("destination in '{inst}'")))?;
@@ -991,11 +1243,11 @@ impl Translator {
             }
             _ => return refuse(format!("register offset in '{inst}'")),
         };
-        let root = table
-            .strip_prefix("root")
-            .and_then(|k| k.parse::<u32>().ok())
-            .unwrap_or(0);
-        let prov = if table == "vbtable" {
+        let root = match table {
+            TableRef::Root(k) => k,
+            TableRef::VertexBuffers => 0,
+        };
+        let prov = if table == TableRef::VertexBuffers {
             Prov::VertexBuffer(off / 16)
         } else if ndw == 4 {
             Prov::ConstantBuffer(root, off / 32)
@@ -1017,6 +1269,26 @@ impl Translator {
         let (desc, _) = inst.ops[1]
             .sgpr()
             .ok_or_else(|| Unsupported(format!("descriptor in '{inst}'")))?;
+        if let Some((param, kind, _)) = self.root_buffer(desc) {
+            // A root CBV, SRV or UAV: the bytes at the offset, whatever the element type.
+            let at = match inst.ops[2] {
+                Operand::Imm(off) => format!("{}u", off as u32),
+                Operand::Special("null") => "0u".to_string(),
+                Operand::Sgpr { n, count: 1 } => {
+                    self.used_s.insert(n);
+                    format!("s{n} + {}u", inst.mods.offset)
+                }
+                _ => return refuse(format!("register offset in '{inst}'")),
+            };
+            for i in 0..ndw {
+                let reg = d + i as u16;
+                let word = self.root_buffer_word(param, kind, &at, i);
+                self.sprov.insert(reg, Prov::Unknown);
+                self.used_s.insert(reg);
+                self.emit(format!("s{reg} = {word};"));
+            }
+            return Ok(());
+        }
         let (table, cb) = match self.sprov.get(&desc) {
             Some(Prov::ConstantBuffer(t, cb)) => (*t, *cb),
             p => return refuse(format!("s_buffer_load from {p:?}")),
@@ -1058,6 +1330,50 @@ impl Translator {
     }
 
     fn fetch(&mut self, inst: &Inst, format: &'static str, float: bool) -> Result<(), Unsupported> {
+        let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
+        if let Some((param, kind, stride)) = self.root_buffer(rsrc) {
+            // A load from a root buffer. `idxen`: element `index` of `stride` bytes; `offen`: a
+            // byte offset in a register. The scalar offset operand and the instruction's
+            // immediate offset are added to either.
+            let scalar = match inst.ops.get(3) {
+                None | Some(Operand::Int(0)) => String::new(),
+                Some(op) => format!(" + {}", self.src(&op.clone(), false, false)?),
+            };
+            let at = match (inst.mods.idxen, inst.mods.offen, &inst.ops[1]) {
+                (true, false, Operand::Vgpr { count: 1, .. }) => {
+                    if stride == 0 {
+                        return refuse(format!(
+                            "'{inst}': the stride of root parameter {param}'s buffer is not known"
+                        ));
+                    }
+                    let idx = self.src(&inst.ops[1].clone(), false, false)?;
+                    format!("{idx} * {stride}u{scalar} + {}u", inst.mods.offset)
+                }
+                (false, true, Operand::Vgpr { count: 1, .. }) => {
+                    let off = self.src(&inst.ops[1].clone(), false, false)?;
+                    format!("{off}{scalar} + {}u", inst.mods.offset)
+                }
+                _ => return refuse(format!("'{inst}'")),
+            };
+            let (d, count) = inst.ops[0]
+                .vgpr()
+                .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+            let t = self.ntmp;
+            for i in 0..u32::from(count) {
+                let word = self.root_buffer_word(param, kind, &at, i);
+                self.emit(format!("t{t}_{i} = {word};"));
+            }
+            for i in 0..usize::from(count) {
+                let dst = self.dst(&Operand::Vgpr {
+                    n: d + i as u16,
+                    count: 1,
+                })?;
+                self.emit(format!("{dst} = t{t}_{i};"));
+            }
+            self.tmps.push((t, usize::from(count)));
+            self.ntmp += 1;
+            return Ok(());
+        }
         if !inst.mods.idxen || inst.mods.offen {
             return refuse(format!("'{inst}'"));
         }
@@ -1132,6 +1448,9 @@ impl Translator {
 
     fn step(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         if self.structured && self.control(inst)? {
+            return Ok(());
+        }
+        if self.root_high(inst)? {
             return Ok(());
         }
         let name = inst.name;
@@ -1300,6 +1619,8 @@ impl Translator {
                 self.emit(format!("{d} = {a} << ({b} & 31u);"));
             }
             "s_bfe_u32" => {} // masks the high half of a copied table pointer; provenance is unchanged
+            "s_load_dword" => self.smem_load(inst, 1)?,
+            "s_load_dwordx2" => self.smem_load(inst, 2)?,
             "s_load_dwordx4" => self.smem_load(inst, 4)?,
             "s_load_dwordx8" => self.smem_load(inst, 8)?,
             "s_buffer_load_dword" => self.s_buffer_load(inst, 1)?,
@@ -1417,8 +1738,11 @@ impl Translator {
                 self.emit(format!("{d} = {a};"));
             }
             "v_add_nc_u32_e32" => {
-                // In a VS only the vertex-index computation uses it; the index is the IA's job.
-                if self.stage == Stage::Vertex {
+                // Without a root layout, a VS is taken to use it only to adjust the vertex index
+                // before the fetch call, which is the input assembler's job (the prototype's
+                // rule). A shader translated with a layout may compute buffer offsets with it,
+                // so there the addition is real.
+                if self.stage == Stage::Vertex && self.root.is_none() {
                     return Ok(());
                 }
                 let d = self.dst(&ops[0])?;
@@ -1654,8 +1978,73 @@ impl Translator {
         Ok(())
     }
 
+    /// Constants parameters whose values the shader reads from their registers on entry
+    /// (register form): (register, parameter, value index).
+    fn register_constants(&self) -> Vec<(u16, usize, u32)> {
+        let Some(layout) = self.root.as_ref().filter(|l| !l.memory_based) else {
+            return Vec::new();
+        };
+        self.used_s
+            .iter()
+            .filter(|&&n| n >= FIRST_TABLE_SGPR)
+            .filter_map(|&n| {
+                let (param, word) = layout.locate(u32::from(n - FIRST_TABLE_SGPR))?;
+                (layout.parameters[param].kind == RootKind::Constants).then_some((n, param, word))
+            })
+            .collect()
+    }
+
+    /// Root parameters the shader reads other than through a table.
+    pub fn root_uses(&self) -> BTreeSet<usize> {
+        let mut uses: BTreeSet<usize> = self
+            .root_buffers
+            .union(&self.root_constants)
+            .copied()
+            .collect();
+        uses.extend(self.register_constants().iter().map(|&(_, param, _)| param));
+        uses
+    }
+
     fn resources(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if let Some(layout) = &self.root {
+            let mut constants = self.root_constants.clone();
+            constants.extend(self.register_constants().iter().map(|&(_, param, _)| param));
+            for &param in &constants {
+                let p = &layout.parameters[param];
+                let members: Vec<String> = (0..p.values)
+                    .map(|w| format!("uint rootc{param}_{w};"))
+                    .collect();
+                out.push(format!(
+                    "cbuffer ROOTC{param} : register(b{}, space{}) {{ {} }};",
+                    p.register,
+                    p.space,
+                    members.join(" ")
+                ));
+            }
+            for &param in &self.root_buffers {
+                let p = &layout.parameters[param];
+                match p.kind {
+                    RootKind::Cbv => {
+                        out.push(format!(
+                            "cbuffer ROOTCB{param} : register(b{}, space{}) {{ uint4 rootcb{param}[4096]; }};",
+                            p.register, p.space
+                        ));
+                        out.push(format!(
+                            "uint rootcb{param}_word(uint w) {{ return rootcb{param}[w >> 2][w & 3]; }}"
+                        ));
+                    }
+                    RootKind::Uav => out.push(format!(
+                        "RWByteAddressBuffer rootbuf{param} : register(u{}, space{});",
+                        p.register, p.space
+                    )),
+                    _ => out.push(format!(
+                        "ByteAddressBuffer rootbuf{param} : register(t{}, space{});",
+                        p.register, p.space
+                    )),
+                }
+            }
+        }
         for &(table, entry) in &self.cbs {
             let n = res_suffix(table, entry);
             let space = 100 + table;
@@ -1698,7 +2087,9 @@ uint f = u & 0x7fffffu; uint c = e == 0xffu ? (f != 0u ? ((f & 0x400000u) != 0u 
     fn regs(&self) -> Vec<String> {
         let mut decl = Vec::new();
         for &n in &self.used_v {
-            if self.fetch_call && n >= 4 && self.fetch_attrs.contains(&((n - 4) / 4)) {
+            if n == 0 && self.reads_vertex_id {
+                decl.push("uint v0 = vertex_id;".to_string());
+            } else if self.fetch_call && n >= 4 && self.fetch_attrs.contains(&((n - 4) / 4)) {
                 decl.push(format!(
                     "uint v{n} = asuint(a{}.{});",
                     (n - 4) / 4,
@@ -1708,7 +2099,13 @@ uint f = u & 0x7fffffu; uint c = e == 0xffu ? (f != 0u ? ((f & 0x400000u) != 0u 
                 decl.push(format!("uint v{n} = 0;"));
             }
         }
-        decl.extend(self.used_s.iter().map(|n| format!("uint s{n} = 0;")));
+        let constants = self.register_constants();
+        decl.extend(self.used_s.iter().map(
+            |n| match constants.iter().find(|(reg, _, _)| reg == n) {
+                Some((_, param, word)) => format!("uint s{n} = rootc{param}_{word};"),
+                None => format!("uint s{n} = 0;"),
+            },
+        ));
         for &(n, count) in &self.tmps {
             decl.extend((0..count).map(|i| format!("uint t{n}_{i} = 0;")));
         }
@@ -1754,6 +2151,9 @@ pub fn build_vs(t: &Translator) -> Result<(String, Vec<String>), Unsupported> {
             (false, n) => format!("uint{n}"),
         };
         ins.push(format!("{ty} in{} : ATTR{}", e.semantic, e.semantic));
+    }
+    if t.reads_vertex_id {
+        ins.push("uint vertex_id : SV_VertexID".to_string());
     }
     let params: Vec<String> = t
         .exports
@@ -1811,8 +2211,22 @@ pub fn build_ps(t: &Translator, vs_params: &[String]) -> Result<String, Unsuppor
 
 /// Translates a VS/PS pair of decoded instructions.
 pub fn translate_pair(vs: &[Inst], ps: &[Inst]) -> Result<Translation, Unsupported> {
-    let mut vt = Translator::new(Stage::Vertex);
-    let mut pt = Translator::new(Stage::Pixel);
+    translate_pair_rooted(vs, ps, None)
+}
+
+/// Translates a VS/PS pair of decoded instructions, given the layout of the pipeline's root
+/// signature when the caller knows it. Without one, every root parameter is taken for a table.
+pub fn translate_pair_rooted(
+    vs: &[Inst],
+    ps: &[Inst],
+    root: Option<&RootLayout>,
+) -> Result<Translation, Unsupported> {
+    let translator = |stage| match root {
+        Some(layout) => Translator::with_root(stage, layout.clone()),
+        None => Translator::new(stage),
+    };
+    let mut vt = translator(Stage::Vertex);
+    let mut pt = translator(Stage::Pixel);
     vt.run(vs)?;
     pt.run(ps)?;
     let (vs_hlsl, params) = build_vs(&vt)?;
@@ -1845,6 +2259,10 @@ pub fn translate_pair(vs: &[Inst], ps: &[Inst]) -> Result<Translation, Unsupport
     }
     for &tex in vt.textures.union(&pt.textures) {
         layout.push_str(&use_line("TEX", tex));
+    }
+    // Root descriptors and constants a stage reads, declared at the title's own registers.
+    for param in vt.root_uses().union(&pt.root_uses()) {
+        layout.push_str(&format!("USE ROOT {param}\n"));
     }
     Ok(Translation {
         vs_hlsl,

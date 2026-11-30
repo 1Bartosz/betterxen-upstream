@@ -216,9 +216,10 @@ void STDMETHODCALLTYPE bx_xbox_device_create_shader_resource_view(void* self, ID
                                                                   D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     BX_D3D_TRACE("XboxDevice", "CreateShaderResourceView");
     BxHostFormat<D3D12_SHADER_RESOURCE_VIEW_DESC> host;
-    bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(bx_xbox_unwrap_as<ID3D12Resource>(resource),
-                                                               host.of(desc, "CreateShaderResourceView"),
-                                                               bx_xbox_host_cpu_handle(dest));
+    ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc = host.of(desc, "CreateShaderResourceView");
+    bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
+    bx_console_mark_srv(dest.ptr, host_resource, host_desc);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_unordered_access_view(void* self, ID3D12Resource* resource, ID3D12Resource* counter,

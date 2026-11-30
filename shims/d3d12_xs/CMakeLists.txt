@@ -14,6 +14,7 @@ bx_add_shim_dll(d3d12_xs d3d12_xs d3d12_xs.def
     console_formats.cpp
     pipelines.cpp
     console_pipelines.cpp
+    console_descriptors.cpp
     rect_list.cpp
     gpu_writes.cpp
     fences.cpp

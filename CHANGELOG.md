@@ -31,6 +31,13 @@ remains unsupported.
 - `dxbc-accc` no longer classifies `DXIL` chunks whose bitcode payload starts with the `NOBC` header-only placeholder as executable DXIL (Track D prerequisite from ADR 0008 / `docs/roadmap.md`). `inspect_dxbc` and `bx_shader_inspect` still report the container's `dxil_chunk_size`, stage, and shader model, but leave `kind` as `Unknown` (or `AcccOnly` when paired with an `ACCC` chunk) instead of `Dxil` or `DualDxilAndAccc`, and `bx_shader_prepare_for_d3dmetal` returns `BX_SHADER_ERR_UNSUPPORTED` rather than passing a bitcode-less container through. Covered by synthetic `NOBC`, mixed-chunk, and bounds-safety unit tests in `dxbc-accc`; live CrossOver execution is unchanged.
 
 ### Added
+- **`d3d12_xs.dll`: descriptors the title copies itself reach translated draws** (#720; with `BX_CONSOLE_SHADERS=1`). On the console a descriptor is 32 bytes at its handle, and the target build fills per-draw tables with `memcpy`, so the host heap held nothing there.
+  - Every `CreateConstantBufferView` and `CreateShaderResourceView` also writes a marker into the title's descriptor memory. `CopyDescriptors` and `CopyDescriptorsSimple` copy the title-side bytes too.
+  - Each translated draw records the tables bound to its list. At submission, the entries its shaders read are found through their markers and written to the host heap at the same index.
+  - A constant buffer's bytes are copied from title memory into an upload ring at submission.
+  - An entry without a marker is left as the host heap has it and logged (`console_descriptor`).
+  - Test: `test_d3d12_console_pipeline_first_draw` gains a case with a view copied by Direct3D and then by hand into the bound table (36 checks).
+  - On the target build about 25,000 entries were resolved in a 110 s run. The frames are still black: the pipelines that would fill the presented buffer are refused by the translator (a 3D `image_sample_lz`, a buffer loaded from a root register) and compute is not translated.
 - **`d3d12_xs.dll`: console pipelines are translated when first drawn** (#720; opt-in with `BX_CONSOLE_SHADERS=1`).
   - A stream pipeline the shader gate refuses as console code, when it is a plain vertex/pixel pair, is kept with its stream instead of becoming a bare null pipeline.
   - At its first draw the pair is translated by `bx_shader_translate_pair`, the HLSL is compiled with the GDK's PC `dxcompiler.dll`, and a host pipeline is created from the title's own stream with the shaders, the input layout and the bound render-target formats substituted. One host pipeline is kept per bound format set.

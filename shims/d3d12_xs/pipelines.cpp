@@ -171,6 +171,7 @@ bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = f
     }
     if (console) {
         if (ID3D12PipelineState* host = bx_console_pipeline_for_draw(console.get(), list)) {
+            bx_console_record_draw(list, console);
             list->SetPipelineState(host);
             bx_xbox_rect_note_pipeline(list, host);
             static std::atomic<uint64_t> drawn{0};
@@ -343,6 +344,7 @@ void bx_xbox_pipeline_forget(IUnknown* host) {
 void bx_xbox_list_forget(IUnknown* host) {
     bx_xbox_rect_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     bx_console_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
+    bx_console_descriptors_reset(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     std::lock_guard<std::mutex> guard(g_lock);
     g_list_console.erase(host);
     erase(g_lists, g_list_count, static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
@@ -354,6 +356,13 @@ void STDMETHODCALLTYPE bx_xbox_list_ia_set_primitive_topology(void* self, D3D12_
     BX_D3D_TRACE("XboxGraphicsCommandList", "IASetPrimitiveTopology");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     list->IASetPrimitiveTopology(bx_xbox_rect_note_topology(list, topology));
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetGraphicsRootDescriptorTable");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    bx_console_note_table(list, param, base.ptr);
+    list->SetGraphicsRootDescriptorTable(param, bx_xbox_host_gpu_handle(base));
 }
 
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_compute_pipeline_state(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
@@ -403,6 +412,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator*
     ID3D12PipelineState* host = host_pipeline(pso, &is_null, &console);
     set_list_null(list, is_null, std::move(console));
     bx_xbox_gpu_writes_reset(list);
+    bx_console_descriptors_reset(list);
     bx_xbox_bound_memory_reset(list);
     bx_xbox_rect_list_reset(list, host);
     return list->Reset(bx_xbox_unwrap_as(allocator), host);

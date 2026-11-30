@@ -60,10 +60,6 @@ static void STDMETHODCALLTYPE x_Device_22(void* self, const D3D12_SAMPLER_DESC *
     BX_D3D_TRACE("XboxDevice", "CreateSampler");
     bx_xbox_host<ID3D12Device>(self)->CreateSampler(a0, bx_xbox_host_cpu_handle(a1));
 }
-static void STDMETHODCALLTYPE x_Device_24(void* self, UINT a0, const D3D12_CPU_DESCRIPTOR_HANDLE a1, const D3D12_CPU_DESCRIPTOR_HANDLE a2, D3D12_DESCRIPTOR_HEAP_TYPE a3) {
-    BX_D3D_TRACE("XboxDevice", "CopyDescriptorsSimple");
-    bx_xbox_host<ID3D12Device>(self)->CopyDescriptorsSimple(a0, bx_xbox_host_cpu_handle(a1), bx_xbox_host_cpu_handle(a2), a3);
-}
 static D3D12_HEAP_PROPERTIES STDMETHODCALLTYPE x_Device_26(void* self, UINT a0, D3D12_HEAP_TYPE a1) {
     BX_D3D_TRACE("XboxDevice", "GetCustomHeapProperties");
     D3D12_HEAP_PROPERTIES result{};
@@ -418,7 +414,7 @@ const void* const kDeviceTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_device_create_depth_stencil_view),
     reinterpret_cast<const void*>(&x_Device_22),
     reinterpret_cast<const void*>(&bx_xbox_device_copy_descriptors),
-    reinterpret_cast<const void*>(&x_Device_24),
+    reinterpret_cast<const void*>(&bx_xbox_device_copy_descriptors_simple),
     reinterpret_cast<const void*>(&bx_xbox_device_get_resource_allocation_info),
     reinterpret_cast<const void*>(&x_Device_26),
     reinterpret_cast<const void*>(&bx_xbox_device_create_committed_resource),
@@ -551,7 +547,7 @@ const IID kDeviceIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12Device11: 139 slots (53 forwarded, 47 shared, 39 stubs); hosted on ID3D12Device10. */
+/* ID3D12Device11: 139 slots (52 forwarded, 48 shared, 39 stubs); hosted on ID3D12Device10. */
 const IID kHostDevice = __uuidof(ID3D12Device10);
 
 static HRESULT STDMETHODCALLTYPE x_Resource_3(void* self, REFGUID a0, UINT * a1, void * a2) {
@@ -1346,10 +1342,6 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_35(void* self, UINT a0, D3D1
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootDescriptorTable");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetComputeRootDescriptorTable(a0, bx_xbox_host_gpu_handle(a1));
 }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_36(void* self, UINT a0, D3D12_GPU_DESCRIPTOR_HANDLE a1) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "SetGraphicsRootDescriptorTable");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetGraphicsRootDescriptorTable(a0, bx_xbox_host_gpu_handle(a1));
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_37(void* self, UINT a0, UINT a1, UINT a2) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRoot32BitConstant");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetComputeRoot32BitConstant(a0, a1, a2);
@@ -1670,7 +1662,7 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&x_GraphicsCommandList_33),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_34),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_35),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_36),
+    reinterpret_cast<const void*>(&bx_xbox_list_set_graphics_root_descriptor_table),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_37),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_38),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_39),
@@ -1801,7 +1793,7 @@ const IID kGraphicsCommandListIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12GraphicsCommandList8: 150 slots (65 forwarded, 26 shared, 59 stubs); hosted on ID3D12GraphicsCommandList7. */
+/* ID3D12GraphicsCommandList8: 150 slots (64 forwarded, 27 shared, 59 stubs); hosted on ID3D12GraphicsCommandList7. */
 const IID kHostGraphicsCommandList = __uuidof(ID3D12GraphicsCommandList7);
 
 } // namespace

@@ -265,6 +265,8 @@ pub struct Translator {
     /// (root parameter, table entry) of every constant buffer and texture read.
     pub cbs: BTreeSet<(u32, u32)>,
     pub textures: BTreeSet<(u32, u32)>,
+    /// The image dimension each texture is read with (MIMG `dim`: 1 = 2D, 2 = 3D, 5 = 2D array).
+    texture_dims: BTreeMap<(u32, u32), u8>,
     pub inputs: Vec<InputElement>,
     pub attrs: BTreeSet<u32>,
     exports: BTreeMap<String, Vec<String>>,
@@ -286,6 +288,7 @@ impl Translator {
             sprov: HashMap::new(),
             cbs: BTreeSet::new(),
             textures: BTreeSet::new(),
+            texture_dims: BTreeMap::new(),
             inputs: Vec::new(),
             attrs: BTreeSet::new(),
             exports: BTreeMap::new(),
@@ -920,6 +923,8 @@ impl Translator {
                 self.fma_mix(inst, name == "v_fma_mixhi_f16")?
             }
             "image_sample" | "image_sample_lz" => self.image_sample(inst)?,
+            "image_load" => self.image_load(inst)?,
+            "image_gather4_lz" => self.image_gather(inst)?,
             "exp" => self.export(inst)?,
             _ => return refuse(format!("instruction '{inst}'")),
         }
@@ -995,6 +1000,92 @@ impl Translator {
         Ok(())
     }
 
+    /// The texture an image instruction reads, recorded with its dimension. A texture read with
+    /// two different dimensions, and 16-bit addresses or data, are refused.
+    fn image_texture(&mut self, inst: &Inst, dims: &[u8]) -> Result<String, Unsupported> {
+        if inst.mods.a16 || inst.mods.d16 || inst.mods.tfe || !dims.contains(&inst.mods.dim) {
+            return refuse(format!("'{inst}'"));
+        }
+        let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
+        let tex = match self.sprov.get(&rsrc) {
+            Some(Prov::Texture(table, t)) => (*table, *t),
+            _ => return refuse(format!("'{inst}'")),
+        };
+        if *self.texture_dims.entry(tex).or_insert(inst.mods.dim) != inst.mods.dim {
+            return refuse(format!("texture read with two dimensions: '{inst}'"));
+        }
+        self.textures.insert(tex);
+        Ok(res_suffix(tex.0, tex.1))
+    }
+
+    /// image_load: texels at integer coordinates, mip 0 (`Load`). 2D: x, y; 3D: x, y, z; 2D array:
+    /// x, y, slice.
+    fn image_load(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        let tex = self.image_texture(inst, &[1, 2, 5])?;
+        let (d, count) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let (c, _) = inst.ops[1]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let comps: Vec<&str> = (0..4)
+            .filter(|i| inst.mods.dmask & (1 << i) != 0)
+            .map(|i| ["x", "y", "z", "w"][i])
+            .collect();
+        if comps.is_empty() || comps.len() != usize::from(count) {
+            return refuse(format!("dmask and destination size differ: '{inst}'"));
+        }
+        let coords = if inst.mods.dim == 1 {
+            self.used_v.extend([c, c + 1]);
+            format!("int3(asint(v{c}), asint(v{}), 0)", c + 1)
+        } else {
+            self.used_v.extend([c, c + 1, c + 2]);
+            format!("int4(asint(v{c}), asint(v{}), asint(v{}), 0)", c + 1, c + 2)
+        };
+        self.emit(format!("{{ float4 r = tex{tex}.Load({coords});"));
+        for (i, comp) in comps.iter().enumerate() {
+            let reg = d + i as u16;
+            self.emit(format!("  v{reg} = asuint(r.{comp});"));
+            self.used_v.insert(reg);
+        }
+        self.emit("}");
+        Ok(())
+    }
+
+    /// image_gather4_lz on a 2D texture: the four texels around the coordinates, one component
+    /// (the single dmask bit) each, at mip 0, in Direct3D's Gather order.
+    fn image_gather(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        let tex = self.image_texture(inst, &[1])?;
+        let (d, count) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let (c, _) = inst.ops[1]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let call = match inst.mods.dmask {
+            1 => "GatherRed",
+            2 => "GatherGreen",
+            4 => "GatherBlue",
+            8 => "GatherAlpha",
+            _ => return refuse(format!("'{inst}'")),
+        };
+        if count != 4 {
+            return refuse(format!("'{inst}'"));
+        }
+        self.used_v.extend([c, c + 1]);
+        self.emit(format!(
+            "{{ float4 r = tex{tex}.{call}(smp0, float2(asfloat(v{c}), asfloat(v{})));",
+            c + 1
+        ));
+        for (i, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+            let reg = d + i as u16;
+            self.emit(format!("  v{reg} = asuint(r.{comp});"));
+            self.used_v.insert(reg);
+        }
+        self.emit("}");
+        Ok(())
+    }
+
     fn export(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         let target = inst.ops[0].to_string();
         let vals: Vec<Operand> = inst.ops[1..5].to_vec();
@@ -1051,8 +1142,13 @@ impl Translator {
         for &(table, entry) in &self.textures {
             let n = res_suffix(table, entry);
             let space = 100 + table;
+            let kind = match self.texture_dims.get(&(table, entry)) {
+                Some(2) => "Texture3D",
+                Some(5) => "Texture2DArray",
+                _ => "Texture2D",
+            };
             out.push(format!(
-                "Texture2D<float4> tex{n} : register(t{entry}, space{space});"
+                "{kind}<float4> tex{n} : register(t{entry}, space{space});"
             ));
         }
         if !self.textures.is_empty() {

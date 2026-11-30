@@ -298,3 +298,43 @@ fn root_parameter_tables_and_register_offsets() {
     );
     assert_eq!(t.layout, "FETCH 1\nUSE CB 1 2\n");
 }
+
+/// image_load and image_gather4_lz (#718): integer-coordinate loads from 2D and 3D textures
+/// (declared by the dimension they are read with) and a green-channel gather. Textures come from
+/// root table 0 entries 1 and 2. Encodings from llvm-mc (gfx1030).
+#[test]
+fn image_loads_and_gathers() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    // s_load_dwordx8 s[20:27], s[8:9], 0x20; s_load_dwordx8 s[28:35], s[8:9], 0x40;
+    // image_load v[0:3], v[4:5], s[20:27] dmask:0xf dim:2D; image_load v6, v[4:6], s[28:35] dmask:0x1 dim:3D;
+    // image_gather4_lz v[8:11], v[4:5], s[20:27], s[36:39] dmask:0x2 dim:2D;
+    // exp mrt0, v0, v6, v8, v11 done; s_endpgm
+    let ps = decode(&words(
+        "f40c0504 fa000020 f40c0704 fa000040 f0000f08 00050004 f0000110 00070604 f11c0208 01250804 f800080f 0b080600 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    assert!(
+        h.contains("Texture2D<float4> tex1 : register(t1, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("Texture3D<float4> tex2 : register(t2, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("{ float4 r = tex1.Load(int3(asint(v4), asint(v5), 0));"),
+        "{h}"
+    );
+    assert!(
+        h.contains("{ float4 r = tex2.Load(int4(asint(v4), asint(v5), asint(v6), 0));"),
+        "{h}"
+    );
+    assert!(
+        h.contains("{ float4 r = tex1.GatherGreen(smp0, float2(asfloat(v4), asfloat(v5)));"),
+        "{h}"
+    );
+    assert!(h.contains("  v11 = asuint(r.w);"), "{h}");
+    assert_eq!(t.layout, "FETCH 1\nUSE TEX 1\nUSE TEX 2\n");
+}

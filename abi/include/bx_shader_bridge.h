@@ -137,6 +137,55 @@ bx_shader_status_t bx_shader_translate_pair(
 
 void bx_shader_free_pair_translation(bx_shader_pair_translation_t* translation);
 
+/*
+ * The same translation, given the layout of the pipeline's root signature (#715).
+ *
+ * A console shader receives its root arguments as packed 32-bit values in root-parameter order:
+ * a descriptor-table parameter is one value (a 32-bit table pointer), a root CBV, SRV or UAV two
+ * (a 64-bit address, low half first), a constants parameter one per constant. Value d is in
+ * user-data register s(8 + d) of a vertex or pixel shader, or, when the root signature has
+ * D3D12XBOX_ROOT_SIGNATURE_FLAG_FORCE_MEMORY_BASED_ABI, at byte 4 * d of root data the shader
+ * reads from memory (docs/research/console-shader-abi.md). Which parameter a shader reads
+ * therefore depends on the parameters before it, and bx_shader_translate_pair, which is not told
+ * them, treats every parameter as a table.
+ *
+ * With a layout:
+ *   - a descriptor table is translated as before: entry k of root parameter i is register k of
+ *     space 100 + i, and is named in a `USE CB` / `USE TEX` layout line;
+ *   - a root CBV, SRV or UAV is declared at the title's own register and space, as given here
+ *     (b, t or u), so the root signature needs no change for it;
+ *   - a constants parameter is declared as a constant buffer at its own register and space;
+ *   - each root parameter of the last two kinds that a shader reads adds one layout line,
+ *     `USE ROOT <root parameter>`.
+ */
+typedef struct bx_shader_root_parameter {
+    uint32_t type;              /* D3D12_ROOT_PARAMETER_TYPE: 0 table, 1 constants, 2 CBV, 3 SRV, 4 UAV */
+    uint32_t num_32bit_values;  /* constants: how many; otherwise 0 */
+    uint32_t shader_register;   /* constants and root descriptors: the register; tables: 0 */
+    uint32_t register_space;    /* constants and root descriptors: the space; tables: 0 */
+} bx_shader_root_parameter_t;
+
+typedef struct bx_shader_root_layout {
+    const bx_shader_root_parameter_t* parameters;   /* in root-parameter order */
+    uint32_t parameter_count;
+    uint32_t flags;             /* the root signature's D3D12_ROOT_SIGNATURE_FLAGS, Xbox bits included */
+} bx_shader_root_layout_t;
+
+/*
+ * As bx_shader_translate_pair, with `layout` describing the pipeline's root signature. A NULL
+ * `layout` gives exactly bx_shader_translate_pair. BX_SHADER_ERR_INVALID_BLOB also covers a
+ * layout whose `parameters` is NULL with a non-zero count, or a parameter of an unknown type.
+ * A shader that reads root data the layout does not account for is BX_SHADER_ERR_UNSUPPORTED.
+ */
+bx_shader_status_t bx_shader_translate_pair_rooted(
+    const uint8_t* vs_bytes,
+    size_t vs_len,
+    const uint8_t* ps_bytes,
+    size_t ps_len,
+    const bx_shader_root_layout_t* layout,
+    bx_shader_pair_translation_t* out
+);
+
 #ifdef __cplusplus
 }
 #endif

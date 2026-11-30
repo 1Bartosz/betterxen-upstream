@@ -675,13 +675,13 @@ fn image_sample_forms_and_dimensions() {
     assert!(h.contains("tex1.Sample(smp0, asfloat(v4), 1)"), "{h}");
 }
 
-/// image_sample_c_lz, image_sample_d, image_load_mip, and image_gather4_c_o (#718).
+/// image_sample_d, image_load_mip, image_gather4_o, and refusal of comparison (_c) forms (#718).
 /// Encodings from llvm-mc (gfx1030).
 #[test]
-fn image_sample_cmp_grad_and_gather() {
+fn image_sample_grad_load_mip_and_gather() {
     let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
     let ps = decode(&words(
-        "f40c0504 fa000020 f40c0704 fa000040 7e0402ff 00000102 f0bc0108 01250004 f0880108 01250104 f0040108 00050a04 f1600128 01270c02 f800080f 0c0a0100 bf810000",
+        "f40c0504 fa000020 f40c0704 fa000040 7e0402ff 00000102 f0880108 01250104 f0040108 00050a04 f1400128 01070c02 f800080f 0c0a0100 bf810000",
     ))
     .unwrap();
     let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
@@ -694,14 +694,7 @@ fn image_sample_cmp_grad_and_gather() {
         h.contains("Texture2DArray<float4> tex2 : register(t2, space100);"),
         "{h}"
     );
-    assert!(
-        h.contains("SamplerComparisonState smpc0 : register(s1, space100);"),
-        "{h}"
-    );
-    assert!(
-        h.contains("tex1.SampleCmpLevelZero(smpc0, float2(asfloat(v5), asfloat(v6)), asfloat(v4))"),
-        "{h}"
-    );
+    assert!(!h.contains("smpc0"), "{h}");
     assert!(
         h.contains("tex1.SampleGrad(smp0, float2(asfloat(v8), asfloat(v9)), float2(asfloat(v4), asfloat(v5)), float2(asfloat(v6), asfloat(v7)))"),
         "{h}"
@@ -711,8 +704,46 @@ fn image_sample_cmp_grad_and_gather() {
         "{h}"
     );
     assert!(
-        h.contains("tex2.GatherCmpRed(smpc0, float3(asfloat(v4), asfloat(v5), asfloat(v6)), asfloat(v3), int2(2, 1))"),
+        h.contains(
+            "tex2.GatherRed(smp0, float3(asfloat(v3), asfloat(v4), asfloat(v5)), int2(2, 1))"
+        ),
         "{h}"
+    );
+
+    // Comparison (_c) forms stay refused until a comparison sampler is added to the root-signature ABI.
+    let ps_cmp_sample = decode(&words(
+        "f40c0504 fa000020 f0bc0108 01250004 f800080f 00000000 bf810000",
+    ))
+    .unwrap();
+    let err = translate_pair(&vs, &ps_cmp_sample).unwrap_err();
+    assert!(
+        err.to_string().contains("comparison sampler"),
+        "expected comparison sampler refusal, got: {err}"
+    );
+    let ps_cmp_gather = decode(&words(
+        "f40c0704 fa000040 7e0402ff 00000102 f1600128 01270c02 f800080f 0c0a0100 bf810000",
+    ))
+    .unwrap();
+    let err = translate_pair(&vs, &ps_cmp_gather).unwrap_err();
+    assert!(
+        err.to_string().contains("comparison sampler"),
+        "expected comparison sampler refusal, got: {err}"
+    );
+}
+
+/// Overwriting a VGPR inside a block clears its tracked `vconst` value (#718).
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn vconst_overwrite_clears_constant_offset() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let ps = decode(&words(
+        "f40c0504 fa000020 7e0402ff 00000102 7e040304 f0c00f08 01050c02 f800080f 0c0a0100 bf810000",
+    ))
+    .unwrap();
+    let err = translate_pair(&vs, &ps).unwrap_err();
+    assert!(
+        err.to_string().contains("non-constant"),
+        "expected non-constant offset refusal after overwrite, got: {err}"
     );
 }
 

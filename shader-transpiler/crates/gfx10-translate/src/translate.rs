@@ -439,7 +439,6 @@ pub struct Translator {
     /// Exports assigned inside blocks, declared before the block loop.
     hoisted: Vec<String>,
     uses_class: bool,
-    uses_cmp_sampler: bool,
     /// Constant values last moved into VGPRs (`v_mov_b32 vN, imm`) in the current block.
     vconst: HashMap<u16, u32>,
     /// The root signature's layout, when the caller gave one.
@@ -477,7 +476,6 @@ impl Translator {
             mask_decls: BTreeSet::new(),
             hoisted: Vec::new(),
             uses_class: false,
-            uses_cmp_sampler: false,
             vconst: HashMap::new(),
             root: None,
             root_buffers: BTreeSet::new(),
@@ -1941,7 +1939,8 @@ impl Translator {
     }
 
     /// image_sample* on 1D, 2D, 3D, 1D-array and 2D-array textures (MIMG `dim` 0, 1, 2, 4, 5), with
-    /// the fixed sampler `smp0` (or `smpc0` for `_c` comparison forms).
+    /// the fixed sampler `smp0`. Comparison (`_c`) forms stay refused until a comparison sampler
+    /// slot is added to the root-signature ABI and `d3d12_xs` `widen()`.
     fn image_sample(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         let (d, count) = inst.ops[0]
             .vgpr()
@@ -1969,6 +1968,11 @@ impl Translator {
         let has_o = parts.contains(&"o");
         let has_b = parts.contains(&"b");
         let has_c = parts.contains(&"c");
+        if has_c {
+            return refuse(format!(
+                "comparison sampler not in root signature: '{inst}'"
+            ));
+        }
         let has_d = parts.contains(&"d") || parts.contains(&"cd");
         let has_l = parts.contains(&"l");
         let has_lz = parts.contains(&"lz");
@@ -1986,13 +1990,6 @@ impl Translator {
             let b = self.float_vec(idx, 1);
             idx += 1;
             Some(b)
-        } else {
-            None
-        };
-        let cmp = if has_c {
-            let z = self.float_vec(idx, 1);
-            idx += 1;
-            Some(z)
         } else {
             None
         };
@@ -2041,22 +2038,7 @@ impl Translator {
             }
         };
 
-        let call = if let Some(cmp_val) = cmp {
-            if has_b || has_l || has_d || (has_lz && has_cl) {
-                return refuse(format!("'{inst}'"));
-            }
-            self.uses_cmp_sampler = true;
-            let mut args = vec!["smpc0".to_string(), coords, cmp_val];
-            if has_lz {
-                if let Some(ref o) = offset {
-                    args.push(o.clone());
-                }
-                format!("SampleCmpLevelZero({})", args.join(", "))
-            } else {
-                tail(&mut args);
-                format!("SampleCmp({})", args.join(", "))
-            }
-        } else if has_lz {
+        let call = if has_lz {
             if has_b || has_l || has_d || has_cl {
                 return refuse(format!("'{inst}'"));
             }
@@ -2210,6 +2192,11 @@ impl Translator {
         if count != 4 {
             return refuse(format!("'{inst}'"));
         }
+        if has_c {
+            return refuse(format!(
+                "comparison sampler not in root signature: '{inst}'"
+            ));
+        }
         let mut idx = c;
         let offset = if has_o {
             let o = self.image_offset(inst, idx, inst.mods.dim)?;
@@ -2218,30 +2205,14 @@ impl Translator {
         } else {
             None
         };
-        let cmp = if has_c {
-            let z = self.float_vec(idx, 1);
-            idx += 1;
-            Some(z)
-        } else {
-            None
-        };
         let coord_regs = if inst.mods.dim == 5 { 3 } else { 2 };
         let coords = self.float_vec(idx, coord_regs);
 
-        let call = if let Some(cmp_val) = cmp {
-            self.uses_cmp_sampler = true;
-            let mut args = vec!["smpc0".to_string(), coords, cmp_val];
-            if let Some(o) = offset {
-                args.push(o);
-            }
-            format!("GatherCmp{comp}({})", args.join(", "))
-        } else {
-            let mut args = vec!["smp0".to_string(), coords];
-            if let Some(o) = offset {
-                args.push(o);
-            }
-            format!("Gather{comp}({})", args.join(", "))
-        };
+        let mut args = vec!["smp0".to_string(), coords];
+        if let Some(o) = offset {
+            args.push(o);
+        }
+        let call = format!("Gather{comp}({})", args.join(", "));
         self.emit(format!("{{ float4 r = tex{tex}.{call};"));
         for (i, comp) in ["x", "y", "z", "w"].iter().enumerate() {
             let reg = d + i as u16;
@@ -2413,10 +2384,10 @@ uint f = u & 0x7fffffu; uint c = e == 0xffu ? (f != 0u ? ((f & 0x400000u) != 0u 
             );
         }
         if !self.textures.is_empty() {
+            // `d3d12_xs` widen() only binds one static sampler at s0, space100. Comparison
+            // samplers (`_c`) are refused above until an [ABI] update adds a comparison sampler
+            // slot (its comparison function is unmeasured and would otherwise be a guess).
             out.push("SamplerState smp0 : register(s0, space100);".into());
-        }
-        if self.uses_cmp_sampler {
-            out.push("SamplerComparisonState smpc0 : register(s1, space100);".into());
         }
         out
     }

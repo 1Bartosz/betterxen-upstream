@@ -1466,6 +1466,9 @@ impl Translator {
         Ok(())
     }
 
+    /// image_sample and image_sample_lz on 2D and 3D textures (MIMG `dim` 1 and 2), with the
+    /// fixed sampler `smp0`. The address registers hold the normalized coordinates: s, t for 2D;
+    /// s, t, r for 3D. Other dimensions, 16-bit addresses and data are refused.
     fn image_sample(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         let (d, count) = inst.ops[0]
             .vgpr()
@@ -1473,25 +1476,25 @@ impl Translator {
         let (c, _) = inst.ops[1]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
-        let tex = match self.sprov.get(&rsrc) {
-            Some(Prov::Texture(table, t)) if inst.mods.dim == 1 && inst.mods.dmask != 0 => {
-                (*table, *t)
-            }
-            _ => return refuse(format!("'{inst}'")),
-        };
         let comps: Vec<&str> = (0..4)
             .filter(|i| inst.mods.dmask & (1 << i) != 0)
             .map(|i| ["x", "y", "z", "w"][i])
             .collect();
-        if comps.len() != usize::from(count) {
+        if comps.is_empty() || comps.len() != usize::from(count) {
             return refuse(format!("dmask and destination size differ: '{inst}'"));
         }
-        self.textures.insert(tex);
-        let tex = res_suffix(tex.0, tex.1);
-        self.used_v.insert(c);
-        self.used_v.insert(c + 1);
-        let coords = format!("float2(asfloat(v{c}), asfloat(v{}))", c + 1);
+        let tex = self.image_texture(inst, &[1, 2])?;
+        let coords = if inst.mods.dim == 1 {
+            self.used_v.extend([c, c + 1]);
+            format!("float2(asfloat(v{c}), asfloat(v{}))", c + 1)
+        } else {
+            self.used_v.extend([c, c + 1, c + 2]);
+            format!(
+                "float3(asfloat(v{c}), asfloat(v{}), asfloat(v{}))",
+                c + 1,
+                c + 2
+            )
+        };
         let call = if inst.name == "image_sample_lz" {
             format!("SampleLevel(smp0, {coords}, 0)")
         } else {

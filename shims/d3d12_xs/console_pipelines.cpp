@@ -23,6 +23,13 @@
  * static sampler. That sampler is linear and wrapping whatever the title asked for: the console
  * sampler a shader names is not decoded yet.
  *
+ * Root signature layouts (#715). A console shader's root arguments are packed values in
+ * root-parameter order, so which register holds which parameter depends on the parameter list
+ * (docs/research/console-shader-abi.md). Each root signature's list is kept with its host object
+ * and handed to the translator (bx_shader_translate_pair_rooted). Root CBVs, SRVs, UAVs and
+ * constants are then declared at the title's own registers, which the root signature already
+ * has; only descriptor tables need the widening above.
+ *
  * Not handled here, and logged when met: pipelines with other stages, stream output or view
  * instancing; table entries beyond the widened range.
  */
@@ -38,6 +45,7 @@
 #include <dxcapi.h>
 
 #include <atomic>
+#include <memory>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -99,9 +107,12 @@ HMODULE load_beside(const wchar_t* name) {
 
 using TranslateFn = bx_shader_status_t (*)(const uint8_t*, size_t, const uint8_t*, size_t, bx_shader_pair_translation_t*);
 using FreeTranslationFn = void (*)(bx_shader_pair_translation_t*);
+using TranslateRootedFn = bx_shader_status_t (*)(const uint8_t*, size_t, const uint8_t*, size_t, const bx_shader_root_layout_t*,
+                                                 bx_shader_pair_translation_t*);
 
 struct Tools {
     TranslateFn translate = nullptr;
+    TranslateRootedFn translate_rooted = nullptr;   // absent in an older bridge: every parameter is then taken for a table
     FreeTranslationFn release = nullptr;
     DxcCreateInstanceProc dxc = nullptr;
 };
@@ -113,6 +124,8 @@ const Tools& tools() {
             t.translate = reinterpret_cast<TranslateFn>(reinterpret_cast<void*>(GetProcAddress(bridge, "bx_shader_translate_pair")));
             t.release = reinterpret_cast<FreeTranslationFn>(
                 reinterpret_cast<void*>(GetProcAddress(bridge, "bx_shader_free_pair_translation")));
+            t.translate_rooted = reinterpret_cast<TranslateRootedFn>(
+                reinterpret_cast<void*>(GetProcAddress(bridge, "bx_shader_translate_pair_rooted")));
         }
         if (HMODULE dxc = load_beside(L"dxcompiler.dll")) {
             t.dxc = reinterpret_cast<DxcCreateInstanceProc>(reinterpret_cast<void*>(GetProcAddress(dxc, "DxcCreateInstance")));
@@ -265,6 +278,47 @@ Fn host_d3d12(const char* name) {
     return d3d12 ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(d3d12, name))) : nullptr;
 }
 
+/* What the translator needs to know about a root signature: its parameters and flags. */
+struct RootLayout {
+    std::vector<bx_shader_root_parameter_t> parameters;
+    UINT flags = 0;
+};
+
+std::mutex g_root_lock;
+std::unordered_map<const void*, std::shared_ptr<RootLayout>> g_root_layouts;   // by host root signature
+
+/* The layout of a serialized root signature, or nullptr when it cannot be read. */
+std::shared_ptr<RootLayout> read_layout(const void* blob, size_t size) {
+    static const DeserializerFn deserialize = host_d3d12<DeserializerFn>("D3D12CreateVersionedRootSignatureDeserializer");
+    if (!deserialize || !blob || !size) return nullptr;
+    ID3D12VersionedRootSignatureDeserializer* d = nullptr;
+    if (FAILED(deserialize(blob, size, __uuidof(ID3D12VersionedRootSignatureDeserializer), reinterpret_cast<void**>(&d))) || !d) {
+        return nullptr;
+    }
+    std::shared_ptr<RootLayout> layout;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = nullptr;
+    if (SUCCEEDED(d->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &v)) && v) {
+        layout = std::make_shared<RootLayout>();
+        layout->flags = static_cast<UINT>(v->Desc_1_1.Flags);
+        for (UINT i = 0; i < v->Desc_1_1.NumParameters; ++i) {
+            const D3D12_ROOT_PARAMETER1& p = v->Desc_1_1.pParameters[i];
+            bx_shader_root_parameter_t out{};
+            out.type = static_cast<uint32_t>(p.ParameterType);
+            if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+                out.num_32bit_values = p.Constants.Num32BitValues;
+                out.shader_register = p.Constants.ShaderRegister;
+                out.register_space = p.Constants.RegisterSpace;
+            } else if (p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                out.shader_register = p.Descriptor.ShaderRegister;
+                out.register_space = p.Descriptor.RegisterSpace;
+            }
+            layout->parameters.push_back(out);
+        }
+    }
+    d->Release();
+    return layout;
+}
+
 /* The title's root signature with the translated shaders' ranges and sampler added, or nullptr. */
 ID3DBlob* widen(const void* blob, size_t size) {
     static const DeserializerFn deserialize = host_d3d12<DeserializerFn>("D3D12CreateVersionedRootSignatureDeserializer");
@@ -334,6 +388,19 @@ bool bx_console_shaders_enabled() {
     return enabled;
 }
 
+namespace {
+/* Keeps the layout of the title's blob with the host root signature just created from it. */
+void remember_layout(void* host_root, const void* blob, size_t size) {
+    std::shared_ptr<RootLayout> layout = read_layout(blob, size);
+    std::lock_guard<std::mutex> guard(g_root_lock);
+    if (layout) {
+        g_root_layouts[host_root] = std::move(layout);
+    } else {
+        g_root_layouts.erase(host_root);   // an address reused by a signature that cannot be read
+    }
+}
+} // namespace
+
 HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, const void* blob, SIZE_T size, REFIID riid,
                                          void** ppv) {
     if (bx_console_shaders_enabled() && blob && size) {
@@ -342,7 +409,10 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
         if (wide) {
             const HRESULT hr = device->CreateRootSignature(node_mask, wide->GetBufferPointer(), wide->GetBufferSize(), riid, ppv);
             wide->Release();
-            if (SUCCEEDED(hr)) return hr;
+            if (SUCCEEDED(hr)) {
+                remember_layout(*ppv, blob, size);
+                return hr;
+            }
         }
         uint64_t total = 0;
         if (sampled(refused, &total)) {
@@ -350,6 +420,9 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
                 "a root signature could not be widened for translated shaders (%s); the title's own is used; total=%llu",
                 wide ? "the host refused the widened form" : "it could not be read or serialized", static_cast<unsigned long long>(total));
         }
+        const HRESULT hr = device->CreateRootSignature(node_mask, blob, size, riid, ppv);
+        if (SUCCEEDED(hr)) remember_layout(*ppv, blob, size);
+        return hr;
     }
     return device->CreateRootSignature(node_mask, blob, size, riid, ppv);
 }
@@ -478,7 +551,20 @@ void prepare(BxConsolePipeline* p) {
     if (!t.translate || !t.release) return;
     const ULONGLONG started = GetTickCount64();
     bx_shader_pair_translation_t out{};
-    const bx_shader_status_t status = t.translate(p->vs_code.data(), p->vs_code.size(), p->ps_code.data(), p->ps_code.size(), &out);
+    // With the root signature's layout when both sides have it; otherwise as a signature of tables.
+    std::shared_ptr<RootLayout> root;
+    {
+        std::lock_guard<std::mutex> guard(g_root_lock);
+        auto it = g_root_layouts.find(p->root);
+        if (it != g_root_layouts.end()) root = it->second;
+    }
+    bx_shader_status_t status;
+    if (root && t.translate_rooted) {
+        const bx_shader_root_layout_t layout{root->parameters.data(), static_cast<uint32_t>(root->parameters.size()), root->flags};
+        status = t.translate_rooted(p->vs_code.data(), p->vs_code.size(), p->ps_code.data(), p->ps_code.size(), &layout, &out);
+    } else {
+        status = t.translate(p->vs_code.data(), p->vs_code.size(), p->ps_code.data(), p->ps_code.size(), &out);
+    }
     std::string why;
     if (status == BX_SHADER_OK) {
         const std::string layout(reinterpret_cast<const char*>(out.layout), out.layout_len);

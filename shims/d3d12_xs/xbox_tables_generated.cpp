@@ -1362,17 +1362,9 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_41(void* self, UINT a0, D3D1
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootConstantBufferView");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetComputeRootConstantBufferView(a0, bx_xbox_host_gpu_va(a1));
 }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_42(void* self, UINT a0, D3D12_GPU_VIRTUAL_ADDRESS a1) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "SetGraphicsRootConstantBufferView");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetGraphicsRootConstantBufferView(a0, bx_xbox_host_gpu_va(a1));
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_43(void* self, UINT a0, D3D12_GPU_VIRTUAL_ADDRESS a1) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootShaderResourceView");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetComputeRootShaderResourceView(a0, bx_xbox_host_gpu_va(a1));
-}
-static void STDMETHODCALLTYPE x_GraphicsCommandList_44(void* self, UINT a0, D3D12_GPU_VIRTUAL_ADDRESS a1) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "SetGraphicsRootShaderResourceView");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetGraphicsRootShaderResourceView(a0, bx_xbox_host_gpu_va(a1));
 }
 static void STDMETHODCALLTYPE x_GraphicsCommandList_45(void* self, UINT a0, D3D12_GPU_VIRTUAL_ADDRESS a1) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootUnorderedAccessView");
@@ -1668,9 +1660,9 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&x_GraphicsCommandList_39),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_40),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_41),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_42),
+    reinterpret_cast<const void*>(&bx_xbox_list_set_graphics_root_constant_buffer_view),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_43),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_44),
+    reinterpret_cast<const void*>(&bx_xbox_list_set_graphics_root_shader_resource_view),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_45),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_46),
     reinterpret_cast<const void*>(&bx_xbox_list_ia_set_index_buffer),
@@ -1793,7 +1785,7 @@ const IID kGraphicsCommandListIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12GraphicsCommandList8: 150 slots (64 forwarded, 27 shared, 59 stubs); hosted on ID3D12GraphicsCommandList7. */
+/* ID3D12GraphicsCommandList8: 150 slots (62 forwarded, 29 shared, 59 stubs); hosted on ID3D12GraphicsCommandList7. */
 const IID kHostGraphicsCommandList = __uuidof(ID3D12GraphicsCommandList7);
 
 } // namespace

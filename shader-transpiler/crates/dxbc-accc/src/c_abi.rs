@@ -482,7 +482,77 @@ fn publish(text: &str, buffer: &mut *mut u8, len: &mut usize) -> Result<(), ()> 
     Ok(())
 }
 
-fn translate_pair_status(vs: &[u8], ps: &[u8], out: &mut BxShaderPairTranslation) -> i32 {
+/// Mirror of `bx_shader_root_parameter_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BxShaderRootParameter {
+    pub r#type: u32,
+    pub num_32bit_values: u32,
+    pub shader_register: u32,
+    pub register_space: u32,
+}
+
+/// Mirror of `bx_shader_root_layout_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BxShaderRootLayout {
+    pub parameters: *const BxShaderRootParameter,
+    pub parameter_count: u32,
+    pub flags: u32,
+}
+
+/// D3D12XBOX_ROOT_SIGNATURE_FLAG_FORCE_MEMORY_BASED_ABI.
+const ROOT_FLAG_MEMORY_BASED: u32 = 0x0100_0000;
+/// More parameters than a root signature can have (its cost limit is 64 values).
+const MAX_ROOT_PARAMETERS: u32 = 64;
+
+/// The translator's layout for a C layout; None when it is inconsistent.
+///
+/// # Safety
+///
+/// `layout.parameters` must be readable for `parameter_count` entries when it is non-null.
+unsafe fn root_layout(layout: &BxShaderRootLayout) -> Option<gfx10_translate::RootLayout> {
+    use gfx10_translate::{RootKind, RootParameter};
+    if layout.parameter_count > MAX_ROOT_PARAMETERS
+        || (layout.parameters.is_null() && layout.parameter_count != 0)
+    {
+        return None;
+    }
+    let parameters: &[BxShaderRootParameter] = if layout.parameter_count == 0 {
+        &[]
+    } else {
+        // SAFETY: non-null, and the caller guarantees `parameter_count` readable entries.
+        unsafe { std::slice::from_raw_parts(layout.parameters, layout.parameter_count as usize) }
+    };
+    let mut out = gfx10_translate::RootLayout {
+        parameters: Vec::with_capacity(parameters.len()),
+        memory_based: layout.flags & ROOT_FLAG_MEMORY_BASED != 0,
+    };
+    for p in parameters {
+        let kind = match p.r#type {
+            0 => RootKind::Table,
+            1 => RootKind::Constants,
+            2 => RootKind::Cbv,
+            3 => RootKind::Srv,
+            4 => RootKind::Uav,
+            _ => return None,
+        };
+        out.parameters.push(RootParameter {
+            kind,
+            values: p.num_32bit_values,
+            register: p.shader_register,
+            space: p.register_space,
+        });
+    }
+    Some(out)
+}
+
+fn translate_pair_status(
+    vs: &[u8],
+    ps: &[u8],
+    root: Option<&gfx10_translate::RootLayout>,
+    out: &mut BxShaderPairTranslation,
+) -> i32 {
     if vs.is_empty() || ps.is_empty() {
         return BX_SHADER_ERR_INVALID_BLOB;
     }
@@ -495,7 +565,11 @@ fn translate_pair_status(vs: &[u8], ps: &[u8], out: &mut BxShaderPairTranslation
     {
         return BX_SHADER_ERR_INVALID_BLOB;
     }
-    match gfx10_translate::translate_blobs(vs, ps) {
+    let translated = match root {
+        Some(layout) => gfx10_translate::translate_blobs_rooted(vs, ps, layout),
+        None => gfx10_translate::translate_blobs(vs, ps),
+    };
+    match translated {
         Ok(t) => {
             let published = publish(&t.vs_hlsl, &mut out.vs_hlsl, &mut out.vs_hlsl_len)
                 .and_then(|()| publish(&t.ps_hlsl, &mut out.ps_hlsl, &mut out.ps_hlsl_len))
@@ -528,6 +602,27 @@ pub unsafe extern "C" fn bx_shader_translate_pair(
     ps_len: usize,
     out: *mut BxShaderPairTranslation,
 ) -> i32 {
+    // SAFETY: the caller's guarantees are those of the rooted form with no layout.
+    unsafe { bx_shader_translate_pair_rooted(vs_bytes, vs_len, ps_bytes, ps_len, ptr::null(), out) }
+}
+
+/// Translate a console vertex/pixel shader pair given the layout of the pipeline's root
+/// signature (see `bx_shader_translate_pair_rooted` in abi/include/bx_shader_bridge.h). A null
+/// `layout` gives `bx_shader_translate_pair`.
+///
+/// # Safety
+///
+/// As [`bx_shader_translate_pair`]. `layout` must be null or point to a readable
+/// `bx_shader_root_layout_t` whose `parameters` is readable for `parameter_count` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bx_shader_translate_pair_rooted(
+    vs_bytes: *const u8,
+    vs_len: usize,
+    ps_bytes: *const u8,
+    ps_len: usize,
+    layout: *const BxShaderRootLayout,
+    out: *mut BxShaderPairTranslation,
+) -> i32 {
     if out.is_null() {
         return BX_SHADER_ERR_INVALID_BLOB;
     }
@@ -536,7 +631,17 @@ pub unsafe extern "C" fn bx_shader_translate_pair(
     let mut result = BxShaderPairTranslation::EMPTY;
     let status = match catch_unwind(AssertUnwindSafe(|| {
         match (input_bytes(vs_bytes, vs_len), input_bytes(ps_bytes, ps_len)) {
-            (Some(vs), Some(ps)) => translate_pair_status(vs, ps, &mut result),
+            (Some(vs), Some(ps)) => {
+                if layout.is_null() {
+                    translate_pair_status(vs, ps, None, &mut result)
+                } else {
+                    // SAFETY: non-null, and the caller guarantees the layout is readable.
+                    match unsafe { root_layout(&*layout) } {
+                        Some(root) => translate_pair_status(vs, ps, Some(&root), &mut result),
+                        None => BX_SHADER_ERR_INVALID_BLOB,
+                    }
+                }
+            }
             _ => BX_SHADER_ERR_INVALID_BLOB,
         }
     })) {

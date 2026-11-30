@@ -280,6 +280,10 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_signature(void* self, co
 /* True when [address, address + 32 * count) lies in the title-visible storage of a
    CBV/SRV/UAV descriptor heap (descriptor_heaps.cpp). */
 bool bx_xbox_title_descriptors(uint64_t address, UINT count);
+/* descriptor_heaps.cpp: root buffers. An address in plain title memory gets a host buffer when
+   translated console shaders are enabled; otherwise it is translated as before. */
+void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_shader_resource_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
+void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_constant_buffer_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
 /* pipelines.cpp: the table handle is noted for translated console draws, then bound. */
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base);
 /* pipelines.cpp: root signatures, widened for translated console shaders when those are enabled. */

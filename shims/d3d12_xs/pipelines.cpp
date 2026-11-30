@@ -13,15 +13,23 @@
  * are skipped. Everything else still runs, so fences complete and frames present, with the
  * skipped work missing from them. Each refusal and each skip is logged: the mode exists to see
  * how far a title gets, not to hide what it cannot run.
+ *
+ * Console pipelines (BX_CONSOLE_SHADERS=1, console_pipelines.cpp, #720): a refused stream
+ * pipeline that is a vertex/pixel pair is returned as a null pipeline that carries the pair. A
+ * draw with it bound asks for its translated host pipeline, binds that and draws; when there is
+ * none (not translatable yet), the draw is skipped and logged like any null pipeline's.
  */
 #include "xbox_facade.h"
 
+#include "console_pipelines.h"
 #include "proxy.h"
 #include "shader_gate.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 #include <mutex>
 
@@ -42,6 +50,8 @@ bool null_render_enabled() {
 class NullPipelineState final : public ID3D12PipelineState {
 public:
     explicit NullPipelineState(ID3D12Device* device) : device_(device) { device_->AddRef(); }
+
+    std::shared_ptr<BxConsolePipeline> console;   // the console pair to translate at first draw, if any
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -88,6 +98,7 @@ size_t g_null_capacity = 0;
 ID3D12GraphicsCommandList** g_lists = nullptr;   // lists whose bound pipeline is a null pipeline
 size_t g_list_count = 0;
 size_t g_list_capacity = 0;
+std::unordered_map<const void*, std::shared_ptr<BxConsolePipeline>> g_list_console;   // its console pair, if any
 
 template <typename T>
 bool push(T**& items, size_t& count, size_t& capacity, T* item) {
@@ -124,24 +135,54 @@ bool contains(T* const* items, size_t count, const T* item) {
 }
 
 /* Returns the host pipeline for a title pipeline, or nullptr for a null pipeline. */
-ID3D12PipelineState* host_pipeline(ID3D12PipelineState* title, bool* is_null) {
+ID3D12PipelineState* host_pipeline(ID3D12PipelineState* title, bool* is_null,
+                                   std::shared_ptr<BxConsolePipeline>* console = nullptr) {
     ID3D12PipelineState* host = bx_xbox_unwrap_as(title);
     std::lock_guard<std::mutex> guard(g_lock);
-    *is_null = host && contains(g_nulls, g_null_count, static_cast<NullPipelineState*>(static_cast<void*>(host)));
+    auto* as_null = static_cast<NullPipelineState*>(static_cast<void*>(host));
+    *is_null = host && contains(g_nulls, g_null_count, as_null);
+    if (console && *is_null) *console = as_null->console;
     return *is_null ? nullptr : host;
 }
 
-void set_list_null(ID3D12GraphicsCommandList* list, bool null_bound) {
+void set_list_null(ID3D12GraphicsCommandList* list, bool null_bound, std::shared_ptr<BxConsolePipeline> console = nullptr) {
     std::lock_guard<std::mutex> guard(g_lock);
     const bool present = contains(g_lists, g_list_count, list);
     if (null_bound && !present) push(g_lists, g_list_count, g_list_capacity, list);
     if (!null_bound && present) erase(g_lists, g_list_count, list);
+    if (console) {
+        g_list_console[list] = std::move(console);
+    } else {
+        g_list_console.erase(list);
+    }
 }
 
-bool list_skips(ID3D12GraphicsCommandList* list, const char* what) {
+/* True when the work must be skipped. A draw (`draw`) with a console pipeline bound binds its
+   translated host pipeline instead, when there is one. */
+bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = false) {
+    std::shared_ptr<BxConsolePipeline> console;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         if (!contains(g_lists, g_list_count, list)) return false;
+        if (draw) {
+            auto it = g_list_console.find(list);
+            if (it != g_list_console.end()) console = it->second;
+        }
+    }
+    if (console) {
+        if (ID3D12PipelineState* host = bx_console_pipeline_for_draw(console.get(), list)) {
+            list->SetPipelineState(host);
+            bx_xbox_rect_note_pipeline(list, host);
+            static std::atomic<uint64_t> drawn{0};
+            const uint64_t k = ++drawn;
+            if ((k & (k - 1)) == 0) {
+                char detail[96];
+                std::snprintf(detail, sizeof(detail), "%s with a translated console pipeline; total=%llu", what,
+                              static_cast<unsigned long long>(k));
+                bx_log_emit(BX_LOG_INFO, "d3d12_xs", "console_draw", detail);
+            }
+            return false;
+        }
     }
     static std::atomic<uint64_t> skipped{0};
     const uint64_t n = ++skipped;
@@ -154,14 +195,16 @@ bool list_skips(ID3D12GraphicsCommandList* list, const char* what) {
     return true;
 }
 
-HRESULT refused(ID3D12Device* device, HRESULT hr, const char* kind, REFIID riid, void** ppv) {
+HRESULT refused(ID3D12Device* device, HRESULT hr, const char* kind, REFIID riid, void** ppv,
+                std::shared_ptr<BxConsolePipeline> console = nullptr) {
     char detail[128];
     std::snprintf(detail, sizeof(detail), "%s pipeline refused hr=0x%08lx%s", kind, static_cast<unsigned long>(hr),
-                  null_render_enabled() ? "; null pipeline returned" : "");
+                  console ? "; kept for translation at first draw" : null_render_enabled() ? "; null pipeline returned" : "");
     bx_log_emit(BX_LOG_WARN, "d3d12_xs", "pipeline_refused", detail);
-    if (!null_render_enabled() || !ppv) return hr;
+    if ((!null_render_enabled() && !console) || !ppv) return hr;
     auto* null_pso = new (std::nothrow) NullPipelineState(device);
     if (!null_pso) return E_OUTOFMEMORY;
+    null_pso->console = std::move(console);
     {
         std::lock_guard<std::mutex> guard(g_lock);
         if (!push(g_nulls, g_null_count, g_null_capacity, null_pso)) {
@@ -265,7 +308,9 @@ HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, 
     }
     D3D12_PIPELINE_STATE_STREAM_DESC admitted = *desc;
     admitted.pPipelineStateSubobjectStream = stream.data();
-    if (SUCCEEDED(hr)) hr = device->CreatePipelineState(&admitted, riid, ppv);
+    // The shader gate refused a stage: console code. The pair is kept for its first draw.
+    if (FAILED(hr)) return refused(device, hr, "stream", riid, ppv, bx_console_pipeline_create(device, stream, offsets, names, root_offset));
+    hr = device->CreatePipelineState(&admitted, riid, ppv);
     if (FAILED(hr)) return refused(device, hr, "stream", riid, ppv);
     {
         D3D12_INPUT_LAYOUT_DESC layout{};
@@ -297,7 +342,9 @@ void bx_xbox_pipeline_forget(IUnknown* host) {
 
 void bx_xbox_list_forget(IUnknown* host) {
     bx_xbox_rect_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
+    bx_console_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     std::lock_guard<std::mutex> guard(g_lock);
+    g_list_console.erase(host);
     erase(g_lists, g_list_count, static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
 }
 
@@ -341,8 +388,9 @@ void STDMETHODCALLTYPE bx_xbox_list_set_pipeline_state(void* self, ID3D12Pipelin
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetPipelineState");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     bool is_null = false;
-    ID3D12PipelineState* host = host_pipeline(pso, &is_null);
-    set_list_null(list, is_null);
+    std::shared_ptr<BxConsolePipeline> console;
+    ID3D12PipelineState* host = host_pipeline(pso, &is_null, &console);
+    set_list_null(list, is_null, std::move(console));
     bx_xbox_rect_note_pipeline(list, host);
     if (!is_null) list->SetPipelineState(host);
 }
@@ -351,8 +399,9 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator*
     BX_D3D_TRACE("XboxGraphicsCommandList", "Reset");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     bool is_null = false;
-    ID3D12PipelineState* host = host_pipeline(pso, &is_null);
-    set_list_null(list, is_null);
+    std::shared_ptr<BxConsolePipeline> console;
+    ID3D12PipelineState* host = host_pipeline(pso, &is_null, &console);
+    set_list_null(list, is_null, std::move(console));
     bx_xbox_gpu_writes_reset(list);
     bx_xbox_bound_memory_reset(list);
     bx_xbox_rect_list_reset(list, host);
@@ -363,7 +412,7 @@ void STDMETHODCALLTYPE bx_xbox_list_draw_instanced(void* self, UINT vertices, UI
                                                    UINT first_instance) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "DrawInstanced");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (list_skips(list, "DrawInstanced")) return;
+    if (list_skips(list, "DrawInstanced", true)) return;
     if (!bx_xbox_draw_rect_list(list, vertices, instances, first_vertex, first_instance)) {
         list->DrawInstanced(vertices, instances, first_vertex, first_instance);
     }
@@ -373,7 +422,7 @@ void STDMETHODCALLTYPE bx_xbox_list_draw_indexed_instanced(void* self, UINT indi
                                                            INT base_vertex, UINT first_instance) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "DrawIndexedInstanced");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (list_skips(list, "DrawIndexedInstanced")) return;
+    if (list_skips(list, "DrawIndexedInstanced", true)) return;
     if (bx_xbox_rect_list_bound(list)) {
         BX_STUB_LOG("d3d12_xs.dll", "DrawIndexedInstanced(rectangle list)");
         return;
@@ -398,6 +447,16 @@ void STDMETHODCALLTYPE bx_xbox_list_execute_indirect(void* self, ID3D12CommandSi
 }
 
 } // extern "C"
+
+extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_create_root_signature(void* self, UINT node_mask, const void* blob, SIZE_T size,
+                                                                         REFIID riid, void** ppv) {
+    BX_D3D_TRACE("XboxDevice", "CreateRootSignature");
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    const HRESULT hr = bx_console_create_root_signature(bx_xbox_host<ID3D12Device>(self), node_mask, blob, size, riid, ppv);
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateRootSignature", hr);
+    return bx_xbox_wrap_result(hr, riid, ppv);
+}
 
 extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_signature(void* self, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                                                             ID3D12RootSignature* root, REFIID riid, void** ppv) {

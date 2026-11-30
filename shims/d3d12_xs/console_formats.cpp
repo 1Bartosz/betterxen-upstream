@@ -11,11 +11,20 @@
 #include "console_formats.h"
 
 #include "xbox_facade.h"
+#include "console_pipelines.h"
 #include "gdk_xg.h"
 
 #include <atomic>
 #include <cstdio>
 #include <vector>
+
+namespace {
+/* The format a view has: its own, or the resource's when the view names none. */
+DXGI_FORMAT view_format(ID3D12Resource* host_resource, DXGI_FORMAT format) {
+    if (format != DXGI_FORMAT_UNKNOWN || !host_resource) return format;
+    return host_resource->GetDesc().Format;
+}
+} // namespace
 
 void bx_note_console_format(DXGI_FORMAT format, const char* where) {
     static std::atomic<uint32_t> noted{0};   // one bit per console-only format
@@ -226,9 +235,10 @@ void STDMETHODCALLTYPE bx_xbox_device_create_render_target_view(void* self, ID3D
                                                                 D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     BX_D3D_TRACE("XboxDevice", "CreateRenderTargetView");
     BxHostFormat<D3D12_RENDER_TARGET_VIEW_DESC> host;
-    bx_xbox_host<ID3D12Device>(self)->CreateRenderTargetView(bx_xbox_unwrap_as<ID3D12Resource>(resource),
-                                                             host.of(desc, "CreateRenderTargetView"),
-                                                             bx_xbox_host_cpu_handle(dest));
+    ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
+    const D3D12_RENDER_TARGET_VIEW_DESC* host_desc = host.of(desc, "CreateRenderTargetView");
+    bx_xbox_host<ID3D12Device>(self)->CreateRenderTargetView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
+    bx_console_rtv_created(bx_xbox_host_cpu_handle(dest).ptr, view_format(host_resource, host_desc ? host_desc->Format : DXGI_FORMAT_UNKNOWN));
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_depth_stencil_view(void* self, ID3D12Resource* resource,
@@ -236,9 +246,10 @@ void STDMETHODCALLTYPE bx_xbox_device_create_depth_stencil_view(void* self, ID3D
                                                                 D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     BX_D3D_TRACE("XboxDevice", "CreateDepthStencilView");
     BxHostFormat<D3D12_DEPTH_STENCIL_VIEW_DESC> host;
-    bx_xbox_host<ID3D12Device>(self)->CreateDepthStencilView(bx_xbox_unwrap_as<ID3D12Resource>(resource),
-                                                             host.of(desc, "CreateDepthStencilView"),
-                                                             bx_xbox_host_cpu_handle(dest));
+    ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
+    const D3D12_DEPTH_STENCIL_VIEW_DESC* host_desc = host.of(desc, "CreateDepthStencilView");
+    bx_xbox_host<ID3D12Device>(self)->CreateDepthStencilView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
+    bx_console_dsv_created(bx_xbox_host_cpu_handle(dest).ptr, view_format(host_resource, host_desc ? host_desc->Format : DXGI_FORMAT_UNKNOWN));
 }
 
 } // extern "C"

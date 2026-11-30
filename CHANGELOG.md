@@ -31,6 +31,15 @@ remains unsupported.
 - `dxbc-accc` no longer classifies `DXIL` chunks whose bitcode payload starts with the `NOBC` header-only placeholder as executable DXIL (Track D prerequisite from ADR 0008 / `docs/roadmap.md`). `inspect_dxbc` and `bx_shader_inspect` still report the container's `dxil_chunk_size`, stage, and shader model, but leave `kind` as `Unknown` (or `AcccOnly` when paired with an `ACCC` chunk) instead of `Dxil` or `DualDxilAndAccc`, and `bx_shader_prepare_for_d3dmetal` returns `BX_SHADER_ERR_UNSUPPORTED` rather than passing a bitcode-less container through. Covered by synthetic `NOBC`, mixed-chunk, and bounds-safety unit tests in `dxbc-accc`; live CrossOver execution is unchanged.
 
 ### Added
+- **`d3d12_xs.dll`: console pipelines are translated when first drawn** (#720; opt-in with `BX_CONSOLE_SHADERS=1`).
+  - A stream pipeline the shader gate refuses as console code, when it is a plain vertex/pixel pair, is kept with its stream instead of becoming a bare null pipeline.
+  - At its first draw the pair is translated by `bx_shader_translate_pair`, the HLSL is compiled with the GDK's PC `dxcompiler.dll`, and a host pipeline is created from the title's own stream with the shaders, the input layout and the bound render-target formats substituted. One host pipeline is kept per bound format set.
+  - Compiled shaders are kept on disk (`BX_SHADER_CACHE`, default `%LOCALAPPDATA%\BetterXen\shader-cache`), named by the hash of their HLSL source, so a translator change never reuses an old result.
+  - Every root signature is widened with the register spaces translated shaders use (`CreateRootSignature` now goes through `pipelines.cpp`).
+  - A pair that cannot be translated yet is not drawn, and its reason is logged (`console_pipeline`).
+  - `bx-cli run` stages the GDK's `dxcompiler.dll` and `dxil.dll` with the other GDK libraries (ADR 0010) and passes `BX_CONSOLE_SHADERS` and `BX_SHADER_CACHE` to the guest.
+  - Test: `test_d3d12_console_pipeline_first_draw` draws a red ramp with a console pair of our own into two target formats, checks the disk cache on a second pipeline and the logged reason of an untranslatable pair (25 checks; it skips without `--gdk-libraries`).
+  - Not yet: the title's own descriptors and textures reach translated draws only in follow-up changes, so the target build still shows no picture.
 - **`bx_shader_bridge.dll`: `bx_shader_translate_pair`** (#720, contract in `abi/include/bx_shader_bridge.h`, #732). Translates a console vertex/pixel pair to HLSL with `gfx10-translate`.
   - Returns the two sources, the layout lines the host pipeline needs (`FETCH`, `ATTR`, `USE CB`, `USE TEX`) and the cache keys (64-bit FNV-1a of each input).
   - A stage the translator does not model returns `BX_SHADER_ERR_UNSUPPORTED` with a one-line reason and the keys, so a refusal can be cached.

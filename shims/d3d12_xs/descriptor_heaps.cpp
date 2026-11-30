@@ -14,6 +14,8 @@
  */
 #include "xbox_facade.h"
 
+#include "console_pipelines.h"
+
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -212,6 +214,8 @@ void STDMETHODCALLTYPE bx_xbox_list_om_set_render_targets(void* self, UINT count
     const D3D12_CPU_DESCRIPTOR_HANDLE host_dsv = dsv ? bx_xbox_host_cpu_handle(*dsv) : D3D12_CPU_DESCRIPTOR_HANDLE{};
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->OMSetRenderTargets(n, rtvs ? host_rtvs : nullptr, single_range,
                                                                        dsv ? &host_dsv : nullptr);
+    bx_console_list_targets(bx_xbox_host<ID3D12GraphicsCommandList>(self), n, rtvs ? host_rtvs : nullptr, single_range,
+                            dsv ? &host_dsv : nullptr);
 }
 
 namespace {

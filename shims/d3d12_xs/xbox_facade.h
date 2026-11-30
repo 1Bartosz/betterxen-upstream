@@ -277,6 +277,9 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_pipeline_state(void* self, const
                                                                REFIID riid, void** ppv);
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_signature(void* self, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                                                   ID3D12RootSignature* root, REFIID riid, void** ppv);
+/* pipelines.cpp: root signatures, widened for translated console shaders when those are enabled. */
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_root_signature(void* self, UINT node_mask, const void* blob, SIZE_T size,
+                                                               REFIID riid, void** ppv);
 HRESULT STDMETHODCALLTYPE bx_xbox_device_deserialize_graphics_pipeline_state_x(void* self, const void* state, REFIID riid,
                                                                                 void** ppv);
 HRESULT STDMETHODCALLTYPE bx_xbox_device_deserialize_compute_pipeline_state_x(void* self, const void* state, REFIID riid,

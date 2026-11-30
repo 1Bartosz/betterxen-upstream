@@ -56,12 +56,6 @@ static HRESULT STDMETHODCALLTYPE x_Device_13(void* self, D3D12_FEATURE a0, void 
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CheckFeatureSupport", hr);
     return hr;
 }
-static HRESULT STDMETHODCALLTYPE x_Device_16(void* self, UINT a0, const void * a1, SIZE_T a2, REFIID a3, void ** a4) {
-    BX_D3D_TRACE("XboxDevice", "CreateRootSignature");
-    HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreateRootSignature(a0, a1, a2, a3, a4);
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateRootSignature", hr);
-    return bx_xbox_wrap_result(hr, a3, a4);
-}
 static void STDMETHODCALLTYPE x_Device_22(void* self, const D3D12_SAMPLER_DESC * a0, D3D12_CPU_DESCRIPTOR_HANDLE a1) {
     BX_D3D_TRACE("XboxDevice", "CreateSampler");
     bx_xbox_host<ID3D12Device>(self)->CreateSampler(a0, bx_xbox_host_cpu_handle(a1));
@@ -416,7 +410,7 @@ const void* const kDeviceTable[] = {
     reinterpret_cast<const void*>(&x_Device_13),
     reinterpret_cast<const void*>(&bx_xbox_device_create_descriptor_heap),
     reinterpret_cast<const void*>(&bx_xbox_device_get_descriptor_handle_increment_size),
-    reinterpret_cast<const void*>(&x_Device_16),
+    reinterpret_cast<const void*>(&bx_xbox_device_create_root_signature),
     reinterpret_cast<const void*>(&bx_xbox_device_create_constant_buffer_view),
     reinterpret_cast<const void*>(&bx_xbox_device_create_shader_resource_view),
     reinterpret_cast<const void*>(&bx_xbox_device_create_unordered_access_view),
@@ -557,7 +551,7 @@ const IID kDeviceIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12Device11: 139 slots (54 forwarded, 46 shared, 39 stubs); hosted on ID3D12Device10. */
+/* ID3D12Device11: 139 slots (53 forwarded, 47 shared, 39 stubs); hosted on ID3D12Device10. */
 const IID kHostDevice = __uuidof(ID3D12Device10);
 
 static HRESULT STDMETHODCALLTYPE x_Resource_3(void* self, REFGUID a0, UINT * a1, void * a2) {

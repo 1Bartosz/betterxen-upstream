@@ -61,6 +61,7 @@ CUSTOM = {
                "CreateConstantBufferView": "bx_xbox_device_create_constant_buffer_view",
                "CopyDescriptors": "bx_xbox_device_copy_descriptors",
                "CreateCommandSignature": "bx_xbox_device_create_command_signature",
+               "CreateRootSignature": "bx_xbox_device_create_root_signature",
                "CreatePipelineState": "bx_xbox_device_create_pipeline_state",
                "DeserializeGraphicsPipelineStateX": "bx_xbox_device_deserialize_graphics_pipeline_state_x",
                "CreateDerivedGraphicsPipelineStateX": "bx_xbox_device_create_derived_graphics_pipeline_state_x",

@@ -47,10 +47,13 @@ const HOST_ENV_ALLOWLIST: &[&str] = &[
     "XPC_SERVICE_NAME",
 ];
 
-/// Opt-in `bx_runtime_veh.dll` diagnostic switches. They carry addresses and counts, never
-/// credentials, so the isolated guest environment lets them through by name; every other
-/// variable is still stripped.
+/// Opt-in shim switches: `bx_runtime_veh.dll` diagnostics, and `d3d12_xs.dll`'s translation of
+/// console pipelines (`BX_CONSOLE_SHADERS=1`, with `BX_SHADER_CACHE` naming the folder for
+/// compiled shaders, #720). They carry addresses, counts and a folder, never credentials, so the
+/// isolated guest environment lets them through by name; every other variable is still stripped.
 const DIAGNOSTIC_ENV_ALLOWLIST: &[&str] = &[
+    "BX_CONSOLE_SHADERS",
+    "BX_SHADER_CACHE",
     "BX_VEH_AV_CONTEXT",
     "BX_VEH_AV_ALL",
     "BX_VEH_WATCH",
@@ -1637,18 +1640,12 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 let out = env::temp_dir().join(format!("bx-gdk-shims-{}", std::process::id()));
                 match gdk_libs::merge_shims(&abs_shims, &libs, &out) {
                     Ok(bcpack) => {
+                        let state = |found: bool| if found { "staged" } else { "not found" };
                         diag(format_args!(
-                            "bx-cli: GDK texture libraries: XG {}, BCPack {}",
-                            if libs.xg.is_some() {
-                                "staged"
-                            } else {
-                                "not found"
-                            },
-                            if bcpack.is_some() {
-                                "staged"
-                            } else {
-                                "not found"
-                            }
+                            "bx-cli: GDK libraries: XG {}, BCPack {}, DXC {}",
+                            state(libs.xg.is_some()),
+                            state(bcpack.is_some()),
+                            state(libs.dxc.is_some())
                         ));
                         staged_bcpack = bcpack;
                         abs_shims = out.clone();

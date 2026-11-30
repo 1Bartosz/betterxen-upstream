@@ -58,9 +58,32 @@ For each such load, the compiler also reported the instruction offset and the HL
 - **Wave64** is the default. The D1 path also needs to know whether a title's DXIL assumes 64 lanes.
 - **Bounds:** out-of-range accesses through root descriptors are not discarded on the console the way bounds-checked descriptors would discard them.
 
+## Graphics stages: root data in registers (ACO path)
+
+Recorded 2026-11-30, for the translator's root-signature layout (#715). Unlike the probes above, these six were compiled with `xdxc`, whose ACO back end produces the code that ACCC containers carry, and read with the project's own disassembler (`cargo run -p gfx10-translate --example listing`). Same host and GDK as above. Each probe is a `vs_6_6` vertex shader (one is `ps_6_6`) of the project's own with an explicit `[RootSignature]`; every declared parameter is used, so none is optimised away.
+
+| Probe | Root signature | Where the shader reads each parameter |
+| --- | --- | --- |
+| g0 (VS) | `SRV(t0)` | address in `s8` (low), `s9` (high) |
+| g1 (VS) | `RootConstants(1, b0), SRV(t0)` | constant `s8`; address `s9`, `s10` |
+| g2 (VS) | `DescriptorTable(CBV(b0)), SRV(t0), RootConstants(2, b1), CBV(b2)` | table pointer `s8`; SRV address `s9`, `s10`; constants `s11`, `s12`; CBV address `s13`, `s14` |
+| g3 (PS) | the same as g2 | the same registers as g2 |
+| g4 (VS) | `SRV(t0, visibility = PIXEL), SRV(t1)` | `t1` address in `s10`, `s11` |
+| g5 (VS) | `DescriptorTable(CBV(b0)), DescriptorTable(CBV(b1)), SRV(t0)` | table pointers `s8`, `s9`; address `s10`, `s11` |
+
+**Measured:**
+- **Start and order.** Root data starts at `s8` in a vertex and in a pixel shader, in root-parameter order (g2 and g3 agree register for register).
+- **Sizes.** A descriptor-table parameter takes one SGPR, a root constant one per 32-bit value, a root SRV or CBV two (low dword first).
+- **No alignment.** A 64-bit address directly follows an odd number of one-SGPR parameters (g1: `s9`, `s10`). This answers the "SGPR alignment" question below for this path.
+- **Visibility does not renumber.** A parameter the stage cannot see still occupies its registers (g4).
+- **Table pointers are 32-bit.** The shader copies the next register away if it needs it, writes 0 to it, and loads through the pair (g2: `s_mov_b32 s9, 0`, then `s_load_dwordx4 s[0:3], s[8:9]`). For a table that is not first, it builds the pair in other registers (g5: `s2 = s9`, `s3 = 0`).
+- **Root buffers.** For a root SRV or CBV the shader builds the buffer descriptor itself: word 0 the low address, word 1 the high address OR the stride in bits 16 and up (`0x100000` for a 16-byte element), word 2 `-1`, word 3 `0x11014fac`. A structured-buffer read is `buffer_load_dwordx4 ..., idxen` with the element index; a root CBV is read with `s_buffer_load_dwordx4` at a byte offset.
+
+**Inferred:** the layout is a function of the root parameter list alone, so a translator that is given the list (type and number of 32-bit values per parameter) can tell which register holds which parameter. Not probed: root UAVs in graphics stages, more root data than fits in registers (the overflow path above), `D3D12XBOX_ROOT_SIGNATURE_FLAG_FORCE_MEMORY_BASED_ABI`, and the other graphics stages.
+
 ## Open
 
-- **Graphics stages** (vertex and pixel inputs, exports) were not probed.
+- **Graphics stages:** root data is probed above; vertex and pixel inputs and exports are not.
 - **ACCC-only output:** `xdxc` emits containers that keep DXIL and add ACCC. Which compiler or option emits ACCC-only (DXIL-stripped) containers, like those in the target workload's upscaler component (see the [roadmap](../roadmap.md) scan entry), is open.
 - **ACO agreement:** which of these NewBE facts hold for the ACO code (see "Root buffer access").
 - **SGPR alignment:** every probe placed its 64-bit root addresses after an even number of SGPRs. Whether an odd count of one-SGPR parameters before a root descriptor inserts a padding SGPR is untested.

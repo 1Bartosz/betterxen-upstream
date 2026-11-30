@@ -31,6 +31,21 @@ remains unsupported.
 - `dxbc-accc` no longer classifies `DXIL` chunks whose bitcode payload starts with the `NOBC` header-only placeholder as executable DXIL (Track D prerequisite from ADR 0008 / `docs/roadmap.md`). `inspect_dxbc` and `bx_shader_inspect` still report the container's `dxil_chunk_size`, stage, and shader model, but leave `kind` as `Unknown` (or `AcccOnly` when paired with an `ACCC` chunk) instead of `Dxil` or `DualDxilAndAccc`, and `bx_shader_prepare_for_d3dmetal` returns `BX_SHADER_ERR_UNSUPPORTED` rather than passing a bitcode-less container through. Covered by synthetic `NOBC`, mixed-chunk, and bounds-safety unit tests in `dxbc-accc`; live CrossOver execution is unchanged.
 
 ### Added
+- **`gfx10-translate`: compares, execution masks and branches** (#717). A shader with any of them is translated in structured mode.
+  - Each lane's `exec`, `vcc` and every mask kept in SGPRs is a per-lane `bool`; `scc` is a wave-uniform `bool`.
+  - Vector instructions act only where `exec` is set. Image instructions are computed for the whole quad, since their derivatives need it, and only their register writes are selected.
+  - The program is split into blocks at branch targets and after branches, and a loop dispatches on the current block. Branch conditions are uniform: `scc`, or `WaveActiveAnyTrue` of a mask.
+  - Translated:
+    - `v_cmp`/`v_cmpx` on f32, u32 and i32, including `class`;
+    - `v_cndmask`, `s_cmp`, `s_cselect`;
+    - the scalar mask operations and their `saveexec` forms;
+    - `s_wqm` (lanes of a set quad, via `QuadReadAcross*`);
+    - `s_branch` and the `s_cbranch` forms on scc, vcc and exec.
+  - The final export's `vm` bit discards lanes no longer in `exec`.
+  - The decoder now reads past an `s_endpgm` that a branch jumps over (an early exit).
+  - Tests: `divergent_if_runs_under_exec`, `cmpx_removes_lanes_before_the_final_export`, `early_exit_keeps_the_code_after_it` and `samples_run_for_the_whole_quad`, all from llvm-mc encodings.
+  - Locally, 1,535 of the target build's 4,331 shaders translate, up from 900. The 632 that use structured mode all compile with dxc (`ps_6_0`/`vs_6_0`); compiling is not running them.
+  - Blockers now: register-offset descriptor loads, `ds_swizzle_b32`, buffer stores, and vertex fetch through a constant buffer.
 - **`gfx10-translate`: `image_load` and `image_gather4_lz`** (#718). Loads at integer coordinates, mip 0, from 2D, 3D and 2D-array textures, each declared by the dimension it is read with. A texture read with two dimensions, and 16-bit addresses or data, are refused. Gathers of one component (`GatherRed` to `GatherAlpha`) on 2D textures. The test `image_loads_and_gathers` uses llvm-mc encodings. Locally 900 of the target build's 4,331 shaders translate; the shaders unblocked here next stop mostly on compares (#717).
 - **`gfx10-translate`: descriptor tables of every root parameter** (#715).
   - **Tables:** s8+k holds root parameter k's table pointer (s8 for 0, s9 for 1, ...), read zero-extended through `s_mov_b32`. Its constant buffers and textures are declared in register space 100+k, as `cb{k}_{entry}` and `tex{k}_{entry}`. The layout file gains `USE CB <k> <entry>`. Root parameter 0 keeps the prototype's names and lines.

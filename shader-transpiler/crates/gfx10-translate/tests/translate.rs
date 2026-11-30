@@ -51,12 +51,6 @@ fn refusal(stage: Stage, hex: &str) -> Option<String> {
 // Encodings from llvm-mc (gfx1030); each program ends in s_endpgm (bf810000).
 #[test]
 fn refuses_what_it_does_not_model() {
-    // v_cmp_lt_f32_e32 vcc_lo, v1, v2: no rule for compares yet.
-    assert!(
-        refusal(Stage::Pixel, "7c020501 bf810000")
-            .unwrap()
-            .starts_with("instruction 'v_cmp_lt_f32_e32")
-    );
     // v_add_nc_u32_e64 v0, v1, v2 clamp: saturating integer arithmetic is refused, not dropped
     // (float clamp and omod are translated; see vop3_float_modifiers).
     assert!(
@@ -337,4 +331,88 @@ fn image_loads_and_gathers() {
     );
     assert!(h.contains("  v11 = asuint(r.w);"), "{h}");
     assert_eq!(t.layout, "FETCH 1\nUSE TEX 1\nUSE TEX 2\n");
+}
+
+/// A pixel shader's HLSL from instruction words (no interpolated inputs).
+fn pixel_hlsl(hex: &str) -> String {
+    let insts = decode(&words(hex)).unwrap();
+    let mut t = Translator::new(Stage::Pixel);
+    t.run(&insts).unwrap();
+    gfx10_translate::translate::build_ps(&t, &[]).unwrap()
+}
+
+// Encodings from llvm-mc (gfx1030). Expected lines follow the ISA's definitions, not the
+// translator: a compare writes the condition for active lanes only; s_and_saveexec saves exec and
+// ANDs it with the source; s_cbranch_execz jumps when no lane is active; the export's vm bit
+// marks the lanes that survive.
+#[test]
+fn divergent_if_runs_under_exec() {
+    // v_cmp_lt_f32_e32 vcc_lo, v0, v1        (word 0)
+    // s_and_saveexec_b32 s0, vcc_lo          (1)
+    // s_cbranch_execz 1                      (2: to word 4)
+    // v_mov_b32_e32 v2, 1.0                  (3)
+    // s_or_b32 exec_lo, exec_lo, s0          (4)
+    // exp mrt0 v2, v2, v2, v2 done vm        (5-6)
+    // s_endpgm                               (7)
+    let ps = pixel_hlsl("7c020300 be803c6a bf880001 7e0402f2 887e007e f800180f 02020202 bf810000");
+    let has = |line: &str| assert!(ps.contains(line), "missing `{line}` in\n{ps}");
+    has("vcc = exec && (");
+    has("bool old_exec = exec;");
+    has("exec = exec && vcc;");
+    has("m0 = old_exec;");
+    has("blk = (!WaveActiveAnyTrue(exec)) ? 4u : 3u;");
+    // The move runs only for active lanes; restoring exec reads the saved mask.
+    has("if (exec) {");
+    has("exec = exec || m0;");
+    has("if (!exec) discard;");
+    has("return float4(exp_mrt0.x, exp_mrt0.y, exp_mrt0.z, exp_mrt0.w);");
+}
+
+#[test]
+fn cmpx_removes_lanes_before_the_final_export() {
+    // v_cmpx_gt_f32_e32 0.5, v0 ; exp mrt0 v0, v0, v0, v0 done vm ; s_endpgm
+    let ps = pixel_hlsl("7c2800f0 f800180f 00000000 bf810000");
+    assert!(
+        ps.contains("exec = exec && (asfloat(asuint(0.5f)) > asfloat(v0));"),
+        "{ps}"
+    );
+    assert!(ps.contains("if (!exec) discard;"), "{ps}");
+}
+
+#[test]
+fn early_exit_keeps_the_code_after_it() {
+    // s_cmp_eq_u32 s0, 0                     (word 0)
+    // s_cbranch_scc1 3                       (1: to word 5)
+    // exp mrt0 v0, v0, v0, v0 done vm        (2-3)
+    // s_endpgm                               (4)
+    // v_mov_b32_e32 v0, 0                    (5)
+    // exp mrt0 v0, v0, v0, v0 done vm        (6-7)
+    // s_endpgm                               (8)
+    let hex = "bf068000 bf850003 f800180f 00000000 bf810000 7e000280 f800180f 00000000 bf810000";
+    assert_eq!(decode(&words(hex)).unwrap().len(), 7);
+    let ps = pixel_hlsl(hex);
+    assert!(ps.contains("scc = s0 == 0u;"), "{ps}");
+    assert!(ps.contains("blk = (scc) ? 5u : 2u;"), "{ps}");
+    // Both exits export to the same variable, so the one that ran is returned.
+    assert_eq!(
+        ps.matches("exp_mrt0 = float4(asfloat(v0)").count(),
+        2,
+        "{ps}"
+    );
+    // Each s_endpgm ends the loop, as does the fallback for an unknown block.
+    assert_eq!(ps.matches("blk = 0xffffffffu;").count(), 3, "{ps}");
+}
+
+#[test]
+fn samples_run_for_the_whole_quad() {
+    // s_load_dwordx8 s[20:27], s[8:9], 0x20 ; v_cmpx_lt_f32_e32 0, v4 ;
+    // image_sample v[0:3], v[4:5], s[20:27], s[36:39] dmask:0xf dim:2D ;
+    // exp mrt0 v0, v1, v2, v3 done vm ; s_endpgm
+    // A sample's derivatives come from its quad, whatever exec holds, so it is not placed under
+    // control flow that depends on exec; only the register writes are.
+    let ps = pixel_hlsl("f40c0504 fa000020 7c220880 f0800f08 01250004 f800180f 03020100 bf810000");
+    assert!(ps.contains("v0 = exec ? (asuint(r.x)) : v0;"), "{ps}");
+    assert!(ps.contains("v3 = exec ? (asuint(r.w)) : v3;"), "{ps}");
+    let sample = ps.find(".Sample(").expect("a sample");
+    assert!(!ps[..sample].contains("if (exec)"), "{ps}");
 }

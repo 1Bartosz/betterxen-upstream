@@ -644,3 +644,109 @@ fn root_buffer_byte_offsets_and_the_vertex_index() {
     assert!(h.contains("rootbuf0.Load((v1 + 8u + 4u) + 8u)"), "{h}");
     assert_eq!(t.layout, "USE ROOT 0\n");
 }
+
+/// image_sample_l, image_sample_b, and image_sample_o on 1D and 1D_ARRAY textures (#718).
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn image_sample_forms_and_dimensions() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let ps = decode(&words(
+        "f40c0504 fa000020 f40c0704 fa000040 7e0602ff 00000201 f0900100 01250004 f0940120 01270104 f0c00100 01250203 f800080f 00020100 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    assert!(
+        h.contains("Texture1D<float4> tex1 : register(t1, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("Texture1DArray<float4> tex2 : register(t2, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("tex1.SampleLevel(smp0, asfloat(v4), asfloat(v5))"),
+        "{h}"
+    );
+    assert!(
+        h.contains("tex2.SampleBias(smp0, float2(asfloat(v5), asfloat(v6)), asfloat(v4))"),
+        "{h}"
+    );
+    assert!(h.contains("tex1.Sample(smp0, asfloat(v4), 1)"), "{h}");
+}
+
+/// image_sample_c_lz, image_sample_d, image_load_mip, and image_gather4_c_o (#718).
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn image_sample_cmp_grad_and_gather() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let ps = decode(&words(
+        "f40c0504 fa000020 f40c0704 fa000040 7e0402ff 00000102 f0bc0108 01250004 f0880108 01250104 f0040108 00050a04 f1600128 01270c02 f800080f 0c0a0100 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    assert!(
+        h.contains("Texture2D<float4> tex1 : register(t1, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("Texture2DArray<float4> tex2 : register(t2, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("SamplerComparisonState smpc0 : register(s1, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("tex1.SampleCmpLevelZero(smpc0, float2(asfloat(v5), asfloat(v6)), asfloat(v4))"),
+        "{h}"
+    );
+    assert!(
+        h.contains("tex1.SampleGrad(smp0, float2(asfloat(v8), asfloat(v9)), float2(asfloat(v4), asfloat(v5)), float2(asfloat(v6), asfloat(v7)))"),
+        "{h}"
+    );
+    assert!(
+        h.contains("tex1.Load(int3(asint(v4), asint(v5), asint(v6)))"),
+        "{h}"
+    );
+    assert!(
+        h.contains("tex2.GatherCmpRed(smpc0, float3(asfloat(v4), asfloat(v5), asfloat(v6)), asfloat(v3), int2(2, 1))"),
+        "{h}"
+    );
+}
+
+/// Typed buffer loads (buffer_load_format_*) and off-address buffer loads (#718).
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn typed_and_off_buffer_loads() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let ps = decode(&words(
+        "f4080404 fa000020 e0000010 80040000 e0300008 80040100 e0042000 80040204 f800080f 03020100 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    assert!(h.contains("t0_0 = cb1[1].x;"), "{h}");
+    assert!(h.contains("t1_0 = cb1_word(((8u) >> 2));"), "{h}");
+    assert!(h.contains("t2_0 = cb1[v4].x;"), "{h}");
+    assert!(h.contains("t2_1 = cb1[v4].y;"), "{h}");
+}
+
+/// 16-bit interpolation (v_interp_p1ll_f16, v_interp_p1lv_f16, v_interp_p2_f16) (#718).
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn f16_interpolation() {
+    let vs = decode(&words(
+        "7e080280 f80000cf 04040404 f8000e0f 00000504 bf810000",
+    ))
+    .unwrap();
+    let ps = decode(&words(
+        "d7420002 02020000 d75a0002 040a0200 d7430003 040a0100 d75a8003 040e0300 f8000c03 00000002 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    assert!(h.contains("v2 = f32tof16(attr0.x);"), "{h}");
+    assert!(h.contains("v3 = f32tof16(saturate(attr0.y));"), "{h}");
+}

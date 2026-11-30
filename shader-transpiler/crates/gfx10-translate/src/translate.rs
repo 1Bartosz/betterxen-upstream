@@ -152,7 +152,10 @@ pub fn dxgi(format: &str) -> u32 {
         "R8G8B8A8_UNORM" => 28,
         "R16G16_FLOAT" => 34,
         "R16G16B16A16_FLOAT" => 10,
+        "R32_FLOAT" => 41,
         "R32G32_FLOAT" => 16,
+        "R32G32B32_FLOAT" => 6,
+        "R32G32B32A32_FLOAT" => 2,
         _ => 0,
     }
 }
@@ -436,6 +439,9 @@ pub struct Translator {
     /// Exports assigned inside blocks, declared before the block loop.
     hoisted: Vec<String>,
     uses_class: bool,
+    uses_cmp_sampler: bool,
+    /// Constant values last moved into VGPRs (`v_mov_b32 vN, imm`) in the current block.
+    vconst: HashMap<u16, u32>,
     /// The root signature's layout, when the caller gave one.
     root: Option<RootLayout>,
     /// Root CBV, SRV and UAV parameters the shader reads as buffers.
@@ -471,6 +477,8 @@ impl Translator {
             mask_decls: BTreeSet::new(),
             hoisted: Vec::new(),
             uses_class: false,
+            uses_cmp_sampler: false,
+            vconst: HashMap::new(),
             root: None,
             root_buffers: BTreeSet::new(),
             root_constants: BTreeSet::new(),
@@ -559,12 +567,17 @@ impl Translator {
                 Ok(format!("s{n}"))
             }
             Operand::Vgpr { n, count: 1 } => {
-                self.used_v.insert(n);
-                self.written_v.insert(n);
+                self.write_v(n);
                 Ok(format!("v{n}"))
             }
             _ => refuse(format!("destination {op}")),
         }
+    }
+
+    fn write_v(&mut self, n: u16) {
+        self.used_v.insert(n);
+        self.written_v.insert(n);
+        self.vconst.remove(&n);
     }
 
     /// A translator that knows the pipeline's root signature layout.
@@ -746,6 +759,7 @@ impl Translator {
         for (k, inst) in insts.iter().enumerate() {
             let next = insts.get(k + 1).map(|i| i.at);
             if starts.contains(&inst.at) {
+                self.vconst.clear();
                 if open {
                     self.lines.push(format!("    blk = {}u;", inst.at));
                     let lines = std::mem::take(&mut self.lines);
@@ -844,9 +858,10 @@ impl Translator {
             // means saturating integer arithmetic and abs has no meaning: those, and op_sel
             // (16-bit halves), are refused.
             let float_op = inst.name.contains("_f32");
-            let result_mods =
-                inst.format == Format::Vop3 && (inst.mods.clamp || inst.mods.omod != 0);
-            if inst.format == Format::Vop3 {
+            let result_mods = inst.format == Format::Vop3
+                && inst.name != "v_interp_p2_f16"
+                && (inst.mods.clamp || inst.mods.omod != 0);
+            if inst.format == Format::Vop3 && inst.name != "v_interp_p2_f16" {
                 let m = &inst.mods;
                 if m.op_sel != 0 || (!float_op && (m.clamp || m.omod != 0 || m.abs != 0)) {
                     return refuse(format!("modifier in '{inst}'"));
@@ -1331,14 +1346,16 @@ impl Translator {
 
     fn fetch(&mut self, inst: &Inst, format: &'static str, float: bool) -> Result<(), Unsupported> {
         let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
+        let scalar_expr = match inst.ops.get(3) {
+            None | Some(Operand::Int(0)) => None,
+            Some(op) => Some(self.src(&op.clone(), false, false)?),
+        };
         if let Some((param, kind, stride)) = self.root_buffer(rsrc) {
             // A load from a root buffer. `idxen`: element `index` of `stride` bytes; `offen`: a
-            // byte offset in a register. The scalar offset operand and the instruction's
-            // immediate offset are added to either.
-            let scalar = match inst.ops.get(3) {
-                None | Some(Operand::Int(0)) => String::new(),
-                Some(op) => format!(" + {}", self.src(&op.clone(), false, false)?),
-            };
+            // byte offset in a register; `off`: neither (scalar/immediate offset only).
+            let scalar = scalar_expr
+                .as_ref()
+                .map_or_else(String::new, |s| format!(" + {s}"));
             let at = match (inst.mods.idxen, inst.mods.offen, &inst.ops[1]) {
                 (true, false, Operand::Vgpr { count: 1, .. }) => {
                     if stride == 0 {
@@ -1353,6 +1370,20 @@ impl Translator {
                     let off = self.src(&inst.ops[1].clone(), false, false)?;
                     format!("{off}{scalar} + {}u", inst.mods.offset)
                 }
+                (true, true, Operand::Vgpr { n, count: 2 }) => {
+                    if stride == 0 {
+                        return refuse(format!(
+                            "'{inst}': the stride of root parameter {param}'s buffer is not known"
+                        ));
+                    }
+                    let idx = self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?;
+                    let off = self.src(&Operand::Vgpr { n: n + 1, count: 1 }, false, false)?;
+                    format!("{idx} * {stride}u + {off}{scalar} + {}u", inst.mods.offset)
+                }
+                (false, false, Operand::Off) => match scalar_expr {
+                    Some(s) => format!("{s} + {}u", inst.mods.offset),
+                    None => format!("{}u", inst.mods.offset),
+                },
                 _ => return refuse(format!("'{inst}'")),
             };
             let (d, count) = inst.ops[0]
@@ -1374,26 +1405,59 @@ impl Translator {
             self.ntmp += 1;
             return Ok(());
         }
-        if !inst.mods.idxen || inst.mods.offen {
-            return refuse(format!("'{inst}'"));
-        }
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
-        if let Some(Prov::ConstantBuffer(table, cb)) = self.sprov.get(&rsrc).cloned()
-            && inst.mods.offset == 0
-        {
-            // An indexed load from a buffer bound through a root table: element i is 16 bytes.
+        if let Some(Prov::ConstantBuffer(table, cb)) = self.sprov.get(&rsrc).cloned() {
+            // A load from a buffer bound through a root table: element i is 16 bytes.
             self.cbs.insert((table, cb));
             let cb = res_suffix(table, cb);
-            let idx = self.src(&inst.ops[1].clone(), false, false)?;
             let t = self.ntmp;
-            for i in 0..usize::from(count) {
-                self.emit(format!(
-                    "t{t}_{i} = cb{cb}[{idx}].{};",
-                    ["x", "y", "z", "w"][i]
-                ));
+            match (inst.mods.idxen, inst.mods.offen, &inst.ops[1]) {
+                (true, false, Operand::Vgpr { count: 1, .. })
+                    if inst.mods.offset == 0 && scalar_expr.is_none() =>
+                {
+                    let idx = self.src(&inst.ops[1].clone(), false, false)?;
+                    for i in 0..usize::from(count) {
+                        self.emit(format!(
+                            "t{t}_{i} = cb{cb}[{idx}].{};",
+                            ["x", "y", "z", "w"][i]
+                        ));
+                    }
+                }
+                (false, false, Operand::Off)
+                    if inst.mods.offset % 16 == 0 && scalar_expr.is_none() =>
+                {
+                    let idx = inst.mods.offset / 16;
+                    for i in 0..usize::from(count) {
+                        self.emit(format!(
+                            "t{t}_{i} = cb{cb}[{idx}].{};",
+                            ["x", "y", "z", "w"][i]
+                        ));
+                    }
+                }
+                (false, false, Operand::Off) | (false, true, Operand::Vgpr { count: 1, .. }) => {
+                    let mut terms = Vec::new();
+                    if inst.mods.offen {
+                        terms.push(self.src(&inst.ops[1].clone(), false, false)?);
+                    }
+                    if let Some(s) = scalar_expr {
+                        terms.push(s);
+                    }
+                    if inst.mods.offset != 0 || terms.is_empty() {
+                        terms.push(format!("{}u", inst.mods.offset));
+                    }
+                    let byte_off = terms.join(" + ");
+                    for i in 0..usize::from(count) {
+                        let word = if i == 0 {
+                            format!("(({byte_off}) >> 2)")
+                        } else {
+                            format!("((({byte_off}) >> 2) + {i}u)")
+                        };
+                        self.emit(format!("t{t}_{i} = cb{cb}_word({word});"));
+                    }
+                }
+                _ => return refuse(format!("'{inst}'")),
             }
             for i in 0..usize::from(count) {
                 let dst = self.dst(&Operand::Vgpr {
@@ -1405,6 +1469,9 @@ impl Translator {
             self.tmps.push((t, usize::from(count)));
             self.ntmp += 1;
             return Ok(());
+        }
+        if inst.mods.offen || scalar_expr.is_some() {
+            return refuse(format!("'{inst}'"));
         }
         let slot = match self.sprov.get(&rsrc) {
             Some(Prov::VertexBuffer(slot)) => *slot,
@@ -1427,7 +1494,7 @@ impl Translator {
                 "v{reg} = {};",
                 if float { format!("asuint({src})") } else { src }
             ));
-            self.used_v.insert(reg);
+            self.write_v(reg);
         }
         Ok(())
     }
@@ -1632,7 +1699,14 @@ impl Translator {
             "buffer_load_dwordx2" => self.fetch(inst, "R32G32_UINT", false)?,
             "buffer_load_dwordx3" => self.fetch(inst, "R32G32B32_UINT", false)?,
             "buffer_load_dwordx4" => self.fetch(inst, "R32G32B32A32_UINT", false)?,
-            "tbuffer_load_format_xyzw" => {
+            "buffer_load_format_x" => self.fetch(inst, "R32_FLOAT", true)?,
+            "buffer_load_format_xy" => self.fetch(inst, "R32G32_FLOAT", true)?,
+            "buffer_load_format_xyz" => self.fetch(inst, "R32G32B32_FLOAT", true)?,
+            "buffer_load_format_xyzw" => self.fetch(inst, "R32G32B32A32_FLOAT", true)?,
+            "tbuffer_load_format_x"
+            | "tbuffer_load_format_xy"
+            | "tbuffer_load_format_xyz"
+            | "tbuffer_load_format_xyzw" => {
                 let buf = BUF_FORMATS
                     .iter()
                     .find(|(v, _)| *v == u16::from(inst.mods.buf_format))
@@ -1698,7 +1772,29 @@ impl Translator {
                     ["x", "y", "z", "w"][usize::from(chan)]
                 ));
             }
-            "v_interp_p1_f32_e32" => {}
+            "v_interp_p1_f32_e32" | "v_interp_p1ll_f16" | "v_interp_p1lv_f16" => {}
+            "v_interp_p2_f16" => {
+                if inst.mods.abs != 0
+                    || inst.mods.neg != 0
+                    || inst.mods.omod != 0
+                    || inst.mods.op_sel != 0
+                {
+                    return refuse(format!("'{inst}'"));
+                }
+                let Operand::Attr { n, chan } = ops[2] else {
+                    return refuse(format!("'{inst}'"));
+                };
+                self.attrs.insert(u32::from(n));
+                let c = if inst.mods.high { chan | 1 } else { chan };
+                let comp = ["x", "y", "z", "w"][usize::from(c)];
+                let val = if inst.mods.clamp {
+                    format!("saturate(attr{n}.{comp})")
+                } else {
+                    format!("attr{n}.{comp}")
+                };
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = f32tof16({val});"));
+            }
             // The value of the first active lane, as a scalar.
             "v_readfirstlane_b32" => {
                 let a = self.source(inst, 0, false)?;
@@ -1732,10 +1828,24 @@ impl Translator {
                 let c = self.source(inst, 2, true)?;
                 self.emit(format!("{d} = asuint(mad({a}, {b}, {c}));"));
             }
-            "v_mov_b32_e32" => {
+            "v_mov_b32_e32" | "v_mov_b32_e64" => {
                 let d = self.dst(&ops[0])?;
                 let a = self.source(inst, 0, false)?;
                 self.emit(format!("{d} = {a};"));
+                if let Operand::Vgpr { n, count: 1 } = ops[0] {
+                    match ops[1] {
+                        Operand::Int(v) => {
+                            self.vconst.insert(n, v as u32);
+                        }
+                        Operand::Imm(v) => {
+                            self.vconst.insert(n, v as u32);
+                        }
+                        Operand::Literal(v) => {
+                            self.vconst.insert(n, v);
+                        }
+                        _ => {}
+                    }
+                }
             }
             "v_add_nc_u32_e32" => {
                 // Without a root layout, a VS is taken to use it only to adjust the vertex index
@@ -1753,9 +1863,9 @@ impl Translator {
             "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 self.fma_mix(inst, name == "v_fma_mixhi_f16")?
             }
-            "image_sample" | "image_sample_lz" => self.image_sample(inst)?,
-            "image_load" => self.image_load(inst)?,
-            "image_gather4_lz" => self.image_gather(inst)?,
+            _ if name.starts_with("image_sample") => self.image_sample(inst)?,
+            "image_load" | "image_load_mip" => self.image_load(inst)?,
+            _ if name.starts_with("image_gather4") => self.image_gather(inst)?,
             "exp" => self.export(inst)?,
             _ => return refuse(format!("instruction '{inst}'")),
         }
@@ -1790,9 +1900,48 @@ impl Translator {
         Ok(())
     }
 
-    /// image_sample and image_sample_lz on 2D and 3D textures (MIMG `dim` 1 and 2), with the
-    /// fixed sampler `smp0`. The address registers hold the normalized coordinates: s, t for 2D;
-    /// s, t, r for 3D. Other dimensions, 16-bit addresses and data are refused.
+    fn float_vec(&mut self, start: u16, len: u16) -> String {
+        for r in start..start + len {
+            self.used_v.insert(r);
+        }
+        match len {
+            1 => format!("asfloat(v{start})"),
+            2 => format!("float2(asfloat(v{start}), asfloat(v{}))", start + 1),
+            3 => format!(
+                "float3(asfloat(v{start}), asfloat(v{}), asfloat(v{}))",
+                start + 1,
+                start + 2
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    fn image_offset(&self, inst: &Inst, reg: u16, dim: u8) -> Result<String, Unsupported> {
+        let Some(&imm) = self.vconst.get(&reg) else {
+            return refuse(format!("non-constant offset in '{inst}'"));
+        };
+        let sext6 = |shift: u32| -> i32 { ((((imm >> shift) & 0x3f) as i32) << 26) >> 26 };
+        let ox = sext6(0);
+        let oy = sext6(8);
+        let oz = sext6(16);
+        Ok(match dim {
+            0 | 4 => format!("{ox}"),
+            1 | 5 => format!("int2({ox}, {oy})"),
+            2 => format!("int3({ox}, {oy}, {oz})"),
+            _ => return refuse(format!("'{inst}'")),
+        })
+    }
+
+    fn image_zero_offset(dim: u8) -> &'static str {
+        match dim {
+            0 | 4 => "0",
+            2 => "int3(0, 0, 0)",
+            _ => "int2(0, 0)",
+        }
+    }
+
+    /// image_sample* on 1D, 2D, 3D, 1D-array and 2D-array textures (MIMG `dim` 0, 1, 2, 4, 5), with
+    /// the fixed sampler `smp0` (or `smpc0` for `_c` comparison forms).
     fn image_sample(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         let (d, count) = inst.ops[0]
             .vgpr()
@@ -1807,28 +1956,152 @@ impl Translator {
         if comps.is_empty() || comps.len() != usize::from(count) {
             return refuse(format!("dmask and destination size differ: '{inst}'"));
         }
-        let tex = self.image_texture(inst, &[1, 2])?;
-        let coords = if inst.mods.dim == 1 {
-            self.used_v.extend([c, c + 1]);
-            format!("float2(asfloat(v{c}), asfloat(v{}))", c + 1)
+        let tex = self.image_texture(inst, &[0, 1, 2, 4, 5])?;
+        let parts: Vec<&str> = inst
+            .name
+            .trim_start_matches("image_sample")
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.contains(&"g16") {
+            return refuse(format!("'{inst}'"));
+        }
+        let has_o = parts.contains(&"o");
+        let has_b = parts.contains(&"b");
+        let has_c = parts.contains(&"c");
+        let has_d = parts.contains(&"d") || parts.contains(&"cd");
+        let has_l = parts.contains(&"l");
+        let has_lz = parts.contains(&"lz");
+        let has_cl = parts.contains(&"cl");
+
+        let mut idx = c;
+        let offset = if has_o {
+            let o = self.image_offset(inst, idx, inst.mods.dim)?;
+            idx += 1;
+            Some(o)
         } else {
-            self.used_v.extend([c, c + 1, c + 2]);
-            format!(
-                "float3(asfloat(v{c}), asfloat(v{}), asfloat(v{}))",
-                c + 1,
-                c + 2
-            )
+            None
         };
-        let call = if inst.name == "image_sample_lz" {
-            format!("SampleLevel(smp0, {coords}, 0)")
+        let bias = if has_b {
+            let b = self.float_vec(idx, 1);
+            idx += 1;
+            Some(b)
         } else {
-            format!("Sample(smp0, {coords})")
+            None
         };
-        self.emit(format!("{{ float4 r = tex{tex}.{call};"));
+        let cmp = if has_c {
+            let z = self.float_vec(idx, 1);
+            idx += 1;
+            Some(z)
+        } else {
+            None
+        };
+        let grads = if has_d {
+            let grad_axes: u16 = match inst.mods.dim {
+                0 | 4 => 1,
+                2 => 3,
+                _ => 2,
+            };
+            let ddx = self.float_vec(idx, grad_axes);
+            let ddy = self.float_vec(idx + grad_axes, grad_axes);
+            idx += 2 * grad_axes;
+            Some((ddx, ddy))
+        } else {
+            None
+        };
+        let coord_regs: u16 = match inst.mods.dim {
+            0 => 1,
+            1 | 4 => 2,
+            _ => 3,
+        };
+        let coords = self.float_vec(idx, coord_regs);
+        idx += coord_regs;
+        let lod = if has_l {
+            let l = self.float_vec(idx, 1);
+            idx += 1;
+            Some(l)
+        } else {
+            None
+        };
+        let clamp = if has_cl {
+            let cl = self.float_vec(idx, 1);
+            Some(cl)
+        } else {
+            None
+        };
+
+        let tail = |args: &mut Vec<String>| {
+            if let Some(ref o) = offset {
+                args.push(o.clone());
+            } else if clamp.is_some() {
+                args.push(Self::image_zero_offset(inst.mods.dim).to_string());
+            }
+            if let Some(ref cl) = clamp {
+                args.push(cl.clone());
+            }
+        };
+
+        let call = if let Some(cmp_val) = cmp {
+            if has_b || has_l || has_d || (has_lz && has_cl) {
+                return refuse(format!("'{inst}'"));
+            }
+            self.uses_cmp_sampler = true;
+            let mut args = vec!["smpc0".to_string(), coords, cmp_val];
+            if has_lz {
+                if let Some(ref o) = offset {
+                    args.push(o.clone());
+                }
+                format!("SampleCmpLevelZero({})", args.join(", "))
+            } else {
+                tail(&mut args);
+                format!("SampleCmp({})", args.join(", "))
+            }
+        } else if has_lz {
+            if has_b || has_l || has_d || has_cl {
+                return refuse(format!("'{inst}'"));
+            }
+            let mut args = vec!["smp0".to_string(), coords, "0".to_string()];
+            if let Some(ref o) = offset {
+                args.push(o.clone());
+            }
+            format!("SampleLevel({})", args.join(", "))
+        } else if let Some(lod_val) = lod {
+            if has_b || has_d || has_cl {
+                return refuse(format!("'{inst}'"));
+            }
+            let mut args = vec!["smp0".to_string(), coords, lod_val];
+            if let Some(ref o) = offset {
+                args.push(o.clone());
+            }
+            format!("SampleLevel({})", args.join(", "))
+        } else if let Some(bias_val) = bias {
+            if has_d {
+                return refuse(format!("'{inst}'"));
+            }
+            let mut args = vec!["smp0".to_string(), coords, bias_val];
+            tail(&mut args);
+            format!("SampleBias({})", args.join(", "))
+        } else if let Some((ddx, ddy)) = grads {
+            let mut args = vec!["smp0".to_string(), coords, ddx, ddy];
+            tail(&mut args);
+            format!("SampleGrad({})", args.join(", "))
+        } else {
+            let mut args = vec!["smp0".to_string(), coords];
+            tail(&mut args);
+            format!("Sample({})", args.join(", "))
+        };
+
+        if has_c {
+            self.emit(format!(
+                "{{ float4 r = float4(tex{tex}.{call}, 0.0f, 0.0f, 0.0f);"
+            ));
+        } else {
+            self.emit(format!("{{ float4 r = tex{tex}.{call};"));
+        }
         for (i, comp) in comps.iter().enumerate() {
             let reg = d + i as u16;
             self.emit(format!("  v{reg} = asuint(r.{comp});"));
-            self.used_v.insert(reg);
+            self.write_v(reg);
         }
         self.emit("}");
         Ok(())
@@ -1852,10 +2125,10 @@ impl Translator {
         Ok(res_suffix(tex.0, tex.1))
     }
 
-    /// image_load: texels at integer coordinates, mip 0 (`Load`). 2D: x, y; 3D: x, y, z; 2D array:
-    /// x, y, slice.
+    /// image_load and image_load_mip: texels at integer coordinates (`Load`).
+    /// 1D: x; 2D / 1D array: x, y; 3D / 2D array: x, y, z/slice.
     fn image_load(&mut self, inst: &Inst) -> Result<(), Unsupported> {
-        let tex = self.image_texture(inst, &[1, 2, 5])?;
+        let tex = self.image_texture(inst, &[0, 1, 2, 4, 5])?;
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
@@ -1869,52 +2142,111 @@ impl Translator {
         if comps.is_empty() || comps.len() != usize::from(count) {
             return refuse(format!("dmask and destination size differ: '{inst}'"));
         }
-        let coords = if inst.mods.dim == 1 {
-            self.used_v.extend([c, c + 1]);
-            format!("int3(asint(v{c}), asint(v{}), 0)", c + 1)
+        let n_coords: u16 = match inst.mods.dim {
+            0 => 1,
+            1 | 4 => 2,
+            _ => 3,
+        };
+        for r in c..c + n_coords {
+            self.used_v.insert(r);
+        }
+        let mip = if inst.name == "image_load_mip" {
+            self.used_v.insert(c + n_coords);
+            format!("asint(v{})", c + n_coords)
         } else {
-            self.used_v.extend([c, c + 1, c + 2]);
-            format!("int4(asint(v{c}), asint(v{}), asint(v{}), 0)", c + 1, c + 2)
+            "0".to_string()
+        };
+        let coords = match inst.mods.dim {
+            0 => format!("int2(asint(v{c}), {mip})"),
+            1 | 4 => format!("int3(asint(v{c}), asint(v{}), {mip})", c + 1),
+            _ => format!(
+                "int4(asint(v{c}), asint(v{}), asint(v{}), {mip})",
+                c + 1,
+                c + 2
+            ),
         };
         self.emit(format!("{{ float4 r = tex{tex}.Load({coords});"));
         for (i, comp) in comps.iter().enumerate() {
             let reg = d + i as u16;
             self.emit(format!("  v{reg} = asuint(r.{comp});"));
-            self.used_v.insert(reg);
+            self.write_v(reg);
         }
         self.emit("}");
         Ok(())
     }
 
-    /// image_gather4_lz on a 2D texture: the four texels around the coordinates, one component
-    /// (the single dmask bit) each, at mip 0, in Direct3D's Gather order.
+    /// image_gather4* on 2D and 2D-array textures: the four texels around the coordinates, one
+    /// component (the single dmask bit) each, in Direct3D's Gather order.
     fn image_gather(&mut self, inst: &Inst) -> Result<(), Unsupported> {
-        let tex = self.image_texture(inst, &[1])?;
+        let tex = self.image_texture(inst, &[1, 5])?;
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
         let (c, _) = inst.ops[1]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        let call = match inst.mods.dmask {
-            1 => "GatherRed",
-            2 => "GatherGreen",
-            4 => "GatherBlue",
-            8 => "GatherAlpha",
+        let parts: Vec<&str> = inst
+            .name
+            .trim_start_matches("image_gather4")
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if inst.name == "image_gather4h"
+            || parts.contains(&"b")
+            || parts.contains(&"l")
+            || parts.contains(&"cl")
+        {
+            return refuse(format!("'{inst}'"));
+        }
+        let has_o = parts.contains(&"o");
+        let has_c = parts.contains(&"c");
+        let comp = match inst.mods.dmask {
+            1 => "Red",
+            2 => "Green",
+            4 => "Blue",
+            8 => "Alpha",
             _ => return refuse(format!("'{inst}'")),
         };
         if count != 4 {
             return refuse(format!("'{inst}'"));
         }
-        self.used_v.extend([c, c + 1]);
-        self.emit(format!(
-            "{{ float4 r = tex{tex}.{call}(smp0, float2(asfloat(v{c}), asfloat(v{})));",
-            c + 1
-        ));
+        let mut idx = c;
+        let offset = if has_o {
+            let o = self.image_offset(inst, idx, inst.mods.dim)?;
+            idx += 1;
+            Some(o)
+        } else {
+            None
+        };
+        let cmp = if has_c {
+            let z = self.float_vec(idx, 1);
+            idx += 1;
+            Some(z)
+        } else {
+            None
+        };
+        let coord_regs = if inst.mods.dim == 5 { 3 } else { 2 };
+        let coords = self.float_vec(idx, coord_regs);
+
+        let call = if let Some(cmp_val) = cmp {
+            self.uses_cmp_sampler = true;
+            let mut args = vec!["smpc0".to_string(), coords, cmp_val];
+            if let Some(o) = offset {
+                args.push(o);
+            }
+            format!("GatherCmp{comp}({})", args.join(", "))
+        } else {
+            let mut args = vec!["smp0".to_string(), coords];
+            if let Some(o) = offset {
+                args.push(o);
+            }
+            format!("Gather{comp}({})", args.join(", "))
+        };
+        self.emit(format!("{{ float4 r = tex{tex}.{call};"));
         for (i, comp) in ["x", "y", "z", "w"].iter().enumerate() {
             let reg = d + i as u16;
             self.emit(format!("  v{reg} = asuint(r.{comp});"));
-            self.used_v.insert(reg);
+            self.write_v(reg);
         }
         self.emit("}");
         Ok(())
@@ -2059,7 +2391,9 @@ impl Translator {
             let n = res_suffix(table, entry);
             let space = 100 + table;
             let kind = match self.texture_dims.get(&(table, entry)) {
+                Some(0) => "Texture1D",
                 Some(2) => "Texture3D",
+                Some(4) => "Texture1DArray",
                 Some(5) => "Texture2DArray",
                 _ => "Texture2D",
             };
@@ -2080,6 +2414,9 @@ uint f = u & 0x7fffffu; uint c = e == 0xffu ? (f != 0u ? ((f & 0x400000u) != 0u 
         }
         if !self.textures.is_empty() {
             out.push("SamplerState smp0 : register(s0, space100);".into());
+        }
+        if self.uses_cmp_sampler {
+            out.push("SamplerComparisonState smpc0 : register(s1, space100);".into());
         }
         out
     }

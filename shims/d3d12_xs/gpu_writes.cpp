@@ -9,6 +9,8 @@
  */
 #include "xbox_facade.h"
 
+#include "console_pipelines.h"
+
 #include <atomic>
 #include <cstdio>
 #include <mutex>
@@ -156,6 +158,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     }
     bx_xbox_sync_mapped_buffers();
     bx_xbox_refresh_bound_memory(host.data(), count);
+    bx_console_submit(host.data(), count);
     for (const Write& w : pending) {
         if (w.wait) apply_wait(queue, w);
     }

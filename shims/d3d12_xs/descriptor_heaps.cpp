@@ -79,6 +79,12 @@ void log_untranslated(const char* what, uint64_t value) {
 
 } // namespace
 
+bool bx_xbox_title_descriptors(uint64_t address, UINT count) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    const Heap* h = find_locked(static_cast<uintptr_t>(address));
+    return h && h->xbox_size == 32 && address + 32ull * count <= h->base + static_cast<uint64_t>(h->count) * h->xbox_size;
+}
+
 UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type) {
     switch (type) {
     case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: return 32;
@@ -189,6 +195,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_constant_buffer_view(void* self, co
         host_desc.BufferLocation = bx_xbox_host_gpu_va(desc->BufferLocation);
     }
     bx_xbox_host<ID3D12Device>(self)->CreateConstantBufferView(desc ? &host_desc : nullptr, bx_xbox_host_cpu_handle(dest));
+    if (desc) bx_console_mark_cbv(dest.ptr, desc->BufferLocation, host_desc);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors(void* self, UINT dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts,
@@ -203,6 +210,28 @@ void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors(void* self, UINT dest_ran
     for (UINT i = 0; i < src_ranges; ++i) src[i] = bx_xbox_host_cpu_handle(src_starts[i]);
     bx_xbox_host<ID3D12Device>(self)->CopyDescriptors(dest_ranges, dst, dest_sizes, src_ranges, src, src_sizes, type);
     delete[] dst;
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && dest_starts && src_starts) {
+        // Descriptor by descriptor across the two range lists; a missing size array means 1 each.
+        UINT di = 0, dn = 0, si = 0, sn = 0;
+        while (di < dest_ranges && si < src_ranges) {
+            bx_console_copy_title(dest_starts[di].ptr + 32ull * dn, src_starts[si].ptr + 32ull * sn, 1);
+            if (++dn >= (dest_sizes ? dest_sizes[di] : 1u)) {
+                ++di;
+                dn = 0;
+            }
+            if (++sn >= (src_sizes ? src_sizes[si] : 1u)) {
+                ++si;
+                sn = 0;
+            }
+        }
+    }
+}
+
+void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors_simple(void* self, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                                                             D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    BX_D3D_TRACE("XboxDevice", "CopyDescriptorsSimple");
+    bx_xbox_host<ID3D12Device>(self)->CopyDescriptorsSimple(count, bx_xbox_host_cpu_handle(dest), bx_xbox_host_cpu_handle(src), type);
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) bx_console_copy_title(dest.ptr, src.ptr, count);
 }
 
 void STDMETHODCALLTYPE bx_xbox_list_om_set_render_targets(void* self, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs,

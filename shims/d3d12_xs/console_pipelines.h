@@ -40,3 +40,25 @@ void bx_console_dsv_created(SIZE_T host_cpu, DXGI_FORMAT format);
 void bx_console_list_targets(ID3D12GraphicsCommandList* list, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* host_rtvs,
                              BOOL single_range, const D3D12_CPU_DESCRIPTOR_HANDLE* host_dsv);
 void bx_console_list_forget(ID3D12GraphicsCommandList* list);
+
+/* A descriptor-table entry a translated pipeline's shaders read (a `USE` line of its layout). */
+struct BxConsoleUse {
+    bool texture;   // false: constant buffer
+    UINT param;     // root parameter of the table
+    UINT entry;     // index in the table
+};
+/* What a translated pipeline reads, once it has been translated; false before that. */
+bool bx_console_pipeline_info(BxConsolePipeline* pipeline, ID3D12Device** device, const BxConsoleUse** uses, size_t* count,
+                              const char** key);
+
+/* console_descriptors.cpp: descriptors the title copies itself. `title_handle` is the title's
+   descriptor handle (an address in its descriptor memory). */
+void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc);
+void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc);
+/* Direct3D copied `count` descriptors between title handles: the title-side bytes follow. */
+void bx_console_copy_title(uint64_t dest, uint64_t src, UINT count);
+void bx_console_note_table(ID3D12GraphicsCommandList* list, UINT param, uint64_t title_handle);
+void bx_console_record_draw(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline);
+void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list);
+/* Before the host executes `host_lists`: writes the views their translated draws read. */
+void bx_console_submit(ID3D12CommandList* const* host_lists, UINT count);

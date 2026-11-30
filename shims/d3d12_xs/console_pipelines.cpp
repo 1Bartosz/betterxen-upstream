@@ -369,6 +369,7 @@ struct BxConsolePipeline {
     char key[40] = {};
     std::vector<uint8_t> vs_dxil, ps_dxil;
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;   // the host input layout
+    std::vector<BxConsoleUse> uses;                   // table entries the shaders read
     std::unordered_map<std::string, ID3D12PipelineState*> variants;
 
     ~BxConsolePipeline() {
@@ -506,6 +507,7 @@ void prepare(BxConsolePipeline* p) {
             } else if (std::sscanf(line.c_str(), "USE %7s %u %u", kind, &a, &b) >= 2) {
                 const int numbers = std::sscanf(line.c_str(), "USE %7s %u %u", kind, &a, &b) - 1;
                 const unsigned entry = numbers == 2 ? b : a;
+                p->uses.push_back({std::strcmp(kind, "TEX") == 0, numbers == 2 ? a : 0, entry});
                 if (entry >= kWidenedEntries) {
                     char text[96];
                     std::snprintf(text, sizeof(text), "it reads table entry %u, beyond the %u widened ones", entry, kWidenedEntries);
@@ -594,6 +596,18 @@ ID3D12PipelineState* bx_console_pipeline_for_draw(BxConsolePipeline* p, ID3D12Gr
     }
     p->variants[formats] = host;   // a refusal is remembered too, so it is tried and logged once
     return host;
+}
+
+bool bx_console_pipeline_info(BxConsolePipeline* p, ID3D12Device** device, const BxConsoleUse** uses, size_t* count,
+                              const char** key) {
+    if (!p) return false;
+    std::lock_guard<std::mutex> guard(p->lock);
+    if (p->state != BxConsolePipeline::State::Ready) return false;
+    *device = p->device;
+    *uses = p->uses.data();   // not changed once the pipeline is ready
+    *count = p->uses.size();
+    *key = p->key;
+    return true;
 }
 
 /* ---- Render-target bookkeeping --------------------------------------------------------------- */

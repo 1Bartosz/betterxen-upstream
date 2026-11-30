@@ -277,6 +277,11 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_pipeline_state(void* self, const
                                                                REFIID riid, void** ppv);
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_signature(void* self, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                                                   ID3D12RootSignature* root, REFIID riid, void** ppv);
+/* True when [address, address + 32 * count) lies in the title-visible storage of a
+   CBV/SRV/UAV descriptor heap (descriptor_heaps.cpp). */
+bool bx_xbox_title_descriptors(uint64_t address, UINT count);
+/* pipelines.cpp: the table handle is noted for translated console draws, then bound. */
+void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base);
 /* pipelines.cpp: root signatures, widened for translated console shaders when those are enabled. */
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_root_signature(void* self, UINT node_mask, const void* blob, SIZE_T size,
                                                                REFIID riid, void** ppv);
@@ -405,6 +410,8 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_descriptor_heap(void* self, cons
 UINT STDMETHODCALLTYPE bx_xbox_device_get_descriptor_handle_increment_size(void* self, D3D12_DESCRIPTOR_HEAP_TYPE type);
 D3D12_CPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE bx_xbox_heap_cpu_start(void* self);
 D3D12_GPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE bx_xbox_heap_gpu_start(void* self);
+void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors_simple(void* self, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                                                             D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type);
 void STDMETHODCALLTYPE bx_xbox_device_create_constant_buffer_view(void* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                                                   D3D12_CPU_DESCRIPTOR_HANDLE dest);
 /* `xbox_desc` is a D3D12XBOX_SAMPLER_DESC. */

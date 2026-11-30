@@ -32,15 +32,25 @@
  *      colours (one host pipeline per bound format);
  *   4. a second pipeline of the same pair takes its shaders from the disk cache;
  *   5. a pair the translator does not model (an image store) is created, draws nothing, and says
- *      why in the log.
+ *      why in the log;
+ *   6. a descriptor the title copies itself reaches the draw. On the console a descriptor is 32
+ *      bytes at its handle and titles copy them with memcpy. The test creates a constant-buffer
+ *      view in heap slot 0, has Direct3D copy it to slot 4 (CopyDescriptorsSimple), copies slot
+ *      4's 32 bytes to slot 2 by hand and binds slot 2 as the table: the two ways the target
+ *      build moves a descriptor, one after the other. The vertex shader (the `textured` case of gfx10-translate's golden files) reads
+ *      four floats from entry 0 of root parameter 0's table and computes
+ *      position = (c0 * x, c1 * y + c3, 0, 1), parameter 0 = (z, w, 0, 1). With c = (0.5, 0.5,
+ *      0, 0) a full-target quad covers exactly the centre half, in the colour (z, w, 0).
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
- * 14 CreateDescriptorHeap, 16 CreateRootSignature, 20 CreateRenderTargetView,
+ * 14 CreateDescriptorHeap, 16 CreateRootSignature, 17 CreateConstantBufferView, 20 CreateRenderTargetView,
+ * 24 CopyDescriptorsSimple,
  * 27 CreateCommittedResource, 36 CreateFence, 48 CreateCommandQueueX, 73 CreateCommandListX,
  * 86 CreatePipelineState; resource 8 Map, 11 GetGPUVirtualAddress; descriptor heap 9
  * GetCPUDescriptorHandleForHeapStart; command list 9 Close, 12 DrawInstanced,
  * 16 CopyTextureRegion, 20 IASetPrimitiveTopology, 21 RSSetViewports, 22 RSSetScissorRects,
- * 25 SetPipelineState, 26 ResourceBarrier, 34 SetGraphicsRootSignature, 48 IASetVertexBuffers,
+ * 25 SetPipelineState, 26 ResourceBarrier, 32 SetDescriptorHeaps, 34 SetGraphicsRootSignature,
+ * 36 SetGraphicsRootDescriptorTable, 48 IASetVertexBuffers,
  * 50 OMSetRenderTargets, 52 ClearRenderTargetView; queue 10 ExecuteCommandLists, 16 Signal;
  * fence 9 SetEventOnCompletion.
  */
@@ -69,6 +79,8 @@ constexpr int kListIASetPrimitiveTopology = 20, kListRSSetViewports = 21, kListR
 constexpr int kListSetPipelineState = 25, kListResourceBarrier = 26, kListSetGraphicsRootSignature = 34;
 constexpr int kListIASetVertexBuffers = 48, kListOMSetRenderTargets = 50, kListClearRenderTargetView = 52;
 constexpr int kQueueExecuteCommandLists = 10, kQueueSignal = 16, kFenceSetEventOnCompletion = 9;
+constexpr int kDevCopyDescriptorsSimple = 24;
+constexpr int kDevCreateConstantBufferView = 17, kListSetDescriptorHeaps = 32, kListSetGraphicsRootDescriptorTable = 36;
 
 constexpr UINT kSize = 128;
 constexpr UINT kRowPitch = kSize * 4;
@@ -76,6 +88,11 @@ constexpr UINT kRowPitch = kSize * 4;
 const uint32_t kVs[] = {0xbe842104, 0x7e040280, 0x7e0602f2, 0xf80008cf, 0x03020504, 0xf800020f, 0x030a0908, 0xbf810000};
 const uint32_t kPs[] = {0xbefc0302, 0xc8080000, 0xc8090001, 0xc80c0100, 0xc80d0101, 0xc8100200,
                         0xc8110201, 0x7e0a02f2, 0xf800180f, 0x05040302, 0xbf810000};
+/* s_swappc_b64 s[4:5], s[4:5] ; s_load_dwordx4 s[12:15], s[8:9] ; s_buffer_load_dwordx4 s[16:19], s[12:15] ;
+ * v_mul_f32 v0, s16, v4 ; v_fma_f32 v1, s17, v5, s19 ; v_mov_b32 v2, 0 ; v_mov_b32 v3, 1.0 ;
+ * exp pos0, v0, v1, v2, v3 done ; exp param0, v6, v7, v2, v3 ; s_endpgm */
+const uint32_t kTableVs[] = {0xbe842104, 0xf4080304, 0xfa000000, 0xbf8cc07f, 0xf4280406, 0xfa000000, 0xbf8cc07f, 0x10000810, 0xd54b0001,
+                             0x004e0a11, 0x7e040280, 0x7e0602f2, 0xf80008cf, 0x03020100, 0xf800020f, 0x03020706, 0xbf810000};
 /* image_store v0, v[1:2], s[20:27] dmask:0x1 dim:2D ; s_endpgm: no rule in the translator. */
 const uint32_t kStorePs[] = {0xf0200108, 0x00050001, 0xbf810000};
 
@@ -138,6 +155,11 @@ using ClearFn = void(STDMETHODCALLTYPE*)(void*, D3D12_CPU_DESCRIPTOR_HANDLE, con
 using ExecuteFn = void(STDMETHODCALLTYPE*)(void*, UINT, void* const*);
 using QueueSignalFn = HRESULT(STDMETHODCALLTYPE*)(void*, void*, UINT64);
 using FenceEventFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT64, HANDLE);
+using CreateCbvFn = void(STDMETHODCALLTYPE*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+using CopySimpleFn = void(STDMETHODCALLTYPE*)(void*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
+                                             D3D12_DESCRIPTOR_HEAP_TYPE);
+using SetHeapsFn = void(STDMETHODCALLTYPE*)(void*, UINT, void* const*);
+using SetTableFn = void(STDMETHODCALLTYPE*)(void*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
 using SerializeRootFn = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
 
 void put32(std::vector<uint8_t>& out, size_t at, uint32_t value) { std::memcpy(out.data() + at, &value, 4); }
@@ -370,6 +392,56 @@ int main() {
     hr = make_pipeline(store_ps, &untranslatable);
     CHECK(hr == S_OK && untranslatable, "CreatePipelineState(a pair that is not modelled) hr=0x%08lx", static_cast<unsigned long>(hr));
 
+    // Case 6: a root signature with one descriptor table (the title's own range: one CBV), and
+    // the pipeline whose vertex shader reads entry 0 of that table.
+    D3D12_DESCRIPTOR_RANGE table_range{};
+    table_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+    table_range.NumDescriptors = 1;
+    D3D12_ROOT_PARAMETER table_param{};
+    table_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    table_param.DescriptorTable = {1, &table_range};
+    table_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC table_root_desc{};
+    table_root_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+    table_root_desc.Desc_1_0.NumParameters = 1;
+    table_root_desc.Desc_1_0.pParameters = &table_param;
+    table_root_desc.Desc_1_0.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    ID3DBlob* table_root_blob = nullptr;
+    hr = serialize(&table_root_desc, &table_root_blob, nullptr);
+    void* table_root = nullptr;
+    if (SUCCEEDED(hr) && table_root_blob) {
+        hr = slot<CreateRootFn>(dev, kDevCreateRootSignature)(dev, 0, table_root_blob->GetBufferPointer(),
+                                                              table_root_blob->GetBufferSize(), __uuidof(ID3D12RootSignature), &table_root);
+    }
+    CHECK(hr == S_OK && table_root, "CreateRootSignature(one table) hr=0x%08lx", static_cast<unsigned long>(hr));
+    const std::vector<uint8_t> table_vs = console_container(kTableVs, sizeof(kTableVs) / 4, 2);
+    const D3D12_INPUT_ELEMENT_DESC table_elements[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+    };
+    void* table_pipeline = nullptr;
+    {
+        Stream s;
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, static_cast<ID3D12RootSignature*>(table_root));
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{table_vs.data(), table_vs.size()});
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{ps.data(), ps.size()});
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC{table_elements, 1});
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+        D3D12_RT_FORMAT_ARRAY formats{};
+        formats.NumRenderTargets = 1;
+        formats.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, formats);
+        D3D12_RASTERIZER_DESC raster{};
+        raster.FillMode = D3D12_FILL_MODE_SOLID;
+        raster.CullMode = D3D12_CULL_MODE_NONE;
+        raster.DepthClipEnable = TRUE;
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster);
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC{});
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC{1, 0});
+        const D3D12_PIPELINE_STATE_STREAM_DESC desc{s.bytes.size(), s.bytes.data()};
+        hr = slot<CreateStreamFn>(dev, kDevCreatePipelineState)(dev, &desc, __uuidof(ID3D12PipelineState), &table_pipeline);
+    }
+    CHECK(hr == S_OK && table_pipeline, "CreatePipelineState(console pair reading a table) hr=0x%08lx", static_cast<unsigned long>(hr));
+
     // Two render targets of different formats, their views, readback buffers, the vertex buffer.
     D3D12_HEAP_PROPERTIES default_heap{}, upload_heap{}, readback_heap{};
     default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -390,12 +462,13 @@ int main() {
     buffer_desc.MipLevels = 1;
     buffer_desc.SampleDesc.Count = 1;
     buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    const DXGI_FORMAT target_formats[2] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM};
-    void* targets[2] = {};
-    void* readbacks[2] = {};
+    constexpr int kTargets = 3;   // 0, 1: the ramp in two formats; 2: the table case
+    const DXGI_FORMAT target_formats[kTargets] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
+    void* targets[kTargets] = {};
+    void* readbacks[kTargets] = {};
     void* vertices = nullptr;
     auto committed = slot<CreateCommittedFn>(dev, kDevCreateCommittedResource);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kTargets; ++i) {
         target_desc.Format = target_formats[i];
         hr = committed(dev, &default_heap, D3D12_HEAP_FLAG_NONE, &target_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
                        __uuidof(ID3D12Resource), &targets[i]);
@@ -411,20 +484,34 @@ int main() {
     CHECK(hr == S_OK && vertices, "vertex buffer hr=0x%08lx", static_cast<unsigned long>(hr));
     D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
     heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    heap_desc.NumDescriptors = 2;
+    heap_desc.NumDescriptors = kTargets;
     void* rtv_heap = nullptr;
     hr = slot<CreateHeapFn>(dev, kDevCreateDescriptorHeap)(dev, &heap_desc, __uuidof(ID3D12DescriptorHeap), &rtv_heap);
     CHECK(hr == S_OK && rtv_heap, "RTV heap hr=0x%08lx", static_cast<unsigned long>(hr));
+    // The constant buffer and the shader-visible heap of case 6.
+    void* constants = nullptr;
+    buffer_desc.Width = 256;
+    hr = committed(dev, &upload_heap, D3D12_HEAP_FLAG_NONE, &buffer_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                   __uuidof(ID3D12Resource), &constants);
+    CHECK(hr == S_OK && constants, "constant buffer hr=0x%08lx", static_cast<unsigned long>(hr));
+    D3D12_DESCRIPTOR_HEAP_DESC view_heap_desc{};
+    view_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    view_heap_desc.NumDescriptors = 16;
+    view_heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    void* view_heap = nullptr;
+    hr = slot<CreateHeapFn>(dev, kDevCreateDescriptorHeap)(dev, &view_heap_desc, __uuidof(ID3D12DescriptorHeap), &view_heap);
+    CHECK(hr == S_OK && view_heap, "CBV/SRV heap hr=0x%08lx", static_cast<unsigned long>(hr));
     if (!queue || !allocator || !list || !fence || !root || !pipeline || !same_pair || !untranslatable || !targets[0] ||
-        !targets[1] || !readbacks[0] || !readbacks[1] || !vertices || !rtv_heap) {
+        !targets[1] || !targets[2] || !readbacks[0] || !readbacks[1] || !readbacks[2] || !vertices || !rtv_heap || !table_root ||
+        !table_pipeline || !constants || !view_heap) {
         std::fprintf(stderr, "FAIL: test_d3d12_console_pipeline_first_draw: setup\n");
         return 1;
     }
     // Console descriptor handles are addresses; an RTV descriptor is 112 bytes there.
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[2];
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[kTargets];
     rtvs[0] = slot<HeapStartFn>(rtv_heap, kHeapGetCpuStart)(rtv_heap);
-    rtvs[1].ptr = rtvs[0].ptr + 112;
-    for (int i = 0; i < 2; ++i) slot<CreateRtvFn>(dev, kDevCreateRenderTargetView)(dev, targets[i], nullptr, rtvs[i]);
+    for (int i = 1; i < kTargets; ++i) rtvs[i].ptr = rtvs[0].ptr + 112 * static_cast<SIZE_T>(i);
+    for (int i = 0; i < kTargets; ++i) slot<CreateRtvFn>(dev, kDevCreateRenderTargetView)(dev, targets[i], nullptr, rtvs[i]);
 
     // A quad over the whole target: red 0 on the left, 1 on the right; green 0.5, blue 0.25.
     const Vertex data[] = {
@@ -437,6 +524,30 @@ int main() {
     if (!mapped) return 1;
     std::memcpy(mapped, data, sizeof(data));
     const D3D12_VERTEX_BUFFER_VIEW vbv{slot<GetGpuVaFn>(vertices, kResGetGpuVirtualAddress)(vertices), sizeof(data), sizeof(Vertex)};
+
+    // Case 6: a full-target quad of four-float vertices (x, y, z, w) with z = 1 and w = 0.5, at
+    // offset 4096 of the same buffer; the constants (0.5, 0.5, 0, 0); the view in slot 0, and
+    // the title's own copy of its 32 bytes into slot 2.
+    const float quad[] = {-1, 1, 1, 0.5f, 1, 1, 1, 0.5f, -1, -1, 1, 0.5f, -1, -1, 1, 0.5f, 1, 1, 1, 0.5f, 1, -1, 1, 0.5f};
+    std::memcpy(static_cast<uint8_t*>(mapped) + 4096, quad, sizeof(quad));
+    const D3D12_VERTEX_BUFFER_VIEW table_vbv{vbv.BufferLocation + 4096, sizeof(quad), 16};
+    void* constants_mapped = nullptr;
+    hr = slot<MapFn>(constants, kResMap)(constants, 0, nullptr, &constants_mapped);
+    CHECK(hr == S_OK && constants_mapped, "constant buffer Map hr=0x%08lx", static_cast<unsigned long>(hr));
+    if (!constants_mapped) return 1;
+    const float scale[4] = {0.5f, 0.5f, 0.0f, 0.0f};
+    std::memset(constants_mapped, 0, 256);
+    std::memcpy(constants_mapped, scale, sizeof(scale));
+    const D3D12_CPU_DESCRIPTOR_HANDLE view_start = slot<HeapStartFn>(view_heap, kHeapGetCpuStart)(view_heap);
+    const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{slot<GetGpuVaFn>(constants, kResGetGpuVirtualAddress)(constants), 256};
+    slot<CreateCbvFn>(dev, kDevCreateConstantBufferView)(dev, &cbv, view_start);
+    // Direct3D copies slot 0 to slot 4. Then the title's own copy: a console descriptor handle
+    // is the address of its 32 bytes (the GPU handle is the same address), and the title copies
+    // them without telling Direct3D.
+    slot<CopySimpleFn>(dev, kDevCopyDescriptorsSimple)(dev, 1, {view_start.ptr + 4 * 32}, view_start,
+                                                       D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    std::memcpy(reinterpret_cast<void*>(view_start.ptr + 2 * 32), reinterpret_cast<const void*>(view_start.ptr + 4 * 32), 32);
+    const D3D12_GPU_DESCRIPTOR_HANDLE table{view_start.ptr + 2 * 32};
 
     const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(kSize), static_cast<float>(kSize), 0, 1};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(kSize), static_cast<LONG>(kSize)};
@@ -462,7 +573,18 @@ int main() {
     slot<SetObjectFn>(list, kListSetPipelineState)(list, pipeline);
     slot<DrawFn>(list, kListDrawInstanced)(list, 6, 1, 0, 0);
 
-    for (int i = 0; i < 2; ++i) {
+    // Target 2: the table case.
+    void* heaps[] = {view_heap};
+    slot<SetHeapsFn>(list, kListSetDescriptorHeaps)(list, 1, heaps);
+    slot<SetObjectFn>(list, kListSetGraphicsRootSignature)(list, table_root);
+    slot<SetTableFn>(list, kListSetGraphicsRootDescriptorTable)(list, 0, table);
+    slot<SetTargetsFn>(list, kListOMSetRenderTargets)(list, 1, &rtvs[2], FALSE, nullptr);
+    slot<ClearFn>(list, kListClearRenderTargetView)(list, rtvs[2], green, 0, nullptr);
+    slot<SetVbFn>(list, kListIASetVertexBuffers)(list, 0, 1, &table_vbv);
+    slot<SetObjectFn>(list, kListSetPipelineState)(list, table_pipeline);
+    slot<DrawFn>(list, kListDrawInstanced)(list, 6, 1, 0, 0);
+
+    for (int i = 0; i < kTargets; ++i) {
         D3D12_RESOURCE_BARRIER to_copy{};
         to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         to_copy.Transition.pResource = static_cast<ID3D12Resource*>(targets[i]);
@@ -491,7 +613,7 @@ int main() {
 
     const int red_byte[2] = {0, 2}, blue_byte[2] = {2, 0};   // R8G8B8A8, then B8G8R8A8
     const char* names[2] = {"the declared format (R8G8B8A8)", "another format (B8G8R8A8)"};
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 2; ++i) {   // the two ramp targets
         void* result = nullptr;
         hr = slot<MapFn>(readbacks[i], kResMap)(readbacks[i], 0, nullptr, &result);
         CHECK(hr == S_OK && result, "readback %d Map hr=0x%08lx", i, static_cast<unsigned long>(hr));
@@ -499,13 +621,35 @@ int main() {
         const unsigned wrong = wrong_pixels(static_cast<const uint8_t*>(result), red_byte[i], blue_byte[i]);
         CHECK(wrong == 0, "target of %s shows the red ramp: %u sampled pixel(s) differ", names[i], wrong);
     }
+    {
+        // Case 6: orange (255, 128, 0) inside the centre half, the clear colour outside it.
+        void* result = nullptr;
+        hr = slot<MapFn>(readbacks[2], kResMap)(readbacks[2], 0, nullptr, &result);
+        CHECK(hr == S_OK && result, "readback 2 Map hr=0x%08lx", static_cast<unsigned long>(hr));
+        if (!result) return 1;
+        const auto* pixels = static_cast<const uint8_t*>(result);
+        unsigned inside_wrong = 0, outside_wrong = 0;
+        for (UINT y = 2; y < kSize; y += 7) {
+            for (UINT x = 2; x < kSize; x += 7) {
+                const uint8_t* q = pixels + static_cast<size_t>(y) * kRowPitch + static_cast<size_t>(x) * 4;
+                const bool inside = x >= 34 && x < 94 && y >= 34 && y < 94;
+                const bool outside = x < 30 || x >= 98 || y < 30 || y >= 98;
+                if (inside && !(q[0] > 250 && std::abs(q[1] - 128) <= 3 && q[2] < 5)) ++inside_wrong;
+                if (outside && !(q[0] < 5 && q[1] > 250 && q[2] < 5)) ++outside_wrong;
+            }
+        }
+        CHECK(inside_wrong == 0, "the copied descriptor's constants scale the quad to the centre half: %u sampled pixel(s) inside are not orange",
+              inside_wrong);
+        CHECK(outside_wrong == 0, "nothing is drawn outside the centre half: %u sampled pixel(s) are not the clear colour", outside_wrong);
+    }
 
     const std::string log = read_log();
     if (!log.empty()) {
         const std::string mine = log.substr(before.size() <= log.size() ? before.size() : 0);
-        CHECK(count_of(mine, "kept for translation at first draw") == 3, "three pipelines are kept for translation (%zu)",
+        CHECK(count_of(mine, "kept for translation at first draw") == 4, "four pipelines are kept for translation (%zu)",
               count_of(mine, "kept for translation at first draw"));
         CHECK(count_of(mine, "ms (compiled)") == 1, "the first pipeline's shaders are compiled (%zu)", count_of(mine, "ms (compiled)"));
+        CHECK(count_of(mine, "console_descriptor") == 0, "every table entry read was found through its marker");
         CHECK(count_of(mine, "ms (shaders from the disk cache)") == 1, "the second pipeline's shaders come from the disk cache (%zu)",
               count_of(mine, "ms (shaders from the disk cache)"));
         CHECK(count_of(mine, "is not drawn") == 1 && mine.find("image_store") != std::string::npos,
@@ -515,8 +659,8 @@ int main() {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
 
-    for (void* object : {rtv_heap, vertices, readbacks[1], readbacks[0], targets[1], targets[0], untranslatable, same_pair, pipeline,
-                         root, fence, list, allocator, queue, dev}) {
+    for (void* object : {view_heap, constants, table_pipeline, table_root, rtv_heap, vertices, readbacks[2], readbacks[1], readbacks[0],
+                         targets[2], targets[1], targets[0], untranslatable, same_pair, pipeline, root, fence, list, allocator, queue, dev}) {
         slot<ReleaseFn>(object, kRelease)(object);
     }
     std::printf("%s: test_d3d12_console_pipeline_first_draw (%d of %d checks passed)\n", g_failed ? "FAIL" : "PASS",

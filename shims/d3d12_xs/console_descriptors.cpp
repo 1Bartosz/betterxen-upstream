@@ -174,7 +174,8 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
         }
         ++g_resolved;
     } else if (ok && use.texture && view.texture) {
-        device->CreateShaderResourceView(view.resource, view.has_srv_desc ? &view.srv : nullptr, host);
+        // A texture placed in title memory is read through a copy of its contents (#745).
+        device->CreateShaderResourceView(bx_xbox_texture_contents(view.resource), view.has_srv_desc ? &view.srv : nullptr, host);
         ++g_resolved;
     } else if (sampled(g_unmarked, &total)) {
         log(BX_LOG_WARN, "console_descriptor",

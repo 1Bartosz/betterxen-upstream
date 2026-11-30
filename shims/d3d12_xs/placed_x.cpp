@@ -8,15 +8,21 @@
  *
  *  - a buffer gets a committed buffer in a CPU-visible write-back heap, filled from the title's
  *    memory when it is created;
- *  - a texture gets a committed texture whose contents are not filled (logged); texture
- *    contents need the console tiling translation (xg_xs) first.
+ *  - a texture gets a committed texture on a default heap. Its contents reach the host when a
+ *    translated draw reads it (bx_xbox_texture_contents, below: a CPU-writable copy filled from
+ *    title memory, untiled through the GDK's XG); other views of it read the empty texture
+ *    (logged at creation when translation is off).
  *
  * The title's address and the shadow are recorded, and the resource reports the title's address
  * from GetGPUVirtualAddress. Keeping the shadow in step with later CPU writes, and translating
  * title addresses in GPU calls, are not done yet; both are logged when reached.
  */
 #include "console_formats.h"
+#include "console_pipelines.h"
+#include "gdk_xg.h"
 #include "xbox_facade.h"
+
+#include "bx_log.h"
 
 #include <atomic>
 #include <cstdio>
@@ -131,7 +137,8 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
             }
             resource->Unmap(0, nullptr);
         }
-    } else {
+    } else if (!bx_console_shaders_enabled()) {
+        // Contents are copied only for views of translated draws (bx_xbox_texture_contents).
         BX_STUB_LOG("d3d12_xs.dll", "CreatePlacedResourceX(texture contents)");
     }
     if (!remember({resource, title_va, desc.Width, buffer, desc, 0})) {
@@ -180,6 +187,85 @@ uint64_t view_location(const void* xbox_desc) {
     uint64_t va = 0;
     std::memcpy(&va, static_cast<const char*>(xbox_desc) + kPcViewDescBytes, sizeof(va));
     return va;
+}
+
+/*
+ * Texture contents (#745). A texture placed in title memory gets its pixels from that memory when
+ * a view of it is resolved for a translated draw (console_descriptors.cpp): into a CPU-writable
+ * copy of its host texture, which the view then reads. The host texture itself stays on its
+ * default heap. A linear layout (D3D12XBOX_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR, 0x100) is copied
+ * row by row: rows in title memory are 256-byte aligned, the layout XG reports for linear
+ * textures. Other console layouts are untiled through the GDK's XG library (ADR 0010).
+ *
+ * Because a title may still be filling a texture (streaming) when it is first drawn, a copy is
+ * made again when a draw reads the texture at least kTextureRefreshMs after the last one.
+ * Render targets, depth and UAV textures are written by the GPU and are never copied over.
+ */
+enum class TextureKind { None, Linear, Tiled };
+constexpr UINT kConsoleLayoutLinear = 0x100;
+constexpr uint64_t kTextureRefreshMs = 250;
+
+struct TextureCopy {
+    ID3D12Resource* copy;   // owned
+    uint64_t title_va;
+    uint64_t uploaded_at;   // GetTickCount64 of the last copy, 0 before the first
+};
+std::mutex g_texture_lock;
+std::unordered_map<const void*, TextureCopy> g_texture_copies;   // host texture -> its copy
+
+TextureKind texture_kind(const D3D12_RESOURCE_DESC& desc) {
+    constexpr UINT kGpuWritten = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count > 1 ||
+        (static_cast<UINT>(desc.Flags) & kGpuWritten) || bx_is_console_only_format(desc.Format)) {
+        return TextureKind::None;
+    }
+    bool block = false;
+    if (!bx_texture_element_bytes(desc.Format, &block)) return TextureKind::None;
+    const UINT layout = static_cast<UINT>(desc.Layout);
+    if (layout == kConsoleLayoutLinear && !block && desc.MipLevels <= 1 && desc.DepthOrArraySize <= 1) return TextureKind::Linear;
+    if (layout >= kConsoleLayoutLinear && bx_gdk_xg_available()) return TextureKind::Tiled;
+    return TextureKind::None;
+}
+
+void note_texture_skipped(const D3D12_RESOURCE_DESC& desc, const char* why) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) >= 16) return;
+    char detail[200];
+    std::snprintf(detail, sizeof(detail), "texture %llux%u layout=0x%x format=%d flags=0x%x: contents not copied (%s)",
+                  static_cast<unsigned long long>(desc.Width), desc.Height, static_cast<UINT>(desc.Layout),
+                  static_cast<int>(desc.Format), static_cast<UINT>(desc.Flags), why);
+    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "texture_contents", detail);
+}
+
+ID3D12Resource* cpu_writable_copy(ID3D12Resource* host) {
+    ID3D12Device* device = nullptr;
+    if (FAILED(host->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device) return nullptr;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_CUSTOM;
+    heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    const D3D12_RESOURCE_DESC desc = host->GetDesc();
+    ID3D12Resource* copy = nullptr;
+    const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                       __uuidof(ID3D12Resource), reinterpret_cast<void**>(&copy));
+    device->Release();
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxResource", "CreateCommittedResource(texture contents copy)", hr);
+    return SUCCEEDED(hr) ? copy : nullptr;
+}
+
+HRESULT upload_linear(const Shadow& shadow, ID3D12Resource* target) {
+    bool block = false;
+    const UINT element = bx_texture_element_bytes(shadow.desc.Format, &block);
+    const uint64_t pitch = (shadow.desc.Width * element + 255) / 256 * 256;
+    const uint64_t bytes = pitch * shadow.desc.Height;
+    if (!readable(reinterpret_cast<const void*>(shadow.title_va), bytes)) return E_ACCESSDENIED;
+    HRESULT hr = target->Map(0, nullptr, nullptr);
+    if (FAILED(hr)) return hr;
+    hr = target->WriteToSubresource(0, nullptr, reinterpret_cast<const void*>(shadow.title_va), static_cast<UINT>(pitch),
+                                    static_cast<UINT>(bytes));
+    target->Unmap(0, nullptr);
+    return hr;
 }
 
 } // namespace
@@ -377,6 +463,66 @@ bool bx_xbox_title_memory_attach(ID3D12Resource* host, uint64_t title_va, uint64
                      attributes});
 }
 
+ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host) {
+    Shadow shadow{};
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        size_t i = 0;
+        while (i < g_count && g_shadows[i].host != host) ++i;
+        if (i == g_count || g_shadows[i].buffer) return host;
+        shadow = g_shadows[i];
+    }
+    const TextureKind kind = texture_kind(shadow.desc);
+    if (kind == TextureKind::None) {
+        note_texture_skipped(shadow.desc, "no copy for this layout or format");
+        return host;
+    }
+    TextureCopy copy{};
+    {
+        std::lock_guard<std::mutex> guard(g_texture_lock);
+        TextureCopy& known = g_texture_copies[host];
+        if (!known.copy || known.title_va != shadow.title_va) {
+            if (known.copy) known.copy->Release();
+            known = TextureCopy{cpu_writable_copy(host), shadow.title_va, 0};
+            if (!known.copy) {
+                g_texture_copies.erase(host);
+                note_texture_skipped(shadow.desc, "the host refused a CPU-writable texture");
+                return host;
+            }
+        }
+        const uint64_t now = GetTickCount64();
+        if (known.uploaded_at && now - known.uploaded_at < kTextureRefreshMs) return known.copy;
+        known.uploaded_at = now;
+        copy = known;
+    }
+    HRESULT hr = E_FAIL;
+    UINT subresources = 0;
+    if (kind == TextureKind::Linear) {
+        hr = upload_linear(shadow, copy.copy);
+        subresources = SUCCEEDED(hr) ? 1 : 0;
+    } else {
+        uint64_t size = 0, alignment = 0;
+        if (!bx_gdk_xg_layout_size(shadow.desc, &size, &alignment)) {
+            hr = E_NOTIMPL;
+        } else if (!readable(reinterpret_cast<const void*>(shadow.title_va), size)) {
+            hr = E_ACCESSDENIED;
+        } else {
+            hr = bx_gdk_xg_detile(shadow.desc, reinterpret_cast<const void*>(shadow.title_va), copy.copy, &subresources);
+        }
+    }
+    static std::atomic<int> logged{0};
+    static std::atomic<int> failures{0};
+    if (FAILED(hr) ? failures.fetch_add(1) < 16 : logged.fetch_add(1) < 8) {
+        char detail[224];
+        std::snprintf(detail, sizeof(detail), "%s texture %llux%u layout=0x%x format=%d mips=%u: %u subresource(s), hr=0x%08lx",
+                      kind == TextureKind::Linear ? "linear" : "tiled", static_cast<unsigned long long>(shadow.desc.Width),
+                      shadow.desc.Height, static_cast<UINT>(shadow.desc.Layout), static_cast<int>(shadow.desc.Format),
+                      shadow.desc.MipLevels, subresources, static_cast<unsigned long>(hr));
+        bx_log_emit(FAILED(hr) ? BX_LOG_WARN : BX_LOG_INFO, "d3d12_xs", "texture_contents", detail);
+    }
+    return copy.copy;
+}
+
 void bx_xbox_placed_forget(IUnknown* host) {
     Shadow gone{};
     {
@@ -387,6 +533,14 @@ void bx_xbox_placed_forget(IUnknown* host) {
                 g_shadows[i] = g_shadows[--g_count];
                 break;
             }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_texture_lock);
+        auto copy = g_texture_copies.find(host);
+        if (copy != g_texture_copies.end()) {
+            copy->second.copy->Release();
+            g_texture_copies.erase(copy);
         }
     }
     if (gone.title_attributes) XMemFree(reinterpret_cast<void*>(gone.title_va), gone.title_attributes);
@@ -480,8 +634,8 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_unregister_page_pool_x(void*, HANDLE ha
  * Map on a resource that has title-visible memory (placed at a title address, or committed with
  * XMemAlloc memory) returns that memory, as on the console, where CPU and GPU share it. Other
  * resources map their host resource. Writes through the title pointer reach the host resource
- * only where this layer copies them (buffers at creation; texture contents are not copied yet,
- * logged at creation).
+ * only where this layer copies them (buffers at creation; texture contents when a translated draw
+ * reads them, bx_xbox_texture_contents).
  */
 extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_resource_map(void* self, UINT subresource, const D3D12_RANGE* read, void** data) {
     BX_D3D_TRACE("XboxResource", "Map");

@@ -22,6 +22,17 @@ bool bx_is_console_texture_layout(const D3D12_RESOURCE_DESC& desc);
    refuses the description; `size` and `alignment` are then untouched. */
 bool bx_gdk_xg_layout_size(const D3D12_RESOURCE_DESC& desc, uint64_t* size, uint64_t* alignment);
 
+/* Copies every subresource of a texture laid out as `desc` (a console layout) from title memory at
+   `tiled` into `target`, a host texture of the same shape in a CPU-writable heap, untiled through
+   XG's CopyFromSubresource. *subresources is the number copied. E_NOTIMPL when XG is not
+   available or the format has no known element size; the caller checks that the XG size of
+   `desc` is readable at `tiled`. */
+HRESULT bx_gdk_xg_detile(const D3D12_RESOURCE_DESC& desc, const void* tiled, ID3D12Resource* target, UINT* subresources);
+
+/* Bytes per element (a texel, or a 4x4 block of a BC format) of the formats textures are copied
+   for, or 0. *block is set for BC formats. */
+UINT bx_texture_element_bytes(DXGI_FORMAT format, bool* block);
+
 /* Enables XG's internal lock (XGEnableExclusiveLocking) before any texture computer is created,
    so the title's threads and the shim can both create computers. Called at device creation. */
 extern "C" void bx_gdk_xg_enable_locking();

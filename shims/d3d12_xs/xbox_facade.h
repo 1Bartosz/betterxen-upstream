@@ -233,6 +233,12 @@ UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type);
 void bx_xbox_descriptor_heap_forget(IUnknown* host);
 /* Records title-visible memory (from XMemAlloc) for a host resource; freed when it is released. */
 bool bx_xbox_title_memory_attach(ID3D12Resource* host, uint64_t title_va, uint64_t size, ULONGLONG attributes);
+/* The resource a view of `host` should read so that it sees the texture's contents in title memory
+   (placed_x.cpp, #745): for a texture placed in title memory, a CPU-writable host copy filled
+   from that memory (linear, or untiled through the GDK's XG), copied again at most every
+   250 ms while draws read it; `host` itself for everything else, or when the contents cannot be copied
+   (logged). */
+ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host);
 
 /* Logs a host call that failed (`host_call_failed`), so a refusal is never silent. */
 void bx_xbox_log_host_failure(const char* iface, const char* method, HRESULT hr);

@@ -11,6 +11,11 @@
 //! import `xmem.dll` (the console build does), and one named `BCPack.dll` that exports
 //! `BCPackDecompress`. Conformance tests keep BetterXen's own shim: the GDK's are staged only
 //! for the configured target build, or with `--gdk-libraries`.
+//!
+//! The same staging brings the GDK's PC shader compiler (#720): `dxcompiler.dll` and, when
+//! present, the `dxil.dll` beside it. `d3d12_xs` compiles the HLSL of translated console shaders
+//! with it. They are x86-64 PE32+ files with exactly those names that export
+//! `DxcCreateInstance`; the console compilers in the GDK have other names.
 
 use std::fs;
 use std::io;
@@ -22,6 +27,10 @@ use bx_probe::probe_pe32_plus;
 pub struct GdkLibraries {
     pub xg: Option<PathBuf>,
     pub bcpack: Option<PathBuf>,
+    /// The PC `dxcompiler.dll`.
+    pub dxc: Option<PathBuf>,
+    /// The `dxil.dll` in the same folder as `dxc`, when there is one.
+    pub dxil: Option<PathBuf>,
 }
 
 fn contains(bytes: &[u8], needle: &[u8]) -> bool {
@@ -46,11 +55,17 @@ pub fn is_bcpack(bytes: &[u8]) -> bool {
     probe_pe32_plus(bytes).is_ok() && contains(bytes, b"BCPackDecompress\0")
 }
 
-/// Finds the two libraries under `root` (bounded depth). When the GDK holds several builds,
+/// Whether `bytes` are a PC DXC library (`dxcompiler.dll` or `dxil.dll`).
+pub fn is_dxc(bytes: &[u8]) -> bool {
+    probe_pe32_plus(bytes).is_ok() && contains(bytes, b"DxcCreateInstance\0")
+}
+
+/// Finds the libraries under `root` (bounded depth). When the GDK holds several builds,
 /// the first by path order is used, so the choice is the same on every run.
 pub fn find(root: &Path) -> GdkLibraries {
     let mut xg = Vec::new();
     let mut bcpack = Vec::new();
+    let mut dxc = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -68,7 +83,7 @@ pub fn find(root: &Path) -> GdkLibraries {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name != "xg_xs.dll" && name != "bcpack.dll" {
+            if !matches!(name.as_str(), "xg_xs.dll" | "bcpack.dll" | "dxcompiler.dll") {
                 continue;
             }
             let Ok(bytes) = fs::read(&path) else {
@@ -78,14 +93,25 @@ pub fn find(root: &Path) -> GdkLibraries {
                 xg.push(path);
             } else if name == "bcpack.dll" && is_bcpack(&bytes) {
                 bcpack.push(path);
+            } else if name == "dxcompiler.dll" && is_dxc(&bytes) {
+                dxc.push(path);
             }
         }
     }
     xg.sort();
     bcpack.sort();
+    dxc.sort();
+    let dxc = dxc.into_iter().next();
+    let dxil = dxc
+        .as_ref()
+        .and_then(|d| d.parent())
+        .map(|dir| dir.join("dxil.dll"))
+        .filter(|p| fs::read(p).is_ok_and(|bytes| is_dxc(&bytes)));
     GdkLibraries {
         xg: xg.into_iter().next(),
         bcpack: bcpack.into_iter().next(),
+        dxc,
+        dxil,
     }
 }
 
@@ -102,6 +128,12 @@ pub fn merge_shims(shims: &Path, libs: &GdkLibraries, out: &Path) -> io::Result<
     }
     if let Some(xg) = &libs.xg {
         fs::copy(xg, out.join("xg_xs.dll"))?;
+    }
+    if let Some(dxc) = &libs.dxc {
+        fs::copy(dxc, out.join("dxcompiler.dll"))?;
+    }
+    if let Some(dxil) = &libs.dxil {
+        fs::copy(dxil, out.join("dxil.dll"))?;
     }
     match &libs.bcpack {
         Some(bcpack) => {
@@ -146,6 +178,9 @@ mod tests {
         ));
         assert!(is_bcpack(&pe(b"BCPackCompress\0BCPackDecompress\0")));
         assert!(!is_bcpack(&pe(b"BCPackCompress\0")));
+        assert!(is_dxc(&pe(b"DxcCreateInstance\0DxcCreateInstance2\0")));
+        assert!(!is_dxc(&pe(b"DxcCreateInstance2\0")));
+        assert!(!is_dxc(b"DxcCreateInstance\0"));
     }
 
     #[test]
@@ -162,7 +197,15 @@ mod tests {
         .unwrap();
         fs::write(gdk.join("c/xg_xs.dll"), pe(b"XGCreateTextureComputer\0")).unwrap(); // not the PC library
         fs::write(gdk.join("c/BCPack.dll"), pe(b"BCPackDecompress\0")).unwrap();
+        // The PC compiler and the dxil.dll beside it; a console compiler has another name, and
+        // a dxil.dll elsewhere is not taken.
+        fs::write(gdk.join("a/dxcompiler.dll"), pe(b"DxcCreateInstance\0")).unwrap();
+        fs::write(gdk.join("a/dxil.dll"), pe(b"DxcCreateInstance\0dxil")).unwrap();
+        fs::write(gdk.join("c/dxcompiler_xs.dll"), pe(b"DxcCreateInstance\0")).unwrap();
+        fs::write(gdk.join("c/dxil.dll"), pe(b"DxcCreateInstance\0other")).unwrap();
         let libs = find(&gdk);
+        assert_eq!(libs.dxc, Some(gdk.join("a/dxcompiler.dll")));
+        assert_eq!(libs.dxil, Some(gdk.join("a/dxil.dll")));
         assert_eq!(libs.xg, Some(gdk.join("a/b/xg_xs.dll")));
         assert_eq!(libs.bcpack, Some(gdk.join("c/BCPack.dll")));
 
@@ -179,6 +222,15 @@ mod tests {
             fs::read(gdk.join("a/b/xg_xs.dll")).unwrap()
         );
         assert_eq!(fs::read(shims.join("xg_xs.dll")).unwrap(), b"shim");
+        assert_eq!(
+            fs::read(out.join("dxcompiler.dll")).unwrap(),
+            fs::read(gdk.join("a/dxcompiler.dll")).unwrap()
+        );
+        assert_eq!(
+            fs::read(out.join("dxil.dll")).unwrap(),
+            fs::read(gdk.join("a/dxil.dll")).unwrap()
+        );
+        assert!(!out.join("dxcompiler_xs.dll").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

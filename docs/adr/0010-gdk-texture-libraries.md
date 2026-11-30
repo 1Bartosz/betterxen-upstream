@@ -19,6 +19,7 @@ Reimplementing either would mean deriving the console's tiling rules and the BCP
 2. **From each machine's own GDK.** The libraries come from the GDK configured by `bx-cli setup`, which preflight already requires. They are found by their exports, not their place in the GDK.
 3. **Never committed or shipped**, unless the project records an authorization that covers redistributing them. Commits name only the documented interfaces (`XGCreateTextureComputer`, `BCPackDecompress`, ...), as with every other GDK contract.
 4. **Only for the target build.** Conformance tests check BetterXen's own shims, so the GDK's libraries are staged only when the executable is the configured target build, or with `--gdk-libraries`. `--no-gdk-libraries` turns them off.
+5. **The GDK's PC shader compiler is staged the same way** (added 2026-11-30, #720). `d3d12_xs` compiles the HLSL of translated console shaders with `dxcompiler.dll`, and the GDK carries a PC build of it with `dxil.dll` beside it. `bx-cli run` stages both with the texture libraries, under the same rules: recognised by name and export (`DxcCreateInstance`), never committed or shipped, and only for the target build or with `--gdk-libraries`.
 5. **BetterXen's `xg_xs` shim stays** as the fallback (and for CI, which has no GDK). Without the GDK's XG, console textures are sized linearly, and the run log says so (`gdk_xg`).
 
 ## Consequences

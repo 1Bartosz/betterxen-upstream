@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use bx_probe::{ShimTrack, classify_dll, probe_pe32_plus};
@@ -25,6 +25,11 @@ ext-ms-win-rtcore-ntuser-window-l1-1-0,ext-ms-win-rtcore-ntuser-window-ansi-l1-1
 
 /// Accepted `--backend` values. CrossOver ignores an unknown value silently, so one is refused.
 const BACKENDS: [&str; 4] = ["d3dmetal", "dxmt", "dxvk", "wined3d"];
+
+/// Accepted `--profile` values. The shims compare `BX_PROFILE` without regard to case and take
+/// anything but "anaconda" for Lockhart, while `ConsoleMode` is chosen here, so the value is
+/// normalized and an unknown one is refused instead of the two disagreeing.
+const PROFILES: [&str; 2] = ["lockhart", "anaconda"];
 
 const SAFE_CHILD_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -1070,7 +1075,15 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                 i += 2;
             }
             "--profile" if i + 1 < args.len() => {
-                profile = args[i + 1].clone();
+                let name = args[i + 1].to_ascii_lowercase();
+                if !PROFILES.contains(&name.as_str()) {
+                    return Err(format!(
+                        "unknown profile {:?}; use one of {}",
+                        args[i + 1],
+                        PROFILES.join(", ")
+                    ));
+                }
+                profile = name;
                 i += 2;
             }
             "--bottle" if i + 1 < args.len() => {
@@ -1575,30 +1588,86 @@ fn cmd_run(args: &[String]) -> ExitCode {
         None => diag("warning: Xbox drive G: not mapped: the executable has no parent directory"),
     }
 
-    let mut cmd = if let Some(ref bname) = bottle {
-        let mut c = Command::new(&wine_wrapper);
-        c.args(["--bottle", bname])
-            .args(bottle_options(backend.as_deref()))
-            .arg(&abs_exe);
-        c
-    } else {
-        let _ = fs::create_dir_all(&resolved_prefix);
-        let mut c = Command::new(&wineloader);
-        c.arg(&abs_exe);
-        c
+    let guest_command = || {
+        let mut command = if let Some(ref bname) = bottle {
+            let mut command = Command::new(&wine_wrapper);
+            command
+                .args(["--bottle", bname])
+                .args(bottle_options(backend.as_deref()));
+            command
+        } else {
+            Command::new(&wineloader)
+        };
+        apply_host_env(&mut command, inherit_env);
+        if bottle.is_none() {
+            apply_prefix_env(&mut command, cx_root, &resolved_prefix, &wineloader);
+        }
+        command.env("WINEDEBUG", "-all");
+        command
     };
 
-    apply_host_env(&mut cmd, inherit_env);
-
-    if bottle.is_none() {
-        apply_prefix_env(&mut cmd, cx_root, &resolved_prefix, &wineloader);
+    if staged_names.iter().any(|name| name == "bx_runtime_veh.dll") {
+        // This title reads the console profile before it calls any shim entry point.
+        // Publish the same profile as XSystemGetDeviceType while the prefix is locked.
+        let mode = if profile == "anaconda" {
+            "0x64"
+        } else {
+            "0x60"
+        };
+        let mut registry = guest_command();
+        registry
+            .args([
+                "reg.exe",
+                "add",
+                r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM",
+                "/v",
+                "ConsoleMode",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                mode,
+                "/f",
+            ])
+            .stdout(Stdio::null());
+        let active = active_time(started.elapsed(), supervise::suspended_time());
+        let remaining = match guest_time_left(timeout, active) {
+            Ok(remaining) => remaining,
+            Err(e) => {
+                diag(format_args!("timed out before setting ConsoleMode: {e}"));
+                return ExitCode::from(124);
+            }
+        };
+        match supervise::supervise(registry, remaining, supervise::received_signal) {
+            Ok(Outcome::Exited(status)) if status.success() => {
+                diag(format_args!("bx-cli: ConsoleMode={mode} profile={profile}"));
+            }
+            Ok(Outcome::Exited(status)) => {
+                diag(format_args!("warning: could not set ConsoleMode: {status}"));
+            }
+            Ok(outcome @ Outcome::Stopped(stop)) => {
+                let failed = stop_environment(
+                    stop,
+                    cx_root,
+                    &environment_dir,
+                    bottle.as_deref(),
+                    inherit_env,
+                );
+                let code = outcome.exit_code();
+                return ExitCode::from(if failed { code.max(1) } else { code });
+            }
+            Err(e) => diag(format_args!("warning: could not set ConsoleMode: {e}")),
+        }
     }
 
+    if bottle.is_none() {
+        let _ = fs::create_dir_all(&resolved_prefix);
+    }
+    let mut cmd = guest_command();
+    cmd.arg(&abs_exe);
     cmd.env("ROSETTA_ADVERTISE_AVX", "1")
         .env("WINEDLLOVERRIDES", SHIM_DLL_OVERRIDES)
         .env("WINEPATH", &wine_shims_path)
-        .env("BX_PROFILE", &profile)
-        .env("WINEDEBUG", "-all");
+        .env("BX_PROFILE", &profile);
 
     let abs_log = log_file.map(|lf| {
         if lf.is_absolute() {
@@ -2111,12 +2180,16 @@ mod tests {
         assert_eq!(run.backend.as_deref(), Some("d3dmetal"));
         assert_eq!(run.shims_dir, PathBuf::from("build-shims/bin"));
         assert_eq!(run.profile, "lockhart");
+        // ConsoleMode and BX_PROFILE must name the same console whatever the case.
+        let mixed = parse_run_args(&args(&["--exe", "a.exe", "--profile", "Anaconda"])).unwrap();
+        assert_eq!(mixed.profile, "anaconda");
         let plain = parse_run_args(&args(&["--exe", "a.exe"])).unwrap();
         assert!(plain.timeout.is_none() && plain.bottle.is_none() && plain.prefix.is_none());
         for bad in [
             &["--exe", "a.exe", "--timeout", "0"][..],
             &["--exe", "a.exe", "--timeout", "soon"],
             &["--exe", "a.exe", "--backend", "dmxt2"],
+            &["--exe", "a.exe", "--profile", "scarlett"],
             &["--exe", "a.exe", "--bottle", "../x"],
             &["--exe", "a.exe", "--timeout"],
             &["--bottle", "b"],

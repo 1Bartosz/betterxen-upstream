@@ -132,37 +132,23 @@ UINT bx_texture_element_bytes(DXGI_FORMAT f, bool* block) {
     }
 }
 
-HRESULT bx_gdk_xg_detile(const D3D12_RESOURCE_DESC& desc, const void* tiled, ID3D12Resource* target, UINT* subresources) {
+HRESULT bx_gdk_xg_detile(const D3D12_RESOURCE_DESC& desc, const void* tiled, uint8_t* base,
+                         const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* footprints, const UINT* rows, UINT count, UINT* subresources) {
     *subresources = 0;
     const CreateTextureComputerFn create = create_computer();
     bool block = false;
     const UINT element = bx_texture_element_bytes(desc.Format, &block);
-    if (!create || !tiled || !target || !element || !bx_is_console_texture_layout(desc) ||
+    if (!create || !tiled || !base || !footprints || !rows || !element || !bx_is_console_texture_layout(desc) ||
         desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count > 1) {
         return E_NOTIMPL;
     }
     XgComputer* computer = nullptr;
     HRESULT hr = create(&desc, &computer);
     if (FAILED(hr) || !computer) return FAILED(hr) ? hr : E_FAIL;
-    const UINT mips = desc.MipLevels ? desc.MipLevels : 1;
-    const UINT slices = desc.DepthOrArraySize ? desc.DepthOrArraySize : 1;
-    std::vector<uint8_t> linear;
-    for (UINT slice = 0; slice < slices && SUCCEEDED(hr); ++slice) {
-        for (UINT mip = 0; mip < mips && SUCCEEDED(hr); ++mip) {
-            const UINT w = std::max<UINT>(1u, static_cast<UINT>(desc.Width >> mip));
-            const UINT h = std::max<UINT>(1u, desc.Height >> mip);
-            const UINT cols = block ? (w + 3) / 4 : w, rows = block ? (h + 3) / 4 : h;
-            const UINT pitch = cols * element, slice_pitch = pitch * rows;
-            linear.resize(slice_pitch);
-            const UINT sub = mip + slice * mips;
-            hr = computer->vtbl->CopyFromSubresource(computer, linear.data(), 0, sub, 0, tiled, pitch, slice_pitch);
-            if (SUCCEEDED(hr)) hr = target->Map(sub, nullptr, nullptr);
-            if (SUCCEEDED(hr)) {
-                hr = target->WriteToSubresource(sub, nullptr, linear.data(), pitch, slice_pitch);
-                target->Unmap(sub, nullptr);
-            }
-            if (SUCCEEDED(hr)) ++*subresources;
-        }
+    for (UINT sub = 0; sub < count && SUCCEEDED(hr); ++sub) {
+        const UINT pitch = footprints[sub].Footprint.RowPitch;
+        hr = computer->vtbl->CopyFromSubresource(computer, base + footprints[sub].Offset, 0, sub, 0, tiled, pitch, pitch * rows[sub]);
+        if (SUCCEEDED(hr)) ++*subresources;
     }
     computer->vtbl->Release(computer);
     return hr;

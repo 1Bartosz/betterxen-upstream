@@ -11,6 +11,7 @@
 #include "console_formats.h"
 
 #include "xbox_facade.h"
+#include "gdk_xg.h"
 
 #include <atomic>
 #include <cstdio>
@@ -74,6 +75,68 @@ private:
     std::vector<Desc> copy_;
 };
 
+D3D12_RESOURCE_DESC as_desc(const D3D12_RESOURCE_DESC& d) { return d; }
+D3D12_RESOURCE_DESC as_desc(const D3D12_RESOURCE_DESC1& d) {
+    D3D12_RESOURCE_DESC out{};
+    out.Dimension = d.Dimension;
+    out.Alignment = d.Alignment;
+    out.Width = d.Width;
+    out.Height = d.Height;
+    out.DepthOrArraySize = d.DepthOrArraySize;
+    out.MipLevels = d.MipLevels;
+    out.Format = d.Format;
+    out.SampleDesc = d.SampleDesc;
+    out.Layout = d.Layout;
+    out.Flags = d.Flags;
+    return out;
+}
+
+/* Allocation info for descriptions that include a console texture layout. The console sizes come
+   from the GDK's XG (gdk_xg.h); other descriptions keep the host's answer, one at a time. The
+   total follows Direct3D 12: each resource at its alignment, in order; the total alignment is the
+   largest. Returns false (the host answers everything) when no description has a console layout
+   or XG is not loaded. */
+template <typename Desc>
+bool console_allocation(ID3D12Device* device, UINT mask, UINT count, const Desc* descs, D3D12_RESOURCE_ALLOCATION_INFO* total,
+                        D3D12_RESOURCE_ALLOCATION_INFO1* each, const char* method) {
+    if (!descs || !count || !bx_gdk_xg_available()) return false;
+    bool any = false;
+    for (UINT i = 0; i < count && !any; ++i) any = bx_is_console_texture_layout(as_desc(descs[i]));
+    if (!any) return false;
+    uint64_t offset = 0, max_alignment = 0;
+    for (UINT i = 0; i < count; ++i) {
+        const D3D12_RESOURCE_DESC desc = as_desc(descs[i]);
+        uint64_t size = 0, alignment = 0;
+        if (!bx_is_console_texture_layout(desc) || !bx_gdk_xg_layout_size(desc, &size, &alignment)) {
+            D3D12_RESOURCE_DESC host = desc;
+            if (bx_is_console_only_format(host.Format)) host.Format = bx_host_resource_format(host.Format);
+            if (bx_is_console_texture_layout(host)) host.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            D3D12_RESOURCE_ALLOCATION_INFO one{};
+            device->GetResourceAllocationInfo(&one, mask, 1, &host);
+            size = one.SizeInBytes;
+            alignment = one.Alignment;
+        } else {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 24) {
+                char detail[192];
+                std::snprintf(detail, sizeof(detail), "%s %llux%ux%u mips=%u format=%d layout=0x%x: console size %llu, alignment %llu",
+                              method, static_cast<unsigned long long>(desc.Width), desc.Height, desc.DepthOrArraySize, desc.MipLevels,
+                              static_cast<int>(desc.Format), static_cast<UINT>(desc.Layout), static_cast<unsigned long long>(size),
+                              static_cast<unsigned long long>(alignment));
+                bx_log_emit(BX_LOG_INFO, "d3d12_xs", "console_allocation", detail);
+            }
+        }
+        if (size == UINT64_MAX || !alignment) return false;
+        offset = (offset + alignment - 1) / alignment * alignment;
+        if (each) each[i] = D3D12_RESOURCE_ALLOCATION_INFO1{offset, alignment, size};
+        offset += size;
+        if (alignment > max_alignment) max_alignment = alignment;
+    }
+    total->SizeInBytes = offset;
+    total->Alignment = max_alignment;
+    return true;
+}
+
 } // namespace
 
 extern "C" {
@@ -81,8 +144,11 @@ extern "C" {
 D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_allocation_info(void* self, UINT mask, UINT count,
                                                                                              const D3D12_RESOURCE_DESC* descs) {
     BX_D3D_TRACE("XboxDevice", "GetResourceAllocationInfo");
-    const HostDescs<D3D12_RESOURCE_DESC> host(descs, count, "GetResourceAllocationInfo");
     D3D12_RESOURCE_ALLOCATION_INFO result{};
+    if (console_allocation(bx_xbox_host<ID3D12Device>(self), mask, count, descs, &result, nullptr, "GetResourceAllocationInfo")) {
+        return result;
+    }
+    const HostDescs<D3D12_RESOURCE_DESC> host(descs, count, "GetResourceAllocationInfo");
     bx_xbox_host<ID3D12Device>(self)->GetResourceAllocationInfo(&result, mask, count, host.get());
     return result;
 }
@@ -90,8 +156,11 @@ D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_all
 D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_allocation_info1(
     void* self, UINT mask, UINT count, const D3D12_RESOURCE_DESC* descs, D3D12_RESOURCE_ALLOCATION_INFO1* each) {
     BX_D3D_TRACE("XboxDevice", "GetResourceAllocationInfo1");
-    const HostDescs<D3D12_RESOURCE_DESC> host(descs, count, "GetResourceAllocationInfo1");
     D3D12_RESOURCE_ALLOCATION_INFO result{};
+    if (console_allocation(bx_xbox_host<ID3D12Device>(self), mask, count, descs, &result, each, "GetResourceAllocationInfo1")) {
+        return result;
+    }
+    const HostDescs<D3D12_RESOURCE_DESC> host(descs, count, "GetResourceAllocationInfo1");
     bx_xbox_host<ID3D12Device4>(self)->GetResourceAllocationInfo1(&result, mask, count, host.get(), each);
     return result;
 }
@@ -99,8 +168,11 @@ D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_all
 D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_allocation_info2(
     void* self, UINT mask, UINT count, const D3D12_RESOURCE_DESC1* descs, D3D12_RESOURCE_ALLOCATION_INFO1* each) {
     BX_D3D_TRACE("XboxDevice", "GetResourceAllocationInfo2");
-    const HostDescs<D3D12_RESOURCE_DESC1> host(descs, count, "GetResourceAllocationInfo2");
     D3D12_RESOURCE_ALLOCATION_INFO result{};
+    if (console_allocation(bx_xbox_host<ID3D12Device>(self), mask, count, descs, &result, each, "GetResourceAllocationInfo2")) {
+        return result;
+    }
+    const HostDescs<D3D12_RESOURCE_DESC1> host(descs, count, "GetResourceAllocationInfo2");
     bx_xbox_host<ID3D12Device8>(self)->GetResourceAllocationInfo2(&result, mask, count, host.get(), each);
     return result;
 }

@@ -333,6 +333,59 @@ fn image_loads_and_gathers() {
     assert_eq!(t.layout, "FETCH 1\nUSE TEX 1\nUSE TEX 2\n");
 }
 
+/// image_sample_lz on a 3D texture (#718). MIMG `dim` 2 is SQ_RSRC_IMG_3D; a 3D sample reads
+/// three address registers, the normalized coordinates s, t and r, and `_lz` samples mip level 0
+/// (RDNA 2 ISA, MIMG). In HLSL that is `Texture3D.SampleLevel(sampler, float3, 0)`. A 2D sample of
+/// another texture in the same shader keeps its form. Textures come from root table 0 entries 1
+/// and 2. Encodings from llvm-mc (gfx1030).
+#[test]
+fn image_samples_on_3d_textures() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    // s_load_dwordx8 s[20:27], s[8:9], 0x20; s_load_dwordx8 s[28:35], s[8:9], 0x40;
+    // image_sample_lz v[0:2], v[4:6], s[28:35], s[36:39] dmask:0x7 dim:SQ_RSRC_IMG_3D;
+    // image_sample v3, v[4:5], s[20:27], s[36:39] dmask:0x1 dim:SQ_RSRC_IMG_2D;
+    // exp mrt0, v0, v1, v2, v3 done; s_endpgm
+    let ps = decode(&words(
+        "f40c0504 fa000020 f40c0704 fa000040 f09c0710 01270004 f0800108 01250304 f800080f 03020100 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    assert!(
+        h.contains("Texture3D<float4> tex2 : register(t2, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("Texture2D<float4> tex1 : register(t1, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains(
+            "{ float4 r = tex2.SampleLevel(smp0, float3(asfloat(v4), asfloat(v5), asfloat(v6)), 0);"
+        ),
+        "{h}"
+    );
+    assert!(h.contains("  v0 = asuint(r.x);"), "{h}");
+    assert!(h.contains("  v2 = asuint(r.z);"), "{h}");
+    assert!(
+        h.contains("{ float4 r = tex1.Sample(smp0, float2(asfloat(v4), asfloat(v5)));"),
+        "{h}"
+    );
+    assert!(h.contains("  v3 = asuint(r.x);"), "{h}");
+    assert_eq!(t.layout, "FETCH 1\nUSE TEX 1\nUSE TEX 2\n");
+}
+
+/// Sample forms still outside the model are refused, not translated as 2D: a cube map, and 16-bit
+/// (a16) addresses. Encodings from llvm-mc (gfx1030).
+#[test]
+fn refuses_cube_and_a16_samples() {
+    // s_load_dwordx8 s[20:27], s[8:9], 0x20;
+    // image_sample_lz v[0:3], v[4:6], s[20:27], s[36:39] dmask:0xf dim:SQ_RSRC_IMG_CUBE; s_endpgm
+    assert!(refusal(Stage::Pixel, "f40c0504 fa000020 f09c0f18 01250004 bf810000").is_some());
+    // image_sample_lz v[0:2], v[4:5], s[20:27], s[36:39] dmask:0x7 dim:SQ_RSRC_IMG_3D a16
+    assert!(refusal(Stage::Pixel, "f40c0504 fa000020 f09c0710 41250004 bf810000").is_some());
+}
+
 /// A pixel shader's HLSL from instruction words (no interpolated inputs).
 fn pixel_hlsl(hex: &str) -> String {
     let insts = decode(&words(hex)).unwrap();

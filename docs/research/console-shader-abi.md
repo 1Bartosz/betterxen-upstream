@@ -79,7 +79,18 @@ Recorded 2026-11-30, for the translator's root-signature layout (#715). Unlike t
 - **Table pointers are 32-bit.** The shader copies the next register away if it needs it, writes 0 to it, and loads through the pair (g2: `s_mov_b32 s9, 0`, then `s_load_dwordx4 s[0:3], s[8:9]`). For a table that is not first, it builds the pair in other registers (g5: `s2 = s9`, `s3 = 0`).
 - **Root buffers.** For a root SRV or CBV the shader builds the buffer descriptor itself: word 0 the low address, word 1 the high address OR the stride in bits 16 and up (`0x100000` for a 16-byte element), word 2 `-1`, word 3 `0x11014fac`. A structured-buffer read is `buffer_load_dwordx4 ..., idxen` with the element index; a root CBV is read with `s_buffer_load_dwordx4` at a byte offset.
 
-**Inferred:** the layout is a function of the root parameter list alone, so a translator that is given the list (type and number of 32-bit values per parameter) can tell which register holds which parameter. Not probed: root UAVs in graphics stages, more root data than fits in registers (the overflow path above), `D3D12XBOX_ROOT_SIGNATURE_FLAG_FORCE_MEMORY_BASED_ABI`, and the other graphics stages.
+**The memory-based form.** Two more probes set root flags that the target build's root signatures also set (the compiler accepts them as `RootFlags(XBOX_FORCE_MEMORY_BASED_ABI)` and `XBOX_FORCE_COMPUTE_2_SPILL_AREA`):
+
+| Probe | Root signature | Where the shader reads each parameter |
+| --- | --- | --- |
+| g6 (VS) | `RootFlags(XBOX_FORCE_MEMORY_BASED_ABI), SRV(t0)` | two dwords loaded from offset 0 of the root data in memory |
+| g7 (VS) | both flags, then the parameters of g2 | table pointer at offset 0; SRV address at 4; constants at 0xC and 0x10; CBV address at 0x14 |
+
+- The shader forms the address of the root data from `s0` (low dword) and the low 8 bits of `s1` (`s_and_b32 s3, s1, 0xff`), and reads every parameter from there with `s_load_dword` / `s_load_dwordx2`. No root data is read from `s8` and up.
+- The offsets are four bytes per root dword, in the same packed parameter order as the registers: a parameter that would be in `s(8 + d)` is at byte `4 * d`.
+- `s0:s1` as the address of the root data matches the overflow case seen on the other compiler path (p10 above).
+
+**Inferred:** the layout is a function of the root parameter list alone: each parameter has a root dword index, read from `s(8 + d)` or, in the memory-based form, from byte `4 * d` of the root data. A translator that is given the list (type and number of 32-bit values per parameter) can tell which parameter a shader reads. Not probed: root UAVs in graphics stages, more root data than fits in registers without the flag, what the upper bits of `s1` hold, and the other graphics stages.
 
 ## Open
 

@@ -31,12 +31,21 @@
  * Each is drawn into its own target and read back; the expected image is the texel formula above,
  * independent of the shim. Without the copy the texture is empty and the draw is black.
  *
+ * Three rounds of the two draws:
+ *   1. the linear texture's memory (one page) is PAGE_NOACCESS: its copy fails (logged), the
+ *      tiled texture is drawn;
+ *   2. at once, with the memory readable again: the failed copy is retried at this draw, not
+ *      after the 250 ms check interval, and both textures are drawn;
+ *   3. after the title rewrites the linear texture (a second texel formula) and 700 ms: the
+ *      changed texture is copied again and drawn with its new texels; the unchanged tiled texture
+ *      is not copied again (the stand-in XG counts one untiling in all three rounds).
+ *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
  * 14 CreateDescriptorHeap, 16 CreateRootSignature, 17 CreateConstantBufferView,
  * 18 CreateShaderResourceView, 20 CreateRenderTargetView, 27 CreateCommittedResource,
  * 36 CreateFence, 44 CreatePlacedResourceX, 46 CreatePlacedShaderResourceViewX, 48 CreateCommandQueueX, 73 CreateCommandListX,
  * 86 CreatePipelineState; resource 8 Map, 11 GetGPUVirtualAddress; descriptor heap 9
- * GetCPUDescriptorHandleForHeapStart; command list 9 Close, 12 DrawInstanced,
+ * GetCPUDescriptorHandleForHeapStart; command allocator 8 Reset; resource 9 Unmap; command list 9 Close, 10 Reset, 12 DrawInstanced,
  * 16 CopyTextureRegion, 20 IASetPrimitiveTopology, 21 RSSetViewports, 22 RSSetScissorRects,
  * 25 SetPipelineState, 26 ResourceBarrier, 32 SetDescriptorHeaps, 34 SetGraphicsRootSignature,
  * 36 SetGraphicsRootDescriptorTable, 48 IASetVertexBuffers, 50 OMSetRenderTargets,
@@ -63,7 +72,8 @@ constexpr int kDevCreateConstantBufferView = 17, kDevCreateShaderResourceView = 
 constexpr int kDevCreateCommittedResource = 27, kDevCreateFence = 36, kDevCreatePlacedResourceX = 44;
 constexpr int kDevCreatePlacedShaderResourceViewX = 46;
 constexpr int kDevCreateCommandQueueX = 48, kDevCreateCommandListX = 73, kDevCreatePipelineState = 86;
-constexpr int kResMap = 8, kResGetGpuVirtualAddress = 11, kHeapGetCpuStart = 9;
+constexpr int kResMap = 8, kResUnmap = 9, kResGetGpuVirtualAddress = 11, kHeapGetCpuStart = 9;
+constexpr int kAllocatorReset = 8, kListReset = 10;
 constexpr int kListClose = 9, kListDrawInstanced = 12, kListCopyTextureRegion = 16;
 constexpr int kListIASetPrimitiveTopology = 20, kListRSSetViewports = 21, kListRSSetScissorRects = 22;
 constexpr int kListSetPipelineState = 25, kListResourceBarrier = 26, kListSetDescriptorHeaps = 32;
@@ -134,6 +144,9 @@ using CreatePlacedSrvXFn = void(STDMETHODCALLTYPE*)(void*, void*, const void*, D
 using CreateCbvFn = void(STDMETHODCALLTYPE*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreateStreamFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
 using MapFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RANGE*, void**);
+using UnmapFn = void(STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RANGE*);
+using ResetAllocatorFn = HRESULT(STDMETHODCALLTYPE*)(void*);
+using ResetListFn = HRESULT(STDMETHODCALLTYPE*)(void*, void*, void*);
 using GetGpuVaFn = D3D12_GPU_VIRTUAL_ADDRESS(STDMETHODCALLTYPE*)(void*);
 using CloseFn = HRESULT(STDMETHODCALLTYPE*)(void*);
 using DrawFn = void(STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT, UINT);
@@ -236,10 +249,11 @@ struct Stream {
     }
 };
 
-/* Texel (x, y) of the test texture, as R8G8B8A8 bytes. */
-void texel(UINT x, UINT y, uint8_t out[4]) {
-    out[0] = x < kSize / 2 ? 255 : 0;
-    out[1] = static_cast<uint8_t>(16 * y);
+/* Texel (x, y) of the test texture, as R8G8B8A8 bytes. Variant 1 is what the title writes later:
+   red swapped between the halves and green reversed. */
+void texel(UINT x, UINT y, uint8_t out[4], int variant = 0) {
+    out[0] = (x < kSize / 2) == (variant == 0) ? 255 : 0;
+    out[1] = static_cast<uint8_t>(variant == 0 ? 16 * y : 255 - 16 * y);
     out[2] = static_cast<uint8_t>(16 * x);
     out[3] = 255;
 }
@@ -265,13 +279,13 @@ size_t count_of(const std::string& text, const char* needle) {
 }
 
 /* Pixels of a read-back R8G8B8A8 image that differ from the texture by more than 2 in a channel. */
-unsigned wrong_pixels(const uint8_t* pixels, const char* name) {
+unsigned wrong_pixels(const uint8_t* pixels, const char* name, int variant = 0) {
     unsigned wrong = 0;
     for (UINT y = 0; y < kSize; ++y) {
         for (UINT x = 0; x < kSize; ++x) {
             const uint8_t* p = pixels + static_cast<size_t>(y) * kReadPitch + static_cast<size_t>(x) * 4;
             uint8_t want[4];
-            texel(x, y, want);
+            texel(x, y, want, variant);
             bool ok = true;
             for (int c = 0; c < 4; ++c) ok = ok && std::abs(p[c] - want[c]) <= 2;
             if (!ok) {
@@ -529,66 +543,112 @@ int main() {
     const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(kSize), static_cast<float>(kSize), 0, 1};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(kSize), static_cast<LONG>(kSize)};
     const FLOAT grey[4] = {0.5f, 0.5f, 0.5f, 0.5f};
-    void* heaps[] = {view_heap};
-    slot<SetHeapsFn>(list, kListSetDescriptorHeaps)(list, 1, heaps);
-    slot<SetObjectFn>(list, kListSetGraphicsRootSignature)(list, root);
-    slot<ViewportsFn>(list, kListRSSetViewports)(list, 1, &viewport);
-    slot<ScissorsFn>(list, kListRSSetScissorRects)(list, 1, &scissor);
-    slot<SetVbFn>(list, kListIASetVertexBuffers)(list, 0, 1, &vbv);
-    slot<TopologyFn>(list, kListIASetPrimitiveTopology)(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    slot<SetObjectFn>(list, kListSetPipelineState)(list, pipeline);
-    for (int i = 0; i < 2; ++i) {
-        slot<SetTableFn>(list, kListSetGraphicsRootDescriptorTable)(list, 0, tables[i]);
-        slot<SetTargetsFn>(list, kListOMSetRenderTargets)(list, 1, &rtvs[i], FALSE, nullptr);
-        slot<ClearFn>(list, kListClearRenderTargetView)(list, rtvs[i], grey, 0, nullptr);
-        slot<DrawFn>(list, kListDrawInstanced)(list, 6, 1, 0, 0);
-    }
-    for (int i = 0; i < 2; ++i) {
-        D3D12_RESOURCE_BARRIER to_copy{};
-        to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        to_copy.Transition.pResource = static_cast<ID3D12Resource*>(targets[i]);
-        to_copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        slot<BarrierFn>(list, kListResourceBarrier)(list, 1, &to_copy);
-        D3D12_TEXTURE_COPY_LOCATION dst{};
-        dst.pResource = static_cast<ID3D12Resource*>(readbacks[i]);
-        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, kSize, kSize, 1, kReadPitch};
-        D3D12_TEXTURE_COPY_LOCATION src{};
-        src.pResource = static_cast<ID3D12Resource*>(targets[i]);
-        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        slot<CopyTextureFn>(list, kListCopyTextureRegion)(list, &dst, 0, 0, 0, &src, nullptr);
-    }
-    CHECK(slot<CloseFn>(list, kListClose)(list) == S_OK, "list Close");
-
-    void* lists[] = {list};
-    slot<ExecuteFn>(queue, kQueueExecuteCommandLists)(queue, 1, lists);
-    CHECK(slot<QueueSignalFn>(queue, kQueueSignal)(queue, fence, 1) == S_OK, "queue Signal");
-    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    CHECK(slot<FenceEventFn>(fence, kFenceSetEventOnCompletion)(fence, 1, done) == S_OK, "fence event");
-    CHECK(WaitForSingleObject(done, 20000) == WAIT_OBJECT_0, "GPU work completes");
-    CloseHandle(done);
-
-    const char* names[2] = {"linear (0x100)", "tiled through XG (0x105)"};
-    for (int i = 0; i < 2; ++i) {
+    // One round: both textures drawn into their targets, then read back.
+    auto run_round = [&](int round) -> bool {
+        if (round > 1) {
+            slot<ResetAllocatorFn>(allocator, kAllocatorReset)(allocator);
+            slot<ResetListFn>(list, kListReset)(list, allocator, nullptr);
+        }
+        void* heaps[] = {view_heap};
+        slot<SetHeapsFn>(list, kListSetDescriptorHeaps)(list, 1, heaps);
+        slot<SetObjectFn>(list, kListSetGraphicsRootSignature)(list, root);
+        slot<ViewportsFn>(list, kListRSSetViewports)(list, 1, &viewport);
+        slot<ScissorsFn>(list, kListRSSetScissorRects)(list, 1, &scissor);
+        slot<SetVbFn>(list, kListIASetVertexBuffers)(list, 0, 1, &vbv);
+        slot<TopologyFn>(list, kListIASetPrimitiveTopology)(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        slot<SetObjectFn>(list, kListSetPipelineState)(list, pipeline);
+        for (int i = 0; i < 2; ++i) {
+            if (round > 1) {   // back from the previous round's copy
+                D3D12_RESOURCE_BARRIER to_rt{};
+                to_rt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                to_rt.Transition.pResource = static_cast<ID3D12Resource*>(targets[i]);
+                to_rt.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                to_rt.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                to_rt.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                slot<BarrierFn>(list, kListResourceBarrier)(list, 1, &to_rt);
+            }
+            slot<SetTableFn>(list, kListSetGraphicsRootDescriptorTable)(list, 0, tables[i]);
+            slot<SetTargetsFn>(list, kListOMSetRenderTargets)(list, 1, &rtvs[i], FALSE, nullptr);
+            slot<ClearFn>(list, kListClearRenderTargetView)(list, rtvs[i], grey, 0, nullptr);
+            slot<DrawFn>(list, kListDrawInstanced)(list, 6, 1, 0, 0);
+        }
+        for (int i = 0; i < 2; ++i) {
+            D3D12_RESOURCE_BARRIER to_copy{};
+            to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_copy.Transition.pResource = static_cast<ID3D12Resource*>(targets[i]);
+            to_copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            slot<BarrierFn>(list, kListResourceBarrier)(list, 1, &to_copy);
+            D3D12_TEXTURE_COPY_LOCATION dst{};
+            dst.pResource = static_cast<ID3D12Resource*>(readbacks[i]);
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, kSize, kSize, 1, kReadPitch};
+            D3D12_TEXTURE_COPY_LOCATION src{};
+            src.pResource = static_cast<ID3D12Resource*>(targets[i]);
+            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            slot<CopyTextureFn>(list, kListCopyTextureRegion)(list, &dst, 0, 0, 0, &src, nullptr);
+        }
+        CHECK(slot<CloseFn>(list, kListClose)(list) == S_OK, "round %d: list Close", round);
+        void* lists[] = {list};
+        slot<ExecuteFn>(queue, kQueueExecuteCommandLists)(queue, 1, lists);
+        CHECK(slot<QueueSignalFn>(queue, kQueueSignal)(queue, fence, static_cast<UINT64>(round)) == S_OK, "round %d: queue Signal", round);
+        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        CHECK(slot<FenceEventFn>(fence, kFenceSetEventOnCompletion)(fence, static_cast<UINT64>(round), done) == S_OK, "round %d: fence event",
+              round);
+        const bool ok = WaitForSingleObject(done, 20000) == WAIT_OBJECT_0;
+        CHECK(ok, "round %d: GPU work completes", round);
+        CloseHandle(done);
+        return ok;
+    };
+    // The image of texture i in its target after the last round: 0 when it matches `variant`.
+    auto check = [&](int round, int i, int variant) {
+        static const char* names[2] = {"linear (0x100)", "tiled through XG (0x105)"};
         void* result = nullptr;
         hr = slot<MapFn>(readbacks[i], kResMap)(readbacks[i], 0, nullptr, &result);
-        CHECK(hr == S_OK && result, "readback %d Map hr=0x%08lx", i, static_cast<unsigned long>(hr));
-        if (!result) return 1;
-        const unsigned wrong = wrong_pixels(static_cast<const uint8_t*>(result), names[i]);
-        CHECK(wrong == 0, "the draw of the %s texture in title memory shows its texels: %u of %u pixel(s) differ", names[i], wrong,
-              kSize * kSize);
+        CHECK(hr == S_OK && result, "round %d: readback %d Map hr=0x%08lx", round, i, static_cast<unsigned long>(hr));
+        if (!result) return;
+        const unsigned wrong = wrong_pixels(static_cast<const uint8_t*>(result), names[i], variant);
+        CHECK(wrong == 0, "round %d: the draw of the %s texture in title memory shows its texels (variant %d): %u of %u pixel(s) differ",
+              round, names[i], variant, wrong, kSize * kSize);
+        slot<UnmapFn>(readbacks[i], kResUnmap)(readbacks[i], 0, nullptr);
+    };
+
+    // Round 1: the linear texture's memory cannot be read yet (one 4 KiB page), so its copy fails;
+    // the tiled one is copied.
+    DWORD old_protect = 0;
+    CHECK(VirtualProtect(linear_bytes, 4096, PAGE_NOACCESS, &old_protect), "VirtualProtect(PAGE_NOACCESS)");
+    if (!run_round(1)) return 1;
+    check(1, 1, 0);
+    // Round 2, at once (well within the 250 ms check interval): the memory is readable again and
+    // the failed copy is retried at the next draw.
+    CHECK(VirtualProtect(linear_bytes, 4096, PAGE_READWRITE, &old_protect), "VirtualProtect(PAGE_READWRITE)");
+    if (!run_round(2)) return 1;
+    check(2, 0, 0);
+    check(2, 1, 0);
+    // Round 3: the title rewrites the linear texture; the tiled one is unchanged. After the check
+    // interval a draw copies the changed texture again and not the other one.
+    for (UINT y = 0; y < kSize; ++y) {
+        for (UINT x = 0; x < kSize; ++x) texel(x, y, linear_bytes + static_cast<size_t>(y) * kLinearPitch + static_cast<size_t>(x) * 4, 1);
     }
-    CHECK(fake_copies && fake_copies() >= 1, "the tiled texture was untiled through XG's CopyFromSubresource (%ld)",
+    Sleep(700);
+    if (!run_round(3)) return 1;
+    check(3, 0, 1);
+    check(3, 1, 0);
+    CHECK(fake_copies && fake_copies() == 1, "the tiled texture was untiled through XG's CopyFromSubresource once (%ld)",
           fake_copies ? fake_copies() : -1L);
 
     const std::string log = read_log();
     if (!log.empty()) {
         const std::string mine = log.substr(before.size() <= log.size() ? before.size() : 0);
         CHECK(count_of(mine, "console_descriptor") == 0, "every table entry read was found through its marker");
-        CHECK(count_of(mine, "\"event\":\"texture_contents\"") == 2, "each texture's copy is logged once (%zu)",
-              count_of(mine, "\"event\":\"texture_contents\""));
+        CHECK(count_of(mine, "hr=0x80070005") == 1, "the copy from unreadable memory fails once, logged (%zu)",
+              count_of(mine, "hr=0x80070005"));
+        CHECK(count_of(mine, "subresource(s), hr=0x00000000") == 2,
+              "two first copies succeed: the tiled one, and the linear one on retry (%zu)",
+              count_of(mine, "subresource(s), hr=0x00000000"));
+        CHECK(count_of(mine, "copied again: its title memory changed") == 1, "only the changed texture is copied again (%zu)",
+              count_of(mine, "copied again: its title memory changed"));
         CHECK(count_of(mine, "CreatePlacedResourceX(texture contents)") == 0,
               "no texture-contents stub is logged with translation on (%zu)", count_of(mine, "CreatePlacedResourceX(texture contents)"));
     } else {

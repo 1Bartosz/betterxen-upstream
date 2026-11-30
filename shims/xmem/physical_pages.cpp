@@ -38,10 +38,11 @@ ULONG64 page_offset(const Page* page) {
     return static_cast<ULONG64>(page - page->block->entries) * small_page;
 }
 
-// A run of `pages` consecutive pages of one block (offsets page..page+pages-1), mapped as one view
-// at `address`. A title maps its page pool in long runs; one view per run keeps the number of
-// placeholder splits and MapViewOfFile3 calls (each a Wine server round trip) proportional to the
-// runs, not the pages. Unmapping part of a run unmaps the view and maps the remaining sub-runs again.
+// `pages` consecutive pages of one block (offsets page..page+pages-1), mapped as one view at
+// `address`. Every view holds one 64 KB page (#729): a view cannot be split, so remapping some
+// pages of a multi-page view would unmap the others for a moment, while the console's page-table
+// update is atomic. One view per page costs one placeholder split and one MapViewOfFile3 (a Wine
+// server round trip) per page, which the title pays once for its page pool at boot.
 struct View {
     Page* page;
     SIZE_T pages;
@@ -97,8 +98,8 @@ struct Lock {
     ~Lock() { ReleaseSRWLockExclusive(&memory_lock); }
 };
 
-// Replacing part of a mapped view can leave a temporary gap across that view
-// while its remaining runs are restored. DirectStorage holds remap_lock shared
+// Remapping a page unmaps it before the new page is mapped in its slot, a short
+// gap in that slot only (other pages keep their own views). DirectStorage holds remap_lock shared
 // while accessing title memory. Mapping and freeing take it exclusively during
 // replacement. Acquire it before memory_lock to keep the lock order consistent.
 SRWLOCK remap_lock = SRWLOCK_INIT;
@@ -253,10 +254,10 @@ void publish(View* pending) {
 }
 
 // Maps the run [first, first + pages) at `address` inside a reservation. The range may cover one
-// placeholder or several (left by earlier mappings); each placeholder piece inside it is split out
-// where it extends past the range and replaced with one view, so a range inside one placeholder
-// becomes one view. Returns the unlinked chain of views (through `next`) and its tail in *tail,
-// or nullptr with the error set and nothing mapped.
+// placeholder or several (left by earlier mappings); the range is split into one placeholder per
+// 64 KB page and each is replaced with its own view (#729), so a later remap of some of these
+// pages never unmaps the others. Returns the unlinked chain of views (through `next`) and its tail
+// in *tail, or nullptr with the error set and nothing mapped.
 View* map_run(Page* first, SIZE_T pages, BYTE* address, DWORD protect, View** tail = nullptr) {
     const PlaceholderApi& api = placeholder_api();
     const uintptr_t begin = reinterpret_cast<uintptr_t>(address);
@@ -271,6 +272,7 @@ View* map_run(Page* first, SIZE_T pages, BYTE* address, DWORD protect, View** ta
             const uintptr_t region_end = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
             if (region_end < piece_end) piece_end = region_end;
         }
+        if (piece_end - at > small_page) piece_end = at + small_page;
         const SIZE_T piece_pages = (piece_end - at) / small_page;
         Page* piece_first = first + (at - begin) / small_page;
         auto* view = new (std::nothrow) View{piece_first, piece_pages, reinterpret_cast<BYTE*>(at), nullptr, true};
@@ -299,15 +301,10 @@ View* map_run(Page* first, SIZE_T pages, BYTE* address, DWORD protect, View** ta
     return head;
 }
 
-// The protection of the reservation holding `view` (the view was mapped with it).
-DWORD view_protect(const View* view) {
-    const Reservation* r = find_reservation(view_begin(view), view_end(view));
-    return r ? r->protect : PAGE_READWRITE;
-}
-
-// Unmaps the pages of *link for which removed(page, page_address) is true. A view losing every
-// page is removed; one losing some (only in a reservation) is unmapped and its remaining sub-runs
-// are mapped again in its place. On return *link is the first view after the ones handled.
+// Unmaps the pages of *link for which removed(page, page_address) is true. Every view holds one
+// page (#729), so a view is removed whole or kept; a view is never split and mapped back, which
+// would take pages out that the caller did not remove. On return *link is the first view after the
+// ones handled.
 template <class Removed>
 bool drop_pages(View**& link, Removed removed) {
     View* view = *link;
@@ -318,37 +315,8 @@ bool drop_pages(View**& link, Removed removed) {
         return true;
     }
     if (gone == view->pages) return remove_view(link);
-    if (!view->preserve) {   // a span mapped without a reservation is unmapped as a whole
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return false;
-    }
-    const DWORD protect = view_protect(view);
-    Page* first = view->page;
-    const SIZE_T pages = view->pages;
-    BYTE* address = view->address;
-    if (!remove_view(link)) return false;
-    for (SIZE_T i = 0; i < pages;) {
-        if (removed(first + i, reinterpret_cast<uintptr_t>(address) + i * small_page)) {
-            ++i;
-            continue;
-        }
-        SIZE_T j = i + 1;
-        while (j < pages && !removed(first + j, reinterpret_cast<uintptr_t>(address) + j * small_page)) ++j;
-        View* kept_tail = nullptr;
-        View* kept = map_run(first + i, j - i, address + i * small_page, protect, &kept_tail);
-        if (!kept) {
-            char detail[128];
-            std::snprintf(detail, sizeof(detail), "remapping %llu kept pages after a partial unmap failed error=%lu",
-                          static_cast<unsigned long long>(j - i), static_cast<unsigned long>(GetLastError()));
-            bx_log_emit(BX_LOG_ERROR, "xmem", "physical_remap_failed", detail);
-            return false;
-        }
-        kept_tail->next = *link;
-        *link = kept;
-        link = &kept_tail->next;
-        i = j;
-    }
-    return true;
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return false;
 }
 
 // Unmaps every mapped page in [begin, end). Views in a reservation keep its placeholder.
@@ -365,7 +333,7 @@ bool unmap_range(uintptr_t begin, uintptr_t end) {
 }
 
 // Maps `count` pages (any order, duplicates allowed) at consecutive slots from `address`, one view
-// per run of consecutive pages of one block. On failure nothing stays mapped and the error is set.
+// per page. On failure nothing stays mapped and the error is set.
 bool map_pages(Page* const* pages, SIZE_T count, BYTE* address, DWORD protect) {
     View* done = nullptr;
     for (SIZE_T i = 0; i < count;) {

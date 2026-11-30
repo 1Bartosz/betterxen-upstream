@@ -55,9 +55,11 @@ enum Prov {
     /// Loaded through a descriptor whose own origin is not modelled (sampler tables).
     Smp(String),
     VertexBuffer(u32),
-    ConstantBuffer(u32),
-    Texture(u32),
-    CbWord(u32, u32),
+    /// A constant-buffer descriptor: entry `.1` of root parameter `.0`'s table.
+    ConstantBuffer(u32, u32),
+    /// A texture descriptor: entry `.1` of root parameter `.0`'s table.
+    Texture(u32, u32),
+    CbWord(u32, u32, u32),
 }
 
 /// A vertex input element the host input layout provides.
@@ -161,6 +163,10 @@ pub const SOP2_UINT: &[(&str, &str)] = &[
     ("s_sub_i32", "({a} - {b})"),
     ("s_min_i32", "(uint)min((int){a}, (int){b})"),
     ("s_max_i32", "(uint)max((int){a}, (int){b})"),
+    (
+        "s_mul_hi_u32",
+        "(uint)(((uint64_t){a} * (uint64_t){b}) >> 32)",
+    ),
 ];
 
 /// One-source conversions from a uint expression `{a}` to a float result.
@@ -224,6 +230,23 @@ fn base_name(name: &str) -> (&str, &str) {
     }
 }
 
+/// The user-data SGPRs that hold root-parameter descriptor-table pointers: s8 is root parameter
+/// 0's table, s9 root parameter 1's, and so on (inference from the console compiler's listings and
+/// the target build: tables are read through `s_mov_b32 sN, s(8+k); s_mov_b32 sN+1, 0`).
+const FIRST_TABLE_SGPR: u16 = 8;
+const TABLE_COUNT: u16 = 8;
+
+/// The HLSL name suffix of entry `entry` of root parameter `table`'s table: `{entry}` for table 0
+/// (the names the prototype used), `{table}_{entry}` for the others. Registers are entry `entry`
+/// in space `100 + table`.
+fn res_suffix(table: u32, entry: u32) -> String {
+    if table == 0 {
+        format!("{entry}")
+    } else {
+        format!("{table}_{entry}")
+    }
+}
+
 fn fill(template: &str, a: &str, b: &str) -> String {
     template.replace("{a}", a).replace("{b}", b)
 }
@@ -239,8 +262,9 @@ pub struct Translator {
     pub stage: Stage,
     lines: Vec<String>,
     sprov: HashMap<u16, Prov>,
-    pub cbs: BTreeSet<u32>,
-    pub textures: BTreeSet<u32>,
+    /// (root parameter, table entry) of every constant buffer and texture read.
+    pub cbs: BTreeSet<(u32, u32)>,
+    pub textures: BTreeSet<(u32, u32)>,
     pub inputs: Vec<InputElement>,
     pub attrs: BTreeSet<u32>,
     exports: BTreeMap<String, Vec<String>>,
@@ -412,6 +436,9 @@ impl Translator {
     }
 
     fn table_of(&self, base: &Operand) -> Result<&'static str, Unsupported> {
+        const ROOT_TABLES: [&str; TABLE_COUNT as usize] = [
+            "root0", "root1", "root2", "root3", "root4", "root5", "root6", "root7",
+        ];
         let Some((n, _)) = base.sgpr() else {
             return refuse(format!("descriptor load from {base}"));
         };
@@ -419,8 +446,10 @@ impl Translator {
         if p == Prov::Sgpr(0) && self.stage == Stage::Vertex {
             return Ok("vbtable");
         }
-        if p == Prov::Sgpr(8) {
-            return Ok("root0");
+        if let Prov::Sgpr(r) = p
+            && (FIRST_TABLE_SGPR..FIRST_TABLE_SGPR + TABLE_COUNT).contains(&r)
+        {
+            return Ok(ROOT_TABLES[usize::from(r - FIRST_TABLE_SGPR)]);
         }
         refuse(format!("descriptor load from '{base}' (provenance {p:?})"))
     }
@@ -444,14 +473,27 @@ impl Translator {
         let off = match inst.ops[2] {
             Operand::Imm(off) => off as u32,
             Operand::Special("null") => 0, // no offset
+            // A computed descriptor index. A 4-dword descriptor is kept as before (unknown
+            // origin; an error only if it is later read as a constant buffer). An 8-dword one is
+            // an indexed texture array, not modelled.
+            _ if ndw == 4 => {
+                for i in 0..ndw {
+                    self.sprov.insert(d + i, Prov::Smp(inst.ops[1].to_string()));
+                }
+                return Ok(());
+            }
             _ => return refuse(format!("register offset in '{inst}'")),
         };
+        let root = table
+            .strip_prefix("root")
+            .and_then(|k| k.parse::<u32>().ok())
+            .unwrap_or(0);
         let prov = if table == "vbtable" {
             Prov::VertexBuffer(off / 16)
         } else if ndw == 4 {
-            Prov::ConstantBuffer(off / 32)
+            Prov::ConstantBuffer(root, off / 32)
         } else if ndw == 8 {
-            Prov::Texture(off / 32)
+            Prov::Texture(root, off / 32)
         } else {
             return refuse(format!("'{inst}'"));
         };
@@ -468,21 +510,41 @@ impl Translator {
         let (desc, _) = inst.ops[1]
             .sgpr()
             .ok_or_else(|| Unsupported(format!("descriptor in '{inst}'")))?;
-        let cb = match self.sprov.get(&desc) {
-            Some(Prov::ConstantBuffer(cb)) => *cb,
+        let (table, cb) = match self.sprov.get(&desc) {
+            Some(Prov::ConstantBuffer(t, cb)) => (*t, *cb),
             p => return refuse(format!("s_buffer_load from {p:?}")),
         };
-        self.cbs.insert(cb);
-        let off = match inst.ops[2] {
-            Operand::Imm(off) => off,
-            Operand::Special("null") => 0, // no offset
+        self.cbs.insert((table, cb));
+        let name = res_suffix(table, cb);
+        // The byte offset is an immediate, or a register (an index computed by the shader). The
+        // immediate offset of the SMEM encoding is added to the register (decode keeps it in
+        // mods.offset).
+        let base: Result<u32, String> = match inst.ops[2] {
+            Operand::Imm(off) => Ok(off as u32),
+            Operand::Special("null") => Ok(0),
+            Operand::Sgpr { n, count: 1 } => {
+                self.used_s.insert(n);
+                Err(if inst.mods.offset != 0 {
+                    format!("((s{n} + {}u) >> 2)", inst.mods.offset)
+                } else {
+                    format!("(s{n} >> 2)")
+                })
+            }
             _ => return refuse(format!("register offset in '{inst}'")),
         };
         for i in 0..ndw {
-            let word = off as u32 / 4 + i;
             let reg = d + i as u16;
-            self.sprov.insert(reg, Prov::CbWord(cb, word));
-            self.emit(format!("s{reg} = cb{cb}_word({word});"));
+            match &base {
+                Ok(off) => {
+                    let word = off / 4 + i;
+                    self.sprov.insert(reg, Prov::CbWord(table, cb, word));
+                    self.emit(format!("s{reg} = cb{name}_word({word});"));
+                }
+                Err(index) => {
+                    self.sprov.insert(reg, Prov::Unknown);
+                    self.emit(format!("s{reg} = cb{name}_word({index} + {i}u);"));
+                }
+            }
             self.used_s.insert(reg);
         }
         Ok(())
@@ -496,11 +558,12 @@ impl Translator {
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
         let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
-        if let Some(Prov::ConstantBuffer(cb)) = self.sprov.get(&rsrc).cloned()
+        if let Some(Prov::ConstantBuffer(table, cb)) = self.sprov.get(&rsrc).cloned()
             && inst.mods.offset == 0
         {
-            // An indexed load from a buffer bound through the root table: element i is 16 bytes.
-            self.cbs.insert(cb);
+            // An indexed load from a buffer bound through a root table: element i is 16 bytes.
+            self.cbs.insert((table, cb));
+            let cb = res_suffix(table, cb);
             let idx = self.src(&inst.ops[1].clone(), false, false)?;
             let t = self.ntmp;
             for i in 0..usize::from(count) {
@@ -750,7 +813,7 @@ impl Translator {
                 };
                 self.fetch(inst, format, float)?;
             }
-            "v_fmac_f32_e32" => {
+            "v_fmac_f32_e32" | "v_fmac_f32_e64" => {
                 let d = self.dst(&ops[0])?;
                 let a = self.source(inst, 0, true)?;
                 let b = self.source(inst, 1, true)?;
@@ -900,7 +963,9 @@ impl Translator {
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
         let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
         let tex = match self.sprov.get(&rsrc) {
-            Some(Prov::Texture(t)) if inst.mods.dim == 1 && inst.mods.dmask != 0 => *t,
+            Some(Prov::Texture(table, t)) if inst.mods.dim == 1 && inst.mods.dmask != 0 => {
+                (*table, *t)
+            }
             _ => return refuse(format!("'{inst}'")),
         };
         let comps: Vec<&str> = (0..4)
@@ -911,6 +976,7 @@ impl Translator {
             return refuse(format!("dmask and destination size differ: '{inst}'"));
         }
         self.textures.insert(tex);
+        let tex = res_suffix(tex.0, tex.1);
         self.used_v.insert(c);
         self.used_v.insert(c + 1);
         let coords = format!("float2(asfloat(v{c}), asfloat(v{}))", c + 1);
@@ -972,17 +1038,21 @@ impl Translator {
 
     fn resources(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for cb in &self.cbs {
+        for &(table, entry) in &self.cbs {
+            let n = res_suffix(table, entry);
+            let space = 100 + table;
             out.push(format!(
-                "cbuffer CB{cb} : register(b{cb}, space100) {{ uint4 cb{cb}[4096]; }};"
+                "cbuffer CB{n} : register(b{entry}, space{space}) {{ uint4 cb{n}[4096]; }};"
             ));
             out.push(format!(
-                "uint cb{cb}_word(uint w) {{ return cb{cb}[w >> 2][w & 3]; }}"
+                "uint cb{n}_word(uint w) {{ return cb{n}[w >> 2][w & 3]; }}"
             ));
         }
-        for t in &self.textures {
+        for &(table, entry) in &self.textures {
+            let n = res_suffix(table, entry);
+            let space = 100 + table;
             out.push(format!(
-                "Texture2D<float4> tex{t} : register(t{t}, space100);"
+                "Texture2D<float4> tex{n} : register(t{entry}, space{space});"
             ));
         }
         if !self.textures.is_empty() {
@@ -1112,11 +1182,20 @@ pub fn translate_pair(vs: &[Inst], ps: &[Inst]) -> Result<Translation, Unsupport
             e.offset
         ));
     }
-    for cb in vt.cbs.union(&pt.cbs) {
-        layout.push_str(&format!("USE CB {cb}\n"));
+    // `USE CB <entry>` / `USE TEX <entry>` for root parameter 0 (the prototype's lines); other
+    // root parameters add the parameter first: `USE CB <root parameter> <entry>`.
+    let use_line = |kind: &str, (table, entry): (u32, u32)| {
+        if table == 0 {
+            format!("USE {kind} {entry}\n")
+        } else {
+            format!("USE {kind} {table} {entry}\n")
+        }
+    };
+    for &cb in vt.cbs.union(&pt.cbs) {
+        layout.push_str(&use_line("CB", cb));
     }
-    for tex in vt.textures.union(&pt.textures) {
-        layout.push_str(&format!("USE TEX {tex}\n"));
+    for &tex in vt.textures.union(&pt.textures) {
+        layout.push_str(&use_line("TEX", tex));
     }
     Ok(Translation {
         vs_hlsl,

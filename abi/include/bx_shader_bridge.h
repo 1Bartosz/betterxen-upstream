@@ -81,9 +81,11 @@ void bx_shader_free_buffer(uint8_t* ptr, size_t len);
  *
  * The inputs are the two stages as the title hands them to a pipeline: RDNA 2 code in the
  * console's shader container, or the bare code. d3d12_xs calls this when such a pipeline is
- * first drawn, compiles the HLSL with the public DXC (entry point `main`, profiles `vs_6_0` and
- * `ps_6_0`) and keeps the result on disk under `<vs_key>_<ps_key>` (16 lower-case hex digits
- * each).
+ * first drawn and compiles the HLSL with a DXC library (entry point `main`, profiles `vs_6_0`
+ * and `ps_6_0`). The two keys identify the pair, in logs and wherever a caller wants a name for
+ * it (`<vs_key>_<ps_key>`, 16 lower-case hex digits each). How compiled shaders are cached is the
+ * caller's business: d3d12_xs names them by a hash of the HLSL, so that a change of the
+ * translator can never reuse an old result.
  *
  * All text is UTF-8 without a terminator. A buffer that is not NULL belongs to the caller, who
  * frees it with bx_shader_free_buffer(ptr, len); bx_shader_free_pair_translation frees all of
@@ -123,7 +125,9 @@ typedef struct bx_shader_pair_translation {
 /*
  * BX_SHADER_OK: translated. BX_SHADER_ERR_UNSUPPORTED: an input uses something not modelled
  * (`reason` says what); the pipeline then stays untranslated. BX_SHADER_ERR_INVALID_BLOB: a NULL
- * or empty input, a NULL `out`, or an input that is not console shader code.
+ * or empty input, a NULL `out`, or an input in a `DXBC` container that holds no console code.
+ * Bare code has no magic to check: bytes that are not shader code are decoded as code and come
+ * back BX_SHADER_ERR_UNSUPPORTED (an unknown or unmodelled instruction), not invalid.
  * BX_SHADER_ERR_TRANSLATE: an internal failure. `*out` is cleared first in every case.
  * Thread-safe; holds no state between calls.
  */

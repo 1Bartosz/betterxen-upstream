@@ -8,7 +8,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
+
+/* HLSL to DXIL with the GDK's PC dxcompiler.dll (entry `main`, vs_6_0 or ps_6_0), through the same
+   disk cache as translated shaders. False with the reason in `why` when there is no compiler or it
+   refuses the source. */
+bool bx_console_compile_hlsl(const char* source, bool pixel, std::vector<uint8_t>& out, std::string& why);
 
 /* True when BX_CONSOLE_SHADERS=1 (opt-in while the draw path is being completed). */
 bool bx_console_shaders_enabled();

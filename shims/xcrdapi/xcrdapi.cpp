@@ -456,6 +456,79 @@ CopyResult copy_staged(HANDLE file, const Request& request) {
     return staged.finish(win32_error());
 }
 
+/* A title may read only the first part of a compressed block: the stream then holds more than
+   DestinationSize bytes. The whole stream is decoded and checked (Adler-32), and its first
+   `output_size` bytes are delivered. A stream shorter than the destination stays an error. */
+BxInflateResult inflate_first_part(const uint8_t* compressed, const Request& request) {
+    const size_t capacity = static_cast<size_t>(request.output_size) * 64 + 0x40000;
+    auto* whole = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, capacity));
+    if (!whole) return BxInflateResult::output_mismatch;
+    size_t produced = 0;
+    BxInflateResult r = bx_zlib_inflate_any(compressed, request.size, whole, capacity, &produced);
+    if (r == BxInflateResult::ok && produced > request.output_size) {
+        std::memcpy(request.destination, whole, request.output_size);
+    } else if (r == BxInflateResult::ok) {
+        r = BxInflateResult::output_mismatch;
+    }
+    static std::atomic<UINT> logged{0};
+    if (logged.fetch_add(1) < 16) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "zlib stream of %lu bytes holds %llu bytes, destination %lu: %s", request.size,
+                      static_cast<unsigned long long>(produced), request.output_size,
+                      r == BxInflateResult::ok ? "first part delivered" : bx_inflate_result_name(r));
+        bx_log_emit(r == BxInflateResult::ok ? BX_LOG_INFO : BX_LOG_WARN, "xcrdapi", "dstorage_zlib_partial", detail);
+    }
+    HeapFree(GetProcessHeap(), 0, whole);
+    return r;
+}
+
+/* BCPack (Xbox texture block compression, DSTORAGE_BCPACK_MODE). The codec is Microsoft's
+   BCPack.dll from the GDK's PC tools, loaded from BX_BCPACK_DLL when set (each collaborator's own
+   GDK; never shipped). Its documented entry point (GDK BCPack.h): BCPackDecompress(bcIndex,
+   output, outputSize, packed, packedSize). Without it, BCPack requests stay refused (E_NOTIMPL). */
+using BcpackDecompressFn = HRESULT(__cdecl*)(size_t, void*, size_t, const void*, size_t);
+BcpackDecompressFn bcpack_decompress() {
+    static const BcpackDecompressFn fn = [] {
+        wchar_t path[MAX_PATH];
+        const DWORD n = GetEnvironmentVariableW(L"BX_BCPACK_DLL", path, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) return static_cast<BcpackDecompressFn>(nullptr);
+        HMODULE dll = LoadLibraryW(path);
+        auto found = dll ? reinterpret_cast<BcpackDecompressFn>(reinterpret_cast<void*>(GetProcAddress(dll, "BCPackDecompress")))
+                         : nullptr;
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "BX_BCPACK_DLL %s (error %lu)", found ? "loaded" : "not usable",
+                      found ? 0ul : GetLastError());
+        bx_log_emit(found ? BX_LOG_INFO : BX_LOG_WARN, "xcrdapi", "bcpack_codec", detail);
+        return found;
+    }();
+    return fn;
+}
+
+HRESULT bcpack_request(HANDLE file, const Request& request) {
+    const BcpackDecompressFn decompress = bcpack_decompress();
+    if (!decompress) return E_NOTIMPL;
+    if (!request.destination || !request.output_size || !request.size) return E_INVALIDARG;
+    auto* packed = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, request.size));
+    if (!packed) return E_OUTOFMEMORY;
+    HRESULT hr = read_bytes(file, request.file_offset, packed, request.source, request.size);
+    if (SUCCEEDED(hr)) {
+        RemapGuard remap_guard;
+        hr = decompress(request.bcpack_mode, request.destination, request.output_size, packed, request.size);
+        if (FAILED(hr)) {
+            static std::atomic<UINT> logged{0};
+            if (logged.fetch_add(1) < 16) {
+                char detail[160];
+                std::snprintf(detail, sizeof(detail), "BCPack BC%u stream of %lu bytes to %lu bytes: hr=0x%08lx", request.bcpack_mode,
+                              request.size, request.output_size, static_cast<unsigned long>(hr));
+                bx_log_emit(BX_LOG_WARN, "xcrdapi", "dstorage_bcpack_failed", detail);
+            }
+            hr = E_DSTORAGE_DECOMPRESSION_ERROR;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, packed);
+    return hr;
+}
+
 HRESULT inflate_request(HANDLE file, const Request& request) {
     if (!request.destination || !request.output_size || request.size >= request.output_size) return E_INVALIDARG;
     auto* compressed = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, request.size));
@@ -463,8 +536,9 @@ HRESULT inflate_request(HANDLE file, const Request& request) {
     HRESULT hr = read_bytes(file, request.file_offset, compressed, request.source, request.size);
     if (SUCCEEDED(hr)) {
         RemapGuard remap_guard;
-        const BxInflateResult r = bx_zlib_inflate(compressed, request.size, static_cast<uint8_t*>(request.destination),
-                                                  request.output_size);
+        BxInflateResult r = bx_zlib_inflate(compressed, request.size, static_cast<uint8_t*>(request.destination),
+                                            request.output_size);
+        if (r == BxInflateResult::output_mismatch) r = inflate_first_part(compressed, request);
         if (r != BxInflateResult::ok) {
             static std::atomic<UINT> logged{0};
             if (logged.fetch_add(1) < 16) {
@@ -498,7 +572,8 @@ CopyResult fulfill(HANDLE file, const Request& request) {
     if (!dstorage_trace_enabled() || request.resource) return result;
     static std::atomic<UINT> traced{0};
     if (traced.fetch_add(1) >= 20000) return result;
-    const DWORD out = request.compression == compression_zlib ? request.output_size : request.size;
+    const DWORD out = (request.compression == compression_zlib || request.compression == compression_bcpack) ? request.output_size
+                                                                                                             : request.size;
     uint64_t head[2] = {0, 0};
     if (SUCCEEDED(result.hr) && request.destination && out >= 16) {
         RemapGuard remap_guard;
@@ -515,6 +590,10 @@ CopyResult fulfill(HANDLE file, const Request& request) {
 }
 
 CopyResult fulfill_request(HANDLE file, const Request& request) {
+    if (request.compression == compression_bcpack && request.bcpack_mode) {
+        if (request.resource) return {E_NOTIMPL, false};
+        return {bcpack_request(file, request), false};
+    }
     if (request.compression == compression_zlib) {
         if (request.resource) return {E_NOTIMPL, false};
         return {inflate_request(file, request), false};
@@ -571,6 +650,25 @@ MapPhysicalPagesFn map_physical_pages() {
     return fn;
 }
 
+/* Maps a physical-page destination's pages when the request runs. The title can fill its page
+   array after EnqueueRequest returns, so the array is read here, not at enqueue. */
+HRESULT map_page_destination(Request& request) {
+    if (!request.page_array) return S_OK;
+    const MapPhysicalPagesFn map = map_physical_pages();
+    void* span = map ? map(nullptr, request.page_span_count, const_cast<PULONG_PTR>(request.page_array)) : nullptr;
+    if (!span) {
+        const DWORD error = map ? GetLastError() : ERROR_PROC_NOT_FOUND;
+        char detail[128];
+        std::snprintf(detail, sizeof(detail), "mapping %llu destination pages failed error=%lu",
+                      static_cast<unsigned long long>(request.page_span_count), error);
+        bx_log_emit(BX_LOG_WARN, "xcrdapi", "dstorage_page_destination", detail);
+        return HRESULT_FROM_WIN32(error);
+    }
+    request.page_span = span;
+    request.destination = static_cast<BYTE*>(span) + request.page_offset;
+    return S_OK;
+}
+
 void unmap_page_span(Request& request) {
     if (!request.page_span) return;
     const MapPhysicalPagesFn map = map_physical_pages();
@@ -609,7 +707,8 @@ public:
         Entry entry{Kind::request, *request};
         if (request->resource) request->resource->AddRef();
         // Uncompressed and zlib requests read the file; other compressions are refused when fulfilled.
-        if (request->file && (request->compression == compression_none || request->compression == compression_zlib)) {
+        if (request->file && (request->compression == compression_none || request->compression == compression_zlib ||
+                              request->compression == compression_bcpack)) {
             const HRESULT result = request->file->GetHandle(&entry.handle);
             if (FAILED(result)) {
                 if (request->resource) request->resource->Release();
@@ -800,7 +899,8 @@ private:
             HRESULT result = S_OK;
             switch (entry.kind) {
                 case Kind::request: {
-                    const CopyResult outcome = fulfill(entry.handle, entry.request);
+                    const HRESULT mapped = map_page_destination(entry.request);
+                    const CopyResult outcome = SUCCEEDED(mapped) ? fulfill(entry.handle, entry.request) : CopyResult{mapped, false};
                     result = outcome.hr;
                     unmap_page_span(entry.request);
                     if (entry.handle) CloseHandle(entry.handle);
@@ -1598,7 +1698,10 @@ public:
             return;
         }
         log_request_options(request->options, request->source_size, request->destination_size, request->reserved34);
-        if (request->options & kXboxRequestBcpackMask) {
+        // BCPack (BcpackMode, DSTORAGE_BCPACK_MODE 1-7) is decoded by the GDK's BCPack.dll when
+        // BX_BCPACK_DLL names it; combined with zlib, or without the codec, it stays refused.
+        const UINT bcpack_mode = static_cast<UINT>((request->options & kXboxRequestBcpackMask) >> 1);
+        if (bcpack_mode && ((request->options & kXboxRequestCompressedBit) || bcpack_mode > 7 || !bcpack_decompress())) {
             BX_VTABLE_STUB_LOG("IDStorageQueueX", 3u, "EnqueueRequest_bcpack");
             reject(E_NOTIMPL, Kind::request, "EnqueueRequest");
             return;
@@ -1616,7 +1719,7 @@ public:
         const bool to_pages = (request->options & kXboxRequestDestinationPagesBit) != 0;
         const bool zlib = (request->options & kXboxRequestCompressedBit) != 0;
         if (!request->destination || (zlib ? request->source_size >= request->destination_size
-                                           : request->source_size != request->destination_size)) {
+                                           : (!bcpack_mode && request->source_size != request->destination_size))) {
             reject(E_DSTORAGE_INVALID_DESTINATION_SIZE, Kind::request, "EnqueueRequest");
             return;
         }
@@ -1626,6 +1729,10 @@ public:
         translated.size = request->source_size;
         if (zlib) {
             translated.compression = compression_zlib;
+            translated.output_size = request->destination_size;
+        } else if (bcpack_mode) {
+            translated.compression = compression_bcpack;
+            translated.bcpack_mode = bcpack_mode;
             translated.output_size = request->destination_size;
         }
         if (is_memory) {
@@ -1649,24 +1756,16 @@ public:
             constexpr UINT64 page = 64 * 1024;
             const UINT64 end = static_cast<UINT64>(request->destination_page_offset) + request->destination_size;
             const ULONG_PTR count = static_cast<ULONG_PTR>((end + page - 1) / page);
-            const MapPhysicalPagesFn map = map_physical_pages();
-            void* span = map ? map(nullptr, count, static_cast<PULONG_PTR>(request->destination)) : nullptr;
-            if (!span) {
-                const DWORD error = map ? GetLastError() : ERROR_PROC_NOT_FOUND;
-                char detail[128];
-                std::snprintf(detail, sizeof(detail), "mapping %llu destination pages failed error=%lu",
-                              static_cast<unsigned long long>(count), error);
-                bx_log_emit(BX_LOG_WARN, "xcrdapi", "dstorage_page_destination", detail);
-                reject(HRESULT_FROM_WIN32(error), Kind::request, "EnqueueRequest");
+            if (!map_physical_pages()) {
+                reject(HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND), Kind::request, "EnqueueRequest");
                 return;
             }
-            translated.destination = static_cast<BYTE*>(span) + request->destination_page_offset;
-            translated.page_span = span;
+            // The array stays the title's: it is read when the request runs (map_page_destination).
+            translated.page_array = static_cast<const ULONG_PTR*>(request->destination);
+            translated.page_offset = request->destination_page_offset;
             translated.page_span_count = count;
         }
-        const HRESULT queued = queue_->EnqueueRequest(&translated);
-        if (FAILED(queued)) unmap_page_span(translated);
-        accept(queued, Kind::request, "EnqueueRequest");
+        accept(queue_->EnqueueRequest(&translated), Kind::request, "EnqueueRequest");
     }
 
     void STDMETHODCALLTYPE EnqueueStatus(IXboxDStorageStatusArray* status_array, UINT32 index) override {

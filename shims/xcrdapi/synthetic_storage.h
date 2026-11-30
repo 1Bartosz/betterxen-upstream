@@ -55,9 +55,13 @@ struct Request {
     UINT compression;
     ID3D12Resource* resource = nullptr;
     UINT64 resource_offset = 0;
-    DWORD output_size = 0;   // compression_zlib: bytes the stream inflates to at `destination`
-    // Xbox physical-page destination: the span of xmem.dll pages this request writes through,
-    // mapped when it was enqueued and unmapped once it has been fulfilled (0 when unused).
+    DWORD output_size = 0;   // compression_zlib/bcpack: bytes the stream decodes to at `destination`
+    UINT bcpack_mode = 0;    // compression_bcpack: DSTORAGE_BCPACK_MODE (BCn format 1-7)
+    // Xbox physical-page destination: the title's array of 64 KB page numbers and the offset into
+    // the first page. The title may fill the array after it enqueues the request, so the pages are
+    // mapped into `page_span` only when the request runs, and unmapped once it has been fulfilled.
+    const ULONG_PTR* page_array = nullptr;
+    UINT32 page_offset = 0;
     void* page_span = nullptr;
     ULONG_PTR page_span_count = 0;
 };

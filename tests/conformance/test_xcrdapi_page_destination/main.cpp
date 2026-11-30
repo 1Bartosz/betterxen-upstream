@@ -274,7 +274,7 @@ int main() {
     HRESULT hr = DStorageGetFactory(kXboxFactoryIid, reinterpret_cast<void**>(&factory));
     check(hr == S_OK && factory, "DStorageGetFactory(Xbox) must succeed (hr=0x%08lx)", static_cast<unsigned long>(hr));
     IXboxDStorageStatusArray* status = nullptr;
-    hr = factory ? factory->CreateStatusArray(4, "pages", kXboxStatusArrayIid, reinterpret_cast<void**>(&status)) : E_FAIL;
+    hr = factory ? factory->CreateStatusArray(8, "pages", kXboxStatusArrayIid, reinterpret_cast<void**>(&status)) : E_FAIL;
     check(hr == S_OK && status, "CreateStatusArray must succeed (hr=0x%08lx)", static_cast<unsigned long>(hr));
     if (g_failed) return 1;
 
@@ -339,6 +339,29 @@ int main() {
               "a request naming an unallocated page must fail (hr=0x%08lx)",
               static_cast<unsigned long>(status->GetHResult(1)));
         check_written("unallocated page", bad, 0, 0, g_plain, 0);
+
+        /* 5. A title may read only the first part of a compressed block: a 4096-byte destination
+         *    from the 136000-byte stream receives exactly the stream's first 4096 bytes, and the
+         *    bytes after the destination keep their fill. */
+        static BYTE part[4096 + 64];
+        std::memset(part, 0xA5, sizeof(part));
+        XboxRequest f{};
+        f.options = kZlibDecompress;
+        f.destination = part;
+        f.destination_size = 4096;
+        f.source_ptr = file;
+        f.file_offset = 100;
+        f.source_size = sizeof(kZlibStream);
+        file_q->EnqueueRequest(&f);
+        file_q->EnqueueStatus(status, 4);
+        file_q->Submit();
+        check(wait_complete(status, 4) && status->GetHResult(4) == S_OK,
+              "a zlib request for the first 4096 bytes of a longer stream must succeed (hr=0x%08lx)",
+              static_cast<unsigned long>(status->GetHResult(4)));
+        check(std::memcmp(part, g_plain, 4096) == 0, "the first 4096 bytes of the stream must be delivered");
+        bool tail_kept = true;
+        for (size_t i = 4096; i < sizeof(part); ++i) tail_kept = tail_kept && part[i] == 0xA5;
+        check(tail_kept, "bytes after a partial zlib destination must not be written");
         file_q->Close();
     }
 
@@ -384,6 +407,23 @@ int main() {
               "a physical-page source must be refused with E_NOTIMPL (hr=0x%08lx)",
               static_cast<unsigned long>(status->GetHResult(3)));
         check_written("physical-page source", array, 0, 0, source, 0);
+
+        /* 6. The title fills its page array after EnqueueRequest returns and before it submits:
+         *    the pages it names then are the ones written. */
+        ULONG_PTR late[2] = {0, 0};
+        fill_view();
+        XboxRequest l = m;
+        l.destination = late;
+        l.destination_page_offset = 0x100;
+        mem_q->EnqueueRequest(&l);
+        late[0] = g_pages[2];
+        late[1] = g_pages[0];
+        mem_q->EnqueueStatus(status, 5);
+        mem_q->Submit();
+        check(wait_complete(status, 5) && status->GetHResult(5) == S_OK,
+              "a page array filled after EnqueueRequest must be used (hr=0x%08lx)",
+              static_cast<unsigned long>(status->GetHResult(5)));
+        check_written("page array filled after enqueue", late, 1, 0x100, source, sizeof(source));
         mem_q->Close();
         mem_q->Release();
     }

@@ -9,6 +9,7 @@ dependencies = [
  "bx-probe",
  "bx-telemetry",
  "dxbc-accc",
+ "gfx10-translate",
  "libc",
 ]
 
@@ -29,6 +30,10 @@ dependencies = [
 
 [[package]]
 name = "dxbc-accc"
+version = "0.2.0"
+
+[[package]]
+name = "gfx10-translate"
 version = "0.2.0"
 
 [[package]]

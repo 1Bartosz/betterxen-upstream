@@ -69,6 +69,8 @@ fn usage_text() -> &'static str {
        bx-cli doctor                         Inspect Apple Silicon host, Rosetta 2, CrossOver & mingw-w64\n\
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
+       bx-cli shader translate <vs> <ps> --out <dir>   Translate a console VS/PS pair to HLSL (gfx10-translate)\n\
+       bx-cli shader coverage <dir>          Rank what blocks translation across a folder of *_VS.* / *_PS.* shaders\n\
        bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>] [--ghidra-results <dir>]   Remember where the target build, the GDK and the target build's Ghidra results are on this machine (saved outside the repository); --find searches the home folder for them\n\
        bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, the Ghidra results, disk space. Fails if anything is missing\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
@@ -1990,6 +1992,85 @@ fn cmd_run(args: &[String]) -> ExitCode {
     })
 }
 
+/// `bx-cli shader translate <vs> <ps> --out <dir>`: translates a console VS/PS pair (containers
+/// or raw code blobs) with the gfx10-translate crate. Writes `<vs key>_<ps key>.vs.hlsl`,
+/// `.ps.hlsl` and `.il` (the host pipeline's input layout and resources), keyed by FNV-1a of each
+/// blob as the shim's shader cache expects. Compile the HLSL with the public DXC (vs_6_0/ps_6_0).
+fn cmd_shader_translate(args: &[String]) -> ExitCode {
+    let (vs_path, ps_path, out) = match args {
+        [vs, ps, flag, out] if flag == "--out" => (vs, ps, out),
+        _ => {
+            eprintln!("usage: bx-cli shader translate <vs container> <ps container> --out <dir>");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (vs, ps) = match (fs::read(vs_path), fs::read(ps_path)) {
+        (Ok(vs), Ok(ps)) => (vs, ps),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("error: cannot read the shaders: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let t = match gfx10_translate::translate_blobs(&vs, &ps) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("unsupported: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let key = format!(
+        "{}_{}",
+        gfx10_translate::translate::fnv1a(&vs),
+        gfx10_translate::translate::fnv1a(&ps)
+    );
+    let base = Path::new(out).join(&key);
+    let write = |ext: &str, text: &str| fs::write(base.with_extension(ext), text);
+    let written = fs::create_dir_all(out)
+        .and_then(|()| write("vs.hlsl", &t.vs_hlsl))
+        .and_then(|()| write("ps.hlsl", &t.ps_hlsl))
+        .and_then(|()| write("il", &t.layout));
+    match written {
+        Ok(()) => {
+            println!("{key}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: cannot write to {out}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `bx-cli shader coverage <dir>`: how many of the console shaders in a local folder (`*_VS.*`,
+/// `*_PS.*`) translate, and what blocks the rest, most frequent first.
+fn cmd_shader_coverage(args: &[String]) -> ExitCode {
+    let [dir] = args else {
+        eprintln!("usage: bx-cli shader coverage <folder of *_VS.* / *_PS.* shaders>");
+        return ExitCode::FAILURE;
+    };
+    let cov = match gfx10_translate::coverage::scan(Path::new(dir)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: cannot scan {dir}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let pct = if cov.shaders == 0 {
+        0.0
+    } else {
+        100.0 * cov.translated as f64 / cov.shaders as f64
+    };
+    println!(
+        "shaders: {}  translated: {} ({pct:.1}%)",
+        cov.shaders, cov.translated
+    );
+    println!("blockers (shaders stopped, reason):");
+    for (key, n) in cov.ranked().into_iter().take(40) {
+        println!("  {n:6}  {key}");
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_shader(path: &str) -> ExitCode {
     let data = match fs::read(path) {
         Ok(d) => d,
@@ -2076,6 +2157,10 @@ fn main() -> ExitCode {
             "setup" => cmd_setup(&args[1..]),
             "preflight" => cmd_preflight(),
             "probe" if args.len() >= 2 => cmd_probe(&args[1]),
+            "shader" if args.len() >= 2 && args[1] == "translate" => {
+                cmd_shader_translate(&args[2..])
+            }
+            "shader" if args.len() >= 2 && args[1] == "coverage" => cmd_shader_coverage(&args[2..]),
             "shader" if args.len() >= 2 => cmd_shader(&args[1]),
             "trace" if args.len() >= 2 => cmd_trace(&args[1]),
             "report" if args.len() >= 2 => cmd_report(&args[1..]),

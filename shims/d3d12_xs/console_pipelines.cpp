@@ -590,7 +590,11 @@ void prepare(BxConsolePipeline* p) {
                 e.AlignedByteOffset = d;
                 e.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
                 p->elements.push_back(e);
-            } else if (std::sscanf(line.c_str(), "USE %7s %u %u", kind, &a, &b) >= 2) {
+            } else if (std::sscanf(line.c_str(), "USE %7s %u %u", kind, &a, &b) >= 2 &&
+                       (std::strcmp(kind, "CB") == 0 || std::strcmp(kind, "TEX") == 0)) {
+                // Only CB and TEX lines name descriptor-table entries. `USE ROOT <parameter>` is a
+                // root constants or root descriptor parameter, which the host root signature binds
+                // as it is (abi/include/bx_shader_bridge.h); other kinds are ignored.
                 const int numbers = std::sscanf(line.c_str(), "USE %7s %u %u", kind, &a, &b) - 1;
                 const unsigned entry = numbers == 2 ? b : a;
                 p->uses.push_back({std::strcmp(kind, "TEX") == 0, numbers == 2 ? a : 0, entry});

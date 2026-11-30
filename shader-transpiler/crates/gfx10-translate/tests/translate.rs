@@ -198,6 +198,17 @@ fn vop3_float_modifiers() {
         t.contains("    v0 = asuint((asfloat(v1) * asfloat(v2)) * 2.0f);\n"),
         "{t}"
     );
+    // v_add_f32_e64 v0, v1, v2 mul:4  and  div:2. omod is applied to the result, before clamp.
+    let t = hlsl("d5030000 12020501").unwrap();
+    assert!(
+        t.contains("    v0 = asuint((asfloat(v1) + asfloat(v2)) * 4.0f);\n"),
+        "{t}"
+    );
+    let t = hlsl("d5030000 1a020501").unwrap();
+    assert!(
+        t.contains("    v0 = asuint((asfloat(v1) + asfloat(v2)) * 0.5f);\n"),
+        "{t}"
+    );
     // v_add_f32_e64 v0, |v1|, -|v2|: abs first, then neg.
     let t = hlsl("d5030300 42020501").unwrap();
     assert!(t.contains("asfloat((asuint(abs(asfloat(v1)))))"), "{t}");
@@ -214,6 +225,189 @@ fn vop3_float_modifiers() {
     // v_add_nc_u32_e64 v0, v1, v2 clamp: integer saturation is a different operation.
     let err = hlsl("d5258000 02020501").unwrap_err();
     assert!(err.0.starts_with("modifier in"), "{err}");
+}
+
+/// SDWA and DPP (#719). Instruction words are `llvm-mc -arch=amdgcn -mcpu=gfx1030 -show-encoding`.
+/// The HLSL is the RDNA 2 definition: SDWA selects a byte or word, sign- or zero-extends it,
+/// then runs the operation, then writes that slice back (pad, sign-extend, or preserve). DPP16
+/// reads src0 from another lane in the quad or in the row of 16; an out-of-row shift contributes
+/// 0 when bound control is set and the lane's own source otherwise. DPP8 reads within a group of 8.
+#[test]
+fn sdwa_and_dpp_forms() {
+    let line = |inst: &str, stmt: &str| {
+        let h = pixel_hlsl(&format!("{inst} f8000801 00000000 bf810000"));
+        assert!(h.contains(stmt), "missing `{stmt}` in\n{h}");
+    };
+
+    // v_and_b32_sdwa v0, v1, v2 dst_sel:BYTE_0 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_0 src1_sel:BYTE_0
+    line(
+        "360004f9 00001001",
+        "v0 = ((v0 & 0xffffff00u) | (((v1 & 0xffu) & (v2 & 0xffu)) & 0xffu));",
+    );
+    // v_and_b32_sdwa v0, sext(v1), sext(v2) src0_sel:BYTE_0 src1_sel:BYTE_1  (dest is the whole dword)
+    line(
+        "360004f9 09081601",
+        "v0 = ((uint)(((int)((v1 & 0xffu) << 24)) >> 24) & (uint)(((int)(((v2 >> 8) & 0xffu) << 24)) >> 24));",
+    );
+    // v_mov_b32_sdwa v0, v1 dst_sel:WORD_1 dst_unused:UNUSED_PAD src0_sel:WORD_0
+    line(
+        "7e0002f9 00040501",
+        "v0 = (((v1 & 0xffffu) & 0xffffu) << 16);",
+    );
+    // v_mov_b32_sdwa v0, sext(v1) dst_sel:DWORD src0_sel:BYTE_3
+    line(
+        "7e0002f9 000b0601",
+        "v0 = (uint)(((int)(((v1 >> 24) & 0xffu) << 24)) >> 24);",
+    );
+    // v_add_f32_sdwa v0, v1, v2 clamp mul:2
+    line(
+        "060004f9 06067601",
+        "v0 = asuint(saturate((asfloat(v1) + asfloat(v2)) * 2.0f));",
+    );
+    // v_add_f32_sdwa v0, |v1|, -v2
+    line(
+        "060004f9 16261601",
+        "v0 = asuint(asfloat((asuint(abs(asfloat(v1))))) + asfloat((asuint(-asfloat(v2)))));",
+    );
+    // v_add_f32_sdwa v0, s1, v2   and   v0, v1, 2   and   v0, 1.0, v2
+    line(
+        "060004f9 06861601",
+        "v0 = asuint(asfloat(s1) + asfloat(v2));",
+    );
+    line(
+        "060104f9 86061601",
+        "v0 = asuint(asfloat(v1) + asfloat(2u));",
+    );
+    line(
+        "060004f9 068616f2",
+        "v0 = asuint(asfloat(asuint(1.0f)) + asfloat(v2));",
+    );
+    // v_add_f32_sdwa v0, v1, v2 dst_sel:BYTE_1 dst_unused:UNUSED_SEXT src0_sel:BYTE_0 src1_sel:BYTE_0
+    line(
+        "060004f9 00000901",
+        "v0 = ((uint)(((int)((asuint(asfloat((v1 & 0xffu)) + asfloat((v2 & 0xffu))) & 0xffu) << 24)) >> 24) << 8);",
+    );
+
+    // v_add_f32_dpp v0, v1, v2 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf
+    // Each pair of bits of 0xe4 is the source lane inside the group of 4.
+    line(
+        "060004fa ff00e401",
+        "v0 = asuint(asfloat(WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~3u) + ((0xe4u >> ((WaveGetLaneIndex() & 3u) << 1)) & 3u))) + asfloat(v2));",
+    );
+    // quad_perm:[1,0,3,2] is 0xb1.
+    line(
+        "060004fa ff00b101",
+        "((0xb1u >> ((WaveGetLaneIndex() & 3u) << 1)) & 3u)",
+    );
+    // |v1| is applied to the lane that was read.
+    line(
+        "060004fa ff20e401",
+        "asfloat((asuint(abs(asfloat(WaveReadLaneAt(v1,",
+    );
+    // row_shr:1 with bound control set: a lane in the first column of its row of 16 reads 0.
+    line(
+        "060004fa ff091101",
+        "v0 = asuint(asfloat((((WaveGetLaneIndex() & 15u) >= 1u) ? WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~15u) + ((WaveGetLaneIndex() & 15u) - (((WaveGetLaneIndex() & 15u) >= 1u) ? 1u : 0u))) : 0u)) + asfloat(v2));",
+    );
+    // The same shift with bound control clear keeps the lane's own source.
+    line(
+        "060004fa ff011101",
+        "(((WaveGetLaneIndex() & 15u) >= 1u) ? WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~15u) + ((WaveGetLaneIndex() & 15u) - (((WaveGetLaneIndex() & 15u) >= 1u) ? 1u : 0u))) : v1)",
+    );
+    // row_shl:4 row_mask:0x3 bank_mask:0xf. A disabled row or bank keeps the old destination.
+    line(
+        "060004fa 3f010401",
+        "v0 = (((0x3u >> (WaveGetLaneIndex() >> 4)) & 1u) != 0u && ((0xfu >> (WaveGetLaneIndex() & 3u)) & 1u) != 0u) ? (asuint(asfloat(((((WaveGetLaneIndex() & 15u) + 4u) < 16u) ? WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~15u) + ((WaveGetLaneIndex() & 15u) + ((((WaveGetLaneIndex() & 15u) + 4u) < 16u) ? 4u : 0u))) : v1)) + asfloat(v2))) : v0;",
+    );
+    // row_ror:2, row_mirror, row_half_mirror, row_share:3, row_xmask:5. None of these leaves the row.
+    line(
+        "060004fa ff012201",
+        "WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~15u) + ((WaveGetLaneIndex() + 14u) & 15u))",
+    );
+    line(
+        "060004fa ff014001",
+        "WaveReadLaneAt(v1, WaveGetLaneIndex() ^ 15u)",
+    );
+    line(
+        "060004fa ff014101",
+        "WaveReadLaneAt(v1, WaveGetLaneIndex() ^ 7u)",
+    );
+    line(
+        "060004fa ff015301",
+        "WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~15u) + 3u)",
+    );
+    line(
+        "060004fa ff016501",
+        "WaveReadLaneAt(v1, WaveGetLaneIndex() ^ 5u)",
+    );
+    // v_mov_b32_dpp v0, v1 dpp8:[0,1,2,3,4,5,6,7]
+    // Selectors are 3-bit fields, lane 0 in the low bits of 0xfac688.
+    line(
+        "7e0002e9 fac68801",
+        "v0 = WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~7u) + ((0xfac688u >> ((WaveGetLaneIndex() & 7u) * 3u)) & 7u));",
+    );
+    // dpp8:[7,6,5,4,3,2,1,0] fi:1. In straight-line code every lane is active, so fi does not
+    // change the read; the selectors are 0x53977.
+    line(
+        "7e0002ea 05397701",
+        "v0 = WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~7u) + ((0x53977u >> ((WaveGetLaneIndex() & 7u) * 3u)) & 7u));",
+    );
+
+    // v_cmp_lt_f32_sdwa vcc_lo, v1, v2 src0_sel:BYTE_0 src1_sel:WORD_0
+    let h = pixel_hlsl("7c0204f9 04000001 f8000801 00000000 bf810000");
+    assert!(
+        h.contains("vcc = exec && (asfloat((v1 & 0xffu)) < asfloat((v2 & 0xffffu)));"),
+        "{h}"
+    );
+    // v_cmp_gt_u32_sdwa s4, sext(v1), v2 src0_sel:BYTE_2 src1_sel:DWORD
+    let h = pixel_hlsl("7d8804f9 060a8401 f8000801 00000000 bf810000");
+    assert!(
+        h.contains("m4 = exec && ((uint)(((int)(((v1 >> 16) & 0xffu) << 24)) >> 24) > v2);"),
+        "{h}"
+    );
+
+    // v_fma_mixlo_f16 v0, v1, v2, v3 op_sel:[1,0,0] op_sel_hi:[1,0,0]
+    // op_sel_hi says src0 is f16; op_sel says that f16 is the high half.
+    line(
+        "cc210800 0c0e0501",
+        "v0 = (v0 & 0xffff0000u) | f32tof16(mad(f16tof32((v1 >> 16) & 0xffffu), asfloat(v2), asfloat(v3)));",
+    );
+    // clamp saturates the f32 mad, then the low half is packed.
+    line(
+        "cc218000 0c0e0501",
+        "v0 = (v0 & 0xffff0000u) | f32tof16(saturate(mad(f16tof32(v1 & 0xffffu), asfloat(v2), asfloat(v3))));",
+    );
+    // v_fma_mixhi_f16 v0, v1, v2, v3 op_sel:[0,1,0] op_sel_hi:[0,1,0]
+    line(
+        "cc221000 140e0501",
+        "v0 = (v0 & 0xffffu) | (f32tof16(mad(asfloat(v1), f16tof32((v2 >> 16) & 0xffffu), asfloat(v3))) << 16);",
+    );
+}
+
+/// Patterns the ISA leaves reserved, or that this translator does not model, are refused
+/// rather than translated as the unmodified operation. The SDWA/DPP words that llvm-mc will
+/// not assemble (selector 7, `row_bcast`, a VOPC DPP) are the llvm-mc encoding of a legal
+/// neighbour with that one field replaced.
+#[test]
+fn refuses_unmodeled_sdwa_and_dpp() {
+    // v_and_b32_sdwa v0, v1, v2 clamp: integer clamp is saturating arithmetic.
+    let err = refusal(Stage::Pixel, "360004f9 06063601 bf810000").unwrap();
+    assert!(err.starts_with("modifier in"), "{err}");
+    // The byte-preserve AND with src0_sel forced to the reserved value 7.
+    let err = refusal(Stage::Pixel, "360004f9 00071001 bf810000").unwrap();
+    assert!(err.starts_with("unmodeled SDWA selector"), "{err}");
+    // abs on an integer SDWA source (src0_abs set on the same AND).
+    let err = refusal(Stage::Pixel, "360004f9 00201001 bf810000").unwrap();
+    assert!(err.starts_with("modifier in"), "{err}");
+    // row_shr:1 with dpp_ctrl replaced by 0x142 (row_bcast:15), which gfx1030 will not assemble.
+    let err = refusal(Stage::Pixel, "060004fa ff014201 bf810000").unwrap();
+    assert!(err.starts_with("unmodeled DPP control"), "{err}");
+    // v_cmp_lt_f32_sdwa's encoding with the SDWA marker replaced by the DPP16 marker.
+    let err = refusal(Stage::Pixel, "7c0204fa ff00e401 bf810000").unwrap();
+    assert!(err.starts_with("DPP form of"), "{err}");
+    // v_fma_mixlo_f16 v0, v1, v2, v3 op_sel:[1,0,0] and op_sel_hi all clear: src0 stays f32.
+    let err = refusal(Stage::Pixel, "cc210800 040e0501 bf810000").unwrap();
+    assert!(err.starts_with("op_sel on a 32-bit source"), "{err}");
 }
 
 /// Integer, conversion and lane instructions (#716). Encodings from llvm-mc (gfx1030); each

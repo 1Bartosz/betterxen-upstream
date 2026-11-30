@@ -39,7 +39,7 @@ Game shaders stay on your machine: never commit a shader, a listing, or anything
 ## Differences from the prototype
 
 - `s_movk_i32` sign-extends its 16-bit immediate. The prototype read it unsigned.
-- Output modifiers (`clamp`, `mul:`/`div:`, `op_sel`, `abs`) are refused on every VOP3 instruction, not only on `_e64` forms.
+- Output modifiers on a 32-bit float result (`clamp`, `mul:`/`div:`) and input `abs`/`neg` are translated. `op_sel` on a 32-bit source, and `clamp` or `abs` on an integer instruction, are refused. `op_sel` on `v_fma_mix*` selects the half of an f16 source. SDWA and DPP forms are translated for the selectors and lane controls in `src/translate.rs`; a reserved selector or any other DPP control is refused.
 - `v_fma_mix*` with `op_sel_hi` all zero (all 32-bit sources) is accepted. The prototype refused it.
 - **New rules:**
   - the multiply-add family (`v_mac_f32`, `v_mad_f32`, `v_madak/madmk_f32`, `v_fmaak/fmamk_f32`);

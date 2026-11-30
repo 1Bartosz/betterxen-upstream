@@ -20,7 +20,7 @@
 //! [`VOP1_FLOAT`], [`SOP2_UINT`]) when it fits one, otherwise an arm in [`Translator::step`].
 //! Each needs a test in tests/translate.rs.
 
-use crate::decode::{Format, Inst, Operand};
+use crate::decode::{Dpp8, Dpp16, Extension, Format, Inst, Operand, Sdwa};
 use crate::opcodes::BUF_FORMATS;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -410,6 +410,208 @@ fn fill3(template: &str, a: &str, b: &str, c: &str) -> String {
         .replace("{c}", c)
 }
 
+/// `WaveGetLaneIndex()`, one HLSL lane. DPP rows are 16 lanes; this translator's waves are 32
+/// lanes, the same model as the execution-mask rules.
+const LANE: &str = "WaveGetLaneIndex()";
+const DPP16_MARK: u32 = 250;
+const DPP8_FI0: u32 = 233;
+const DPP8_FI1: u32 = 234;
+
+fn dpp_marker(inst: &Inst) -> u32 {
+    inst.words.first().copied().unwrap_or(0) & 0x1ff
+}
+
+/// `omod` (×2, ×4, ÷2) then `clamp` (`saturate`), the order the ISA applies them.
+fn scale_clamp(expr: &str, omod: u8, clamp: bool) -> String {
+    let mut e = expr.to_string();
+    match omod {
+        1 => e = format!("({e}) * 2.0f"),
+        2 => e = format!("({e}) * 4.0f"),
+        3 => e = format!("({e}) * 0.5f"),
+        _ => {}
+    }
+    if clamp {
+        e = format!("saturate({e})");
+    }
+    e
+}
+
+fn assignment(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim().strip_suffix(';')?;
+    let (lhs, rhs) = t.split_once(" = ")?;
+    Some((lhs, rhs))
+}
+
+/// (shift, width) of an SDWA selector. `DWORD` is `None` (the whole register).
+fn sdwa_field(sel: u8) -> Option<(u32, u32)> {
+    match sel {
+        0 => Some((0, 8)),
+        1 => Some((8, 8)),
+        2 => Some((16, 8)),
+        3 => Some((24, 8)),
+        4 => Some((0, 16)),
+        5 => Some((16, 16)),
+        6 => None,
+        _ => None,
+    }
+}
+
+/// Low bits of `expr` after taking the selected byte or word. `sext` sign-extends; otherwise
+/// the field is zero-extended. `DWORD` is `expr` unchanged (`sext` has no effect on it).
+fn sdwa_extract(expr: &str, sel: u8, sext: bool, inst: &Inst) -> Result<String, Unsupported> {
+    if sel == 6 {
+        return Ok(expr.to_string());
+    }
+    let Some((shift, width)) = sdwa_field(sel) else {
+        return refuse(format!("unmodeled SDWA selector in '{inst}'"));
+    };
+    let mask = (1u32 << width) - 1;
+    let field = if shift == 0 {
+        format!("({expr} & {mask:#x}u)")
+    } else {
+        format!("(({expr} >> {shift}) & {mask:#x}u)")
+    };
+    if !sext {
+        return Ok(field);
+    }
+    let up = 32 - width;
+    Ok(format!("(uint)(((int)({field} << {up})) >> {up})"))
+}
+
+/// Writes the low `width` bits of `result` into the selected slice of `dest`.
+///
+/// `dst_unused`: 0 pads every other bit with zero, 1 sign-extends upward from the slice and
+/// zeros the bits below it, 2 preserves the bits outside the slice.
+fn sdwa_store(
+    dest: &str,
+    result: &str,
+    sel: u8,
+    unused: u8,
+    inst: &Inst,
+) -> Result<String, Unsupported> {
+    if sel == 6 {
+        return Ok(result.to_string());
+    }
+    let Some((shift, width)) = sdwa_field(sel) else {
+        return refuse(format!("unmodeled SDWA selector in '{inst}'"));
+    };
+    let low = (1u32 << width) - 1;
+    let up = 32 - width;
+    match unused {
+        0 => {
+            if shift == 0 {
+                Ok(format!("({result} & {low:#x}u)"))
+            } else {
+                Ok(format!("(({result} & {low:#x}u) << {shift})"))
+            }
+        }
+        1 => {
+            let sext = format!("(uint)(((int)(({result} & {low:#x}u) << {up})) >> {up})");
+            if shift == 0 {
+                Ok(sext)
+            } else {
+                Ok(format!("({sext} << {shift})"))
+            }
+        }
+        2 => {
+            let bits = low << shift;
+            let keep = !bits;
+            let placed = if shift == 0 {
+                format!("({result} & {low:#x}u)")
+            } else {
+                format!("(({result} & {low:#x}u) << {shift})")
+            };
+            Ok(format!("(({dest} & {keep:#x}u) | {placed})"))
+        }
+        _ => refuse(format!("unmodeled SDWA selector in '{inst}'")),
+    }
+}
+
+enum DppKind {
+    Quad(u8),
+    RowShl(u8),
+    RowShr(u8),
+    RowRor(u8),
+    RowMirror,
+    RowHalfMirror,
+    RowShare(u8),
+    RowXmask(u8),
+}
+
+/// GFX10 `dpp16_ctrl` values. `wave_*` and `row_bcast` are not in that set and stay `None`.
+fn dpp16_kind(ctrl: u16) -> Option<DppKind> {
+    match ctrl {
+        0x000..=0x0ff => Some(DppKind::Quad(ctrl as u8)),
+        0x101..=0x10f => Some(DppKind::RowShl((ctrl - 0x100) as u8)),
+        0x111..=0x11f => Some(DppKind::RowShr((ctrl - 0x110) as u8)),
+        0x121..=0x12f => Some(DppKind::RowRor((ctrl - 0x120) as u8)),
+        0x140 => Some(DppKind::RowMirror),
+        0x141 => Some(DppKind::RowHalfMirror),
+        0x150..=0x15f => Some(DppKind::RowShare((ctrl - 0x150) as u8)),
+        0x160..=0x16f => Some(DppKind::RowXmask((ctrl - 0x160) as u8)),
+        _ => None,
+    }
+}
+
+/// Lane index expression, and a condition that is false when a row shift would read outside
+/// the lane's row of 16. The index stays inside the wave even when the condition is false, so
+/// both sides of a later select are defined.
+fn dpp16_index(kind: &DppKind) -> (String, Option<String>) {
+    let lane = LANE;
+    match *kind {
+        DppKind::Quad(perm) => (
+            format!("({lane} & ~3u) + ((0x{perm:x}u >> (({lane} & 3u) << 1)) & 3u)"),
+            None,
+        ),
+        DppKind::RowShl(n) => {
+            let in_range = format!("((({lane} & 15u) + {n}u) < 16u)");
+            let index = format!("({lane} & ~15u) + (({lane} & 15u) + ({in_range} ? {n}u : 0u))");
+            (index, Some(in_range))
+        }
+        DppKind::RowShr(n) => {
+            let in_range = format!("(({lane} & 15u) >= {n}u)");
+            let index = format!("({lane} & ~15u) + (({lane} & 15u) - ({in_range} ? {n}u : 0u))");
+            (index, Some(in_range))
+        }
+        DppKind::RowRor(n) => {
+            let k = 16 - u32::from(n);
+            (format!("({lane} & ~15u) + (({lane} + {k}u) & 15u)"), None)
+        }
+        DppKind::RowMirror => (format!("{lane} ^ 15u"), None),
+        DppKind::RowHalfMirror => (format!("{lane} ^ 7u"), None),
+        DppKind::RowShare(n) => (format!("({lane} & ~15u) + {n}u"), None),
+        DppKind::RowXmask(n) => (format!("{lane} ^ {n}u"), None),
+    }
+}
+
+/// `WaveReadLaneAt` of `reg`, or the invalid-lane value when `in_range` is false or (in
+/// structured mode, with `fi` clear) the source lane is inactive.
+///
+/// `zero_if_invalid` is DPP16 `bound_ctrl` (set: contribute 0; clear: contribute `reg` itself)
+/// and is always set for DPP8, whose inactive lanes contribute 0.
+fn dpp_read(
+    reg: &str,
+    index: &str,
+    in_range: Option<&str>,
+    structured: bool,
+    fi: bool,
+    zero_if_invalid: bool,
+) -> String {
+    let read = format!("WaveReadLaneAt({reg}, {index})");
+    let mut conds = Vec::new();
+    if let Some(r) = in_range {
+        conds.push(r.to_string());
+    }
+    if structured && !fi {
+        conds.push(format!("(WaveReadLaneAt(exec ? 1u : 0u, {index}) != 0u)"));
+    }
+    if conds.is_empty() {
+        return read;
+    }
+    let fallback = if zero_if_invalid { "0u" } else { reg };
+    format!("({} ? {read} : {fallback})", conds.join(" && "))
+}
+
 pub struct Translator {
     pub stage: Stage,
     lines: Vec<String>,
@@ -526,7 +728,11 @@ impl Translator {
         Ok(if float { format!("asfloat({e})") } else { e })
     }
 
-    /// Source `i` (counting from the instruction's first source) with its VOP3 neg bit.
+    /// Source `i` (counting from the instruction's first source) with its input modifiers.
+    ///
+    /// Order, as the ISA applies them: SDWA byte/word select and sign-extend, or a DPP lane
+    /// read of src0; then `abs`; then `neg`. `abs` and `neg` are float modifiers, so they are
+    /// refused when this source is consumed as an integer.
     fn source(&mut self, inst: &Inst, i: usize, float: bool) -> Result<String, Unsupported> {
         let at = if matches!(inst.format, Format::Vop3 | Format::Vop3p) {
             inst.first_src + i
@@ -536,25 +742,76 @@ impl Translator {
         } else {
             1 + i
         };
-        let neg = inst.format == Format::Vop3 && inst.mods.neg & (1 << i) != 0;
-        let abs = inst.format == Format::Vop3 && inst.mods.abs & (1 << i) != 0;
         let op = inst
             .ops
             .get(at)
             .ok_or_else(|| Unsupported(format!("missing source in '{inst}'")))?
             .clone();
+        let mut e = self.src(&op, false, false)?;
+        e = self.extended_source(inst, i, e)?;
+        let (abs, neg) = self.input_modifiers(inst, i, float)?;
         if abs {
             // |x| applies before negation (ISA: input modifiers abs, then neg).
-            let e = self.src(&op, false, false)?;
-            let e = format!("(asuint(abs(asfloat({e}))))");
-            let e = if neg {
-                format!("(asuint(-asfloat({e})))")
-            } else {
-                e
-            };
-            return Ok(if float { format!("asfloat({e})") } else { e });
+            e = format!("(asuint(abs(asfloat({e}))))");
         }
-        self.src(&op, neg, float)
+        if neg {
+            e = format!("(asuint(-asfloat({e})))");
+        }
+        Ok(if float { format!("asfloat({e})") } else { e })
+    }
+
+    /// `abs` and `neg` for source `i`: VOP3 modifier bits, or the same bits in an SDWA/DPP word.
+    fn input_modifiers(
+        &self,
+        inst: &Inst,
+        i: usize,
+        float: bool,
+    ) -> Result<(bool, bool), Unsupported> {
+        let (abs, neg) = if inst.format == Format::Vop3 && i < 3 {
+            (inst.mods.abs & (1 << i) != 0, inst.mods.neg & (1 << i) != 0)
+        } else if let Some(Extension::Sdwa(w)) = inst.ext {
+            let s = Sdwa::parse(w);
+            match i {
+                0 => (s.src0_abs, s.src0_neg),
+                1 => (s.src1_abs, s.src1_neg),
+                _ => (false, false),
+            }
+        } else if let Some(Extension::Dpp(w)) = inst.ext {
+            match dpp_marker(inst) {
+                DPP8_FI0 | DPP8_FI1 => (false, false),
+                _ => {
+                    let d = Dpp16::parse(w);
+                    match i {
+                        0 => (d.src0_abs, d.src0_neg),
+                        1 => (d.src1_abs, d.src1_neg),
+                        _ => (false, false),
+                    }
+                }
+            }
+        } else {
+            (false, false)
+        };
+        if (abs || neg) && !float {
+            return refuse(format!("modifier in '{inst}'"));
+        }
+        Ok((abs, neg))
+    }
+
+    /// SDWA sub-dword select on either source, or the DPP permutation of source 0.
+    fn extended_source(&mut self, inst: &Inst, i: usize, e: String) -> Result<String, Unsupported> {
+        match inst.ext {
+            Some(Extension::Sdwa(w)) if i < 2 => {
+                let s = Sdwa::parse(w);
+                let (sel, sext) = if i == 0 {
+                    (s.src0_sel, s.src0_sext)
+                } else {
+                    (s.src1_sel, s.src1_sext)
+                };
+                sdwa_extract(&e, sel, sext, inst)
+            }
+            Some(Extension::Dpp(w)) if i == 0 => self.dpp_source(inst, w, &e),
+            _ => Ok(e),
+        }
     }
 
     fn dst(&mut self, op: &Operand) -> Result<String, Unsupported> {
@@ -844,13 +1101,7 @@ impl Translator {
             if IGNORED.contains(&inst.name) && !wqm {
                 return Ok(());
             }
-            if inst.ext.is_some() {
-                let shown = inst.to_string();
-                let name = shown.split(' ').next().unwrap_or(inst.name);
-                return refuse(format!(
-                    "instruction '{name}' (SDWA/DPP forms are not translated yet)"
-                ));
-            }
+            self.check_extension(inst)?;
             // VOP3 modifiers. abs and neg act on float sources; omod (x2, x4, /2) and then clamp
             // (saturate to [0, 1]) act on a 32-bit float result. On integer instructions clamp
             // means saturating integer arithmetic and abs has no meaning: those, and op_sel
@@ -869,6 +1120,7 @@ impl Translator {
             if result_mods {
                 self.apply_result_modifiers(inst, before)?;
             }
+            self.apply_extension(inst, before)?;
         }
         Ok(())
     }
@@ -987,15 +1239,10 @@ impl Translator {
             };
             if exec_form {
                 self.emit(format!("exec = exec && ({cond});"));
-            } else {
-                let dst = if inst.format == Format::Vopc {
-                    Some("vcc".to_string())
-                } else {
-                    self.mask_dst(&ops[0].clone())?
-                };
-                if let Some(d) = dst {
-                    self.emit(format!("{d} = exec && ({cond});"));
-                }
+            } else if let Some(d) = self.mask_dst(&ops[0])? {
+                // VOPC writes vcc. An SDWA compare may name another SGPR; the decoder has put
+                // that destination in ops[0].
+                self.emit(format!("{d} = exec && ({cond});"));
             }
             return Ok(true);
         }
@@ -1172,18 +1419,143 @@ impl Translator {
         let Some(expr) = rhs.strip_suffix(");") else {
             return refuse(format!("modifier in '{inst}'"));
         };
-        let mut e = expr.to_string();
-        match inst.mods.omod {
-            1 => e = format!("({e}) * 2.0f"),
-            2 => e = format!("({e}) * 4.0f"),
-            3 => e = format!("({e}) * 0.5f"),
-            _ => {}
-        }
-        if inst.mods.clamp {
-            e = format!("saturate({e})");
-        }
+        let e = scale_clamp(expr, inst.mods.omod, inst.mods.clamp);
         self.lines[before] = format!("{lhs} = asuint({e});");
         Ok(())
+    }
+
+    /// Refuses an SDWA or DPP form this translator does not model, before any line is emitted.
+    fn check_extension(&self, inst: &Inst) -> Result<(), Unsupported> {
+        match inst.ext {
+            None => Ok(()),
+            Some(Extension::Sdwa(w)) => {
+                let s = Sdwa::parse(w);
+                if s.src0_sel > 6 || s.src1_sel > 6 {
+                    return refuse(format!("unmodeled SDWA selector in '{inst}'"));
+                }
+                if inst.format == Format::Vopc {
+                    return Ok(());
+                }
+                if s.dst_sel > 6 || s.dst_unused > 2 {
+                    return refuse(format!("unmodeled SDWA selector in '{inst}'"));
+                }
+                if !inst.name.contains("_f32") && (s.clamp || s.omod != 0) {
+                    return refuse(format!("modifier in '{inst}'"));
+                }
+                Ok(())
+            }
+            Some(Extension::Dpp(w)) => {
+                if inst.format == Format::Vopc {
+                    return refuse(format!("DPP form of '{inst}' is not translated"));
+                }
+                match dpp_marker(inst) {
+                    DPP8_FI0 | DPP8_FI1 => Ok(()),
+                    DPP16_MARK => {
+                        if dpp16_kind(Dpp16::parse(w).ctrl).is_none() {
+                            refuse(format!("unmodeled DPP control in '{inst}'"))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    _ => refuse(format!("unmodeled DPP form of '{inst}'")),
+                }
+            }
+        }
+    }
+
+    /// SDWA destination merge (and its omod/clamp), or a DPP row/bank mask around the write.
+    fn apply_extension(&mut self, inst: &Inst, before: usize) -> Result<(), Unsupported> {
+        match inst.ext {
+            None => Ok(()),
+            Some(Extension::Sdwa(w)) => {
+                if inst.format == Format::Vopc {
+                    return Ok(());
+                }
+                self.apply_sdwa(inst, before, Sdwa::parse(w))
+            }
+            Some(Extension::Dpp(w)) => self.apply_dpp_mask(inst, before, w),
+        }
+    }
+
+    fn apply_sdwa(&mut self, inst: &Inst, before: usize, s: Sdwa) -> Result<(), Unsupported> {
+        if s.dst_sel == 6 && s.omod == 0 && !s.clamp {
+            return Ok(());
+        }
+        let line = match self.lines.get(before..) {
+            Some([line]) => line.clone(),
+            _ => return refuse(format!("SDWA form of '{inst}' is not translated")),
+        };
+        let Some((lhs, rhs)) = assignment(&line) else {
+            return refuse(format!("SDWA form of '{inst}' is not translated"));
+        };
+        let (lhs, rhs) = (lhs.to_string(), rhs.to_string());
+        let result = if let Some(expr) = rhs
+            .strip_prefix("asuint(")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            format!("asuint({})", scale_clamp(expr, s.omod, s.clamp))
+        } else if s.omod != 0 || s.clamp {
+            return refuse(format!("modifier in '{inst}'"));
+        } else {
+            rhs
+        };
+        let merged = sdwa_store(&lhs, &result, s.dst_sel, s.dst_unused, inst)?;
+        self.lines[before] = format!("    {lhs} = {merged};");
+        Ok(())
+    }
+
+    fn apply_dpp_mask(&mut self, inst: &Inst, before: usize, word: u32) -> Result<(), Unsupported> {
+        if !matches!(dpp_marker(inst), DPP16_MARK) {
+            return Ok(());
+        }
+        let d = Dpp16::parse(word);
+        if d.row_mask == 0xf && d.bank_mask == 0xf {
+            return Ok(());
+        }
+        let line = match self.lines.get(before..) {
+            Some([line]) => line.clone(),
+            _ => return refuse(format!("DPP form of '{inst}' is not translated")),
+        };
+        let Some((lhs, rhs)) = assignment(&line) else {
+            return refuse(format!("DPP form of '{inst}' is not translated"));
+        };
+        // A lane whose row or bank bit is clear keeps its destination.
+        let cond = format!(
+            "(((0x{row:x}u >> ({LANE} >> 4)) & 1u) != 0u && ((0x{bank:x}u >> ({LANE} & 3u)) & 1u) != 0u)",
+            row = d.row_mask,
+            bank = d.bank_mask,
+        );
+        self.lines[before] = format!("    {lhs} = {cond} ? ({rhs}) : {lhs};");
+        Ok(())
+    }
+
+    /// DPP read of `reg` (the raw src0 bits) for this instruction.
+    fn dpp_source(&mut self, inst: &Inst, word: u32, reg: &str) -> Result<String, Unsupported> {
+        match dpp_marker(inst) {
+            DPP8_FI0 | DPP8_FI1 => {
+                let d = Dpp8::parse(word, dpp_marker(inst) == DPP8_FI1);
+                let index = format!(
+                    "({LANE} & ~7u) + ((0x{sel:x}u >> (({LANE} & 7u) * 3u)) & 7u)",
+                    sel = d.sel
+                );
+                Ok(dpp_read(reg, &index, None, self.structured, d.fi, true))
+            }
+            DPP16_MARK => {
+                let d = Dpp16::parse(word);
+                let kind = dpp16_kind(d.ctrl)
+                    .ok_or_else(|| Unsupported(format!("unmodeled DPP control in '{inst}'")))?;
+                let (index, in_range) = dpp16_index(&kind);
+                Ok(dpp_read(
+                    reg,
+                    &index,
+                    in_range.as_deref(),
+                    self.structured,
+                    d.fi,
+                    d.bound_zero,
+                ))
+            }
+            _ => refuse(format!("unmodeled DPP form of '{inst}'")),
+        }
     }
 
     fn table_of(&self, base: &Operand) -> Result<TableRef, Unsupported> {
@@ -1820,6 +2192,10 @@ impl Translator {
                 let d = self.dst(&ops[0])?;
                 let a = self.source(inst, 0, false)?;
                 self.emit(format!("{d} = {a};"));
+                // A sub-dword or cross-lane move is not the constant the next offset check wants.
+                if inst.ext.is_some() {
+                    return Ok(());
+                }
                 if let Operand::Vgpr { n, count: 1 } = ops[0] {
                     match ops[1] {
                         Operand::Int(v) => {
@@ -1836,11 +2212,11 @@ impl Translator {
                 }
             }
             "v_add_nc_u32_e32" => {
-                // Without a root layout, a VS is taken to use it only to adjust the vertex index
-                // before the fetch call, which is the input assembler's job (the prototype's
-                // rule). A shader translated with a layout may compute buffer offsets with it,
-                // so there the addition is real.
-                if self.stage == Stage::Vertex && self.root.is_none() {
+                // Without a root layout, a VS is taken to use a plain add only to adjust the
+                // vertex index, which the input assembler does (the prototype's rule). A shader
+                // translated with a layout may compute buffer offsets with it. An SDWA or DPP
+                // add is a real operation either way.
+                if self.stage == Stage::Vertex && self.root.is_none() && inst.ext.is_none() {
                     return Ok(());
                 }
                 let d = self.dst(&ops[0])?;
@@ -1861,14 +2237,25 @@ impl Translator {
     }
 
     fn fma_mix(&mut self, inst: &Inst, hi: bool) -> Result<(), Unsupported> {
-        if inst.mods.op_sel != 0 || inst.mods.neg_hi != 0 || inst.mods.clamp {
+        // op_sel picks the high half of a source that op_sel_hi says is f16. On an f32 source
+        // it has no meaning. neg_hi is the packed-math modifier, not the mix one.
+        if inst.mods.neg_hi != 0 {
             return refuse(format!("'{inst}'"));
+        }
+        for i in 0..3 {
+            if inst.mods.op_sel & (1 << i) != 0 && inst.mods.op_sel_hi & (1 << i) == 0 {
+                return refuse(format!("op_sel on a 32-bit source in '{inst}'"));
+            }
         }
         let mut srcs = Vec::new();
         for i in 0..3 {
             let e = self.source(inst, i, false)?;
             let f = if inst.mods.op_sel_hi & (1 << i) != 0 {
-                format!("f16tof32({e} & 0xffffu)")
+                if inst.mods.op_sel & (1 << i) != 0 {
+                    format!("f16tof32(({e} >> 16) & 0xffffu)")
+                } else {
+                    format!("f16tof32({e} & 0xffffu)")
+                }
             } else {
                 format!("asfloat({e})")
             };
@@ -1879,7 +2266,14 @@ impl Translator {
             });
         }
         let d = self.dst(&inst.ops[0])?;
-        let val = format!("f32tof16(mad({}, {}, {}))", srcs[0], srcs[1], srcs[2]);
+        // clamp saturates the f32 product-sum, then the f16 conversion packs it.
+        let mad = format!("mad({}, {}, {})", srcs[0], srcs[1], srcs[2]);
+        let mad = if inst.mods.clamp {
+            format!("saturate({mad})")
+        } else {
+            mad
+        };
+        let val = format!("f32tof16({mad})");
         if hi {
             self.emit(format!("{d} = ({d} & 0xffffu) | ({val} << 16);"));
         } else {

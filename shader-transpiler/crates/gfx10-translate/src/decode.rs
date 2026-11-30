@@ -129,6 +129,111 @@ pub enum Extension {
     Dpp(u32),
 }
 
+/// Selectors in an SDWA word (RDNA 2 VOP_SDWA). A selector is `BYTE_0`..`BYTE_3` (0..3),
+/// `WORD_0`..`WORD_1` (4..5) or `DWORD` (6); 7 is reserved. `dst_unused` is pad (0),
+/// sign-extend (1) or preserve (2); 3 is reserved.
+///
+/// On a VOPC SDWA word, bits 15:8 are the mask destination (`vcc` when bit 7 is clear, otherwise
+/// a scalar operand in the low 7 bits), not `dst_sel` / `clamp` / `omod`. The source fields are
+/// in the same place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sdwa {
+    pub src0_scalar: bool,
+    pub dst_sel: u8,
+    pub dst_unused: u8,
+    pub clamp: bool,
+    pub omod: u8,
+    pub src0_sel: u8,
+    pub src0_sext: bool,
+    pub src0_neg: bool,
+    pub src0_abs: bool,
+    pub src1_sel: u8,
+    pub src1_sext: bool,
+    pub src1_neg: bool,
+    pub src1_abs: bool,
+    pub src1_scalar: bool,
+}
+
+impl Sdwa {
+    pub fn parse(word: u32) -> Self {
+        Self {
+            src0_scalar: bits(word, 23, 1) != 0,
+            dst_sel: bits(word, 8, 3) as u8,
+            dst_unused: bits(word, 11, 2) as u8,
+            clamp: bits(word, 13, 1) != 0,
+            omod: bits(word, 14, 2) as u8,
+            src0_sel: bits(word, 16, 3) as u8,
+            src0_sext: bits(word, 19, 1) != 0,
+            src0_neg: bits(word, 20, 1) != 0,
+            src0_abs: bits(word, 21, 1) != 0,
+            src1_sel: bits(word, 24, 3) as u8,
+            src1_sext: bits(word, 27, 1) != 0,
+            src1_neg: bits(word, 28, 1) != 0,
+            src1_abs: bits(word, 29, 1) != 0,
+            src1_scalar: bits(word, 31, 1) != 0,
+        }
+    }
+
+    /// VOPC SDWA destination in bits 15:8. `None` is `vcc`; `Some` is the scalar operand code.
+    pub fn vopc_dst(word: u32) -> Option<u32> {
+        let d = bits(word, 8, 8);
+        if d & 0x80 == 0 { None } else { Some(d & 0x7f) }
+    }
+}
+
+/// DPP16 word (src0 field 250). `ctrl` is the 9-bit lane control. `bound_zero` is the bit LLVM
+/// prints as `bound_ctrl:1` (the assembler also accepts `bound_ctrl:0` for it): an invalid source
+/// lane contributes 0. When the bit is clear, that lane contributes its own unpermuted source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dpp16 {
+    pub src0: u8,
+    pub ctrl: u16,
+    pub fi: bool,
+    pub bound_zero: bool,
+    pub src0_neg: bool,
+    pub src0_abs: bool,
+    pub src1_neg: bool,
+    pub src1_abs: bool,
+    pub bank_mask: u8,
+    pub row_mask: u8,
+}
+
+impl Dpp16 {
+    pub fn parse(word: u32) -> Self {
+        Self {
+            src0: bits(word, 0, 8) as u8,
+            ctrl: bits(word, 8, 9) as u16,
+            fi: bits(word, 18, 1) != 0,
+            bound_zero: bits(word, 19, 1) != 0,
+            src0_neg: bits(word, 20, 1) != 0,
+            src0_abs: bits(word, 21, 1) != 0,
+            src1_neg: bits(word, 22, 1) != 0,
+            src1_abs: bits(word, 23, 1) != 0,
+            bank_mask: bits(word, 24, 4) as u8,
+            row_mask: bits(word, 28, 4) as u8,
+        }
+    }
+}
+
+/// DPP8 word (src0 field 233, or 234 when `fi` is set). `sel` packs eight 3-bit lane numbers,
+/// lane 0 in the low bits: within each group of 8 lanes, lane `k` reads selector `k`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dpp8 {
+    pub src0: u8,
+    pub sel: u32,
+    pub fi: bool,
+}
+
+impl Dpp8 {
+    pub fn parse(word: u32, fi: bool) -> Self {
+        Self {
+            src0: bits(word, 0, 8) as u8,
+            sel: word >> 8,
+            fi,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inst {
     pub name: &'static str,
@@ -883,6 +988,11 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
             len += 1;
         }
     }
+    // The marker (249/250/233/234) was decoded as a reserved operand. The real src0, and an
+    // SDWA scalar src1 or a VOPC mask destination, live in the extension word.
+    if let Some(ext) = ext {
+        bind_extension(name, format, ext, &mut ops);
+    }
     // A source field holding 255 names the 32-bit literal after the instruction.
     if literal_fields.contains(&LITERAL) {
         let literal = word(len)?;
@@ -909,6 +1019,52 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
         ext,
         nsa: nsa_addresses,
     })
+}
+
+/// Replaces the SDWA/DPP marker operand with the source the extension word names.
+fn bind_extension(name: &str, format: Format, ext: Extension, ops: &mut [Operand]) {
+    let Some(i) = ops
+        .iter()
+        .position(|o| matches!(o, Operand::Special("reserved")))
+    else {
+        return;
+    };
+    match ext {
+        Extension::Sdwa(w) => {
+            if format == Format::Vopc && !name.starts_with("v_cmpx") {
+                ops[0] = match Sdwa::vopc_dst(w) {
+                    None => Operand::Special("vcc_lo"),
+                    Some(code) => source(code, 1, None),
+                };
+            }
+            let src1 = if bits(w, 31, 1) != 0 {
+                match ops.get(i + 1) {
+                    Some(&Operand::Vgpr { n, count: 1 }) => Some(n),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(n) = src1 {
+                ops[i + 1] = source(u32::from(n), 1, None);
+            }
+            let n = w & 0xff;
+            ops[i] = if bits(w, 23, 1) != 0 {
+                source(n, 1, None)
+            } else {
+                Operand::Vgpr {
+                    n: n as u16,
+                    count: 1,
+                }
+            };
+        }
+        Extension::Dpp(w) => {
+            ops[i] = Operand::Vgpr {
+                n: (w & 0xff) as u16,
+                count: 1,
+            };
+        }
+    }
 }
 
 /// Address registers an image instruction reads (non-NSA, 32-bit addresses).
@@ -1183,5 +1339,61 @@ mod tests {
             "v_interp_p1lv_f16 v0, v2, attr0.x, v3"
         );
         assert_eq!(insts[3].to_string(), "v_interp_p2_f16 v0, v2, attr0.x, v5");
+    }
+
+    #[test]
+    fn sdwa_and_dpp_words_name_their_sources() {
+        use super::{Dpp8, Dpp16, Extension, Operand, Sdwa};
+
+        // v_add_f32_sdwa v0, v1, v2 clamp mul:2 (llvm-mc, gfx1030).
+        let s = Sdwa::parse(0x0606_7601);
+        assert_eq!(s.dst_sel, 6);
+        assert_eq!(s.dst_unused, 2);
+        assert!(s.clamp);
+        assert_eq!(s.omod, 1);
+        assert!(!s.src0_abs && !s.src0_neg && !s.src0_sext);
+
+        // v_add_f32_sdwa v0, |v1|, -v2.
+        let s = Sdwa::parse(0x1626_1601);
+        assert!(s.src0_abs && !s.src0_neg);
+        assert!(s.src1_neg && !s.src1_abs);
+
+        // v_add_f32_dpp v0, v1, v2 row_shr:1 bound_ctrl:1 (the bit that returns 0).
+        let d = Dpp16::parse(0xff09_1101);
+        assert_eq!(d.ctrl, 0x111);
+        assert!(d.bound_zero);
+        assert!(!d.fi);
+        assert_eq!(d.row_mask, 0xf);
+        assert_eq!(d.bank_mask, 0xf);
+        assert_eq!(d.src0, 1);
+
+        // v_mov_b32_dpp v0, v1 dpp8:[0,1,2,3,4,5,6,7], fi clear (marker 233).
+        let d8 = Dpp8::parse(0xfac6_8801, false);
+        assert_eq!(d8.src0, 1);
+        assert_eq!(d8.sel, 0xfac688);
+        let lanes: Vec<u32> = (0..8).map(|i| (d8.sel >> (3 * i)) & 7).collect();
+        assert_eq!(lanes, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // The marker operand is replaced by the register the extension word names.
+        let insts = decode(&[0x3600_04f9, 0x0000_1001, 0xbf81_0000]).unwrap();
+        assert!(matches!(insts[0].ext, Some(Extension::Sdwa(_))));
+        assert_eq!(
+            insts[0].ops,
+            vec![
+                Operand::Vgpr { n: 0, count: 1 },
+                Operand::Vgpr { n: 1, count: 1 },
+                Operand::Vgpr { n: 2, count: 1 },
+            ]
+        );
+        assert_eq!(insts[0].to_string(), "v_and_b32_sdwa v0, v1, v2");
+
+        // v_add_f32_sdwa v0, s1, v2: src0 is scalar.
+        let insts = decode(&[0x0600_04f9, 0x0686_1601, 0xbf81_0000]).unwrap();
+        assert_eq!(insts[0].ops[1], Operand::Sgpr { n: 1, count: 1 });
+
+        // v_cmp_gt_u32_sdwa s4, sext(v1), v2: the mask destination is s4, not vcc.
+        let insts = decode(&[0x7d88_04f9, 0x060a_8401, 0xbf81_0000]).unwrap();
+        assert_eq!(insts[0].ops[0], Operand::Sgpr { n: 4, count: 1 });
+        assert_eq!(Sdwa::vopc_dst(0x060a_8401), Some(4));
     }
 }

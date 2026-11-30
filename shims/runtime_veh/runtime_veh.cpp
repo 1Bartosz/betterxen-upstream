@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <atomic>
+#include <utility>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdlib>
@@ -1380,6 +1381,75 @@ static bool continue_assert(PEXCEPTION_POINTERS ep) {
     return true;
 }
 
+/* A title thread can read or write a page of an XMEM_MAPPABLE reservation while another thread
+   remaps part of the same run of pages. xmem replaces the whole run's view and maps the rest
+   back (physical_pages.cpp), so for a moment every page of the run is unmapped; on the console
+   the page-table update is atomic and other pages never disappear (#722). When a fault in the
+   title's own code hits an address that is not accessible, wait for any remap in progress (the
+   xmem remap guard: entering it waits for exclusive remaps to finish) and retry the instruction
+   if the address is now accessible for that access. Genuine faults still reach the title: the
+   address stays inaccessible, or the same instruction faults again more than three times in a
+   row. Faults in BetterXen's own code are left alone, since they may already hold the guard. */
+static bool accessible(uintptr_t address, ULONG_PTR access) {
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof(region)) || region.State != MEM_COMMIT) return false;
+    const DWORD p = region.Protect & 0xFF;
+    if ((region.Protect & PAGE_GUARD) || p == PAGE_NOACCESS) return false;
+    if (access == 1) {
+        return p == PAGE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+    }
+    return true;
+}
+
+static bool retry_after_remap(PEXCEPTION_POINTERS ep) {
+    using GuardFn = void (*)(void);
+    static const std::pair<GuardFn, GuardFn> guard = [] {
+        HMODULE xmem = GetModuleHandleW(L"xmem.dll");
+        auto enter = xmem ? reinterpret_cast<GuardFn>(reinterpret_cast<void*>(GetProcAddress(xmem, "bx_xmem_remap_guard_enter"))) : nullptr;
+        auto leave = xmem ? reinterpret_cast<GuardFn>(reinterpret_cast<void*>(GetProcAddress(xmem, "bx_xmem_remap_guard_leave"))) : nullptr;
+        return (enter && leave) ? std::make_pair(enter, leave) : std::make_pair(GuardFn{}, GuardFn{});
+    }();
+    const EXCEPTION_RECORD& rec = *ep->ExceptionRecord;
+    if (!guard.first || rec.NumberParameters < 2 || rec.ExceptionInformation[0] == 8) return false;
+    const auto rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
+    const auto exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    MEMORY_BASIC_INFORMATION code{};
+    if (!VirtualQuery(reinterpret_cast<void*>(rip), &code, sizeof(code)) || reinterpret_cast<uintptr_t>(code.AllocationBase) != exe) {
+        return false;
+    }
+    thread_local uintptr_t last_rip = 0;
+    thread_local int repeats = 0;
+    repeats = (rip == last_rip) ? repeats + 1 : 0;
+    last_rip = rip;
+    if (repeats > 3) return false;
+    const uintptr_t address = rec.ExceptionInformation[1];
+    const ULONG_PTR access = rec.ExceptionInformation[0];
+    const DWORD saved_error = GetLastError();
+    guard.first();   // waits until no remap is in progress
+    guard.second();
+    const bool now = accessible(address, access);
+    static std::atomic<uint64_t> retries{0}, refused{0};
+    char detail[160];
+    if (!now) {
+        const uint64_t n = refused.fetch_add(1) + 1;
+        if (n <= 8) {
+            std::snprintf(detail, sizeof(detail), "title fault at rva 0x%llx on %s of an address still unmapped after waiting for remaps",
+                          static_cast<unsigned long long>(rip - exe), access == 1 ? "write" : "read");
+            bx_log_emit(BX_LOG_INFO, "runtime_veh", "remap_window_checked", detail);
+        }
+        SetLastError(saved_error);
+        return false;
+    }
+    const uint64_t n = retries.fetch_add(1) + 1;
+    if (n <= 16 || (n & (n - 1)) == 0) {
+        std::snprintf(detail, sizeof(detail), "title fault at rva 0x%llx on %s of a page being remapped: retried (%llu so far)",
+                      static_cast<unsigned long long>(rip - exe), access == 1 ? "write" : "read", static_cast<unsigned long long>(n));
+        bx_log_emit(BX_LOG_WARN, "runtime_veh", "remap_window_retry", detail);
+    }
+    SetLastError(saved_error);
+    return true;
+}
+
 LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -1394,6 +1464,7 @@ LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION) {
+        if (retry_after_remap(ep)) return EXCEPTION_CONTINUE_EXECUTION;
         if (!g_av_context_on) return EXCEPTION_CONTINUE_SEARCH;   // diagnostics off: no work at all
         MEMORY_BASIC_INFORMATION region{};
         if (g_av_all || (VirtualQuery(ep->ExceptionRecord->ExceptionAddress, &region, sizeof(region)) && region.Type == MEM_IMAGE)) {

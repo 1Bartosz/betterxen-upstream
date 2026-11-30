@@ -1,0 +1,2 @@
+add_executable(test_veh_remap_window main.cpp)
+target_link_libraries(test_veh_remap_window PRIVATE bx_runtime_veh xmem kernel32)

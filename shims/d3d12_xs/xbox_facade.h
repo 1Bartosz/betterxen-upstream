@@ -442,6 +442,9 @@ UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, con
 void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
                                                         UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
                                                         const D3D12_BOX* box);
+void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region_x(void* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
+                                                          UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
+                                                          const D3D12_BOX* box, UINT flags);
 }
 
 #include "xbox_tables_generated.h"

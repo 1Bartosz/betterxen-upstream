@@ -1,4 +1,4 @@
-# ADR 0010: The GDK's texture libraries at run time
+# ADR 0010: The GDK's own libraries at run time (textures and the shader compiler)
 
 Status: **Accepted** (2026-11-30, by the repository owner). The evidence is from local Apple Silicon runs by the implementer.
 

@@ -41,6 +41,13 @@
  *      four floats from entry 0 of root parameter 0's table and computes
  *      position = (c0 * x, c1 * y + c3, 0, 1), parameter 0 = (z, w, 0, 1). With c = (0.5, 0.5,
  *      0, 0) a full-target quad covers exactly the centre half, in the colour (z, w, 0).
+ *   7. a root signature that is not made of tables reaches the translator (#715). The root
+ *      signature is one root SRV. A console shader gets its 64-bit address in s8, s9, where a
+ *      table pointer would take s8 alone, builds the buffer descriptor itself and reads element
+ *      `vertex index` from it (docs/research/console-shader-abi.md). The vertex shader below does
+ *      exactly that for its position and exports the colour (1, 0, 1). Two draws: positions in
+ *      an upload buffer covering the left half, and positions in plain process memory (what a
+ *      title's own allocation is to Direct3D) covering the top-right quarter.
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
  * 14 CreateDescriptorHeap, 16 CreateRootSignature, 17 CreateConstantBufferView, 20 CreateRenderTargetView,
@@ -50,7 +57,7 @@
  * GetCPUDescriptorHandleForHeapStart; command list 9 Close, 12 DrawInstanced,
  * 16 CopyTextureRegion, 20 IASetPrimitiveTopology, 21 RSSetViewports, 22 RSSetScissorRects,
  * 25 SetPipelineState, 26 ResourceBarrier, 32 SetDescriptorHeaps, 34 SetGraphicsRootSignature,
- * 36 SetGraphicsRootDescriptorTable, 48 IASetVertexBuffers,
+ * 36 SetGraphicsRootDescriptorTable, 44 SetGraphicsRootShaderResourceView, 48 IASetVertexBuffers,
  * 50 OMSetRenderTargets, 52 ClearRenderTargetView; queue 10 ExecuteCommandLists, 16 Signal;
  * fence 9 SetEventOnCompletion.
  */
@@ -80,6 +87,7 @@ constexpr int kListSetPipelineState = 25, kListResourceBarrier = 26, kListSetGra
 constexpr int kListIASetVertexBuffers = 48, kListOMSetRenderTargets = 50, kListClearRenderTargetView = 52;
 constexpr int kQueueExecuteCommandLists = 10, kQueueSignal = 16, kFenceSetEventOnCompletion = 9;
 constexpr int kDevCopyDescriptorsSimple = 24;
+constexpr int kListSetGraphicsRootShaderResourceView = 44;
 constexpr int kDevCreateConstantBufferView = 17, kListSetDescriptorHeaps = 32, kListSetGraphicsRootDescriptorTable = 36;
 
 constexpr UINT kSize = 128;
@@ -93,6 +101,11 @@ const uint32_t kPs[] = {0xbefc0302, 0xc8080000, 0xc8090001, 0xc80c0100, 0xc80d01
  * exp pos0, v0, v1, v2, v3 done ; exp param0, v6, v7, v2, v3 ; s_endpgm */
 const uint32_t kTableVs[] = {0xbe842104, 0xf4080304, 0xfa000000, 0xbf8cc07f, 0xf4280406, 0xfa000000, 0xbf8cc07f, 0x10000810, 0xd54b0001,
                              0x004e0a11, 0x7e040280, 0x7e0602f2, 0xf80008cf, 0x03020100, 0xf800020f, 0x03020706, 0xbf810000};
+/* s0 = s8 ; s1 = s9 | (16 << 16) ; s2 = -1 ; s3 = 0x11014fac        the root SRV's descriptor
+ * buffer_load_dwordx4 v[0:3], v0, s[0:3], 0 idxen                   element v0: the vertex index
+ * v4 = 1.0 ; v5 = 0 ; exp pos0, v0, v1, v2, v3 done ; exp param0, v4, v5, v4, v4 ; s_endpgm */
+const uint32_t kPullVs[] = {0xbe800308, 0x8801ff09, 0x00100000, 0xbe8203c1, 0xbe8303ff, 0x11014fac, 0xe0382000, 0x80000000,
+                            0x7e0802f2, 0x7e0a0280, 0xf80008cf, 0x03020100, 0xf800020f, 0x04040504, 0xbf810000};
 /* image_store v0, v[1:2], s[20:27] dmask:0x1 dim:2D ; s_endpgm: no rule in the translator. */
 const uint32_t kStorePs[] = {0xf0200108, 0x00050001, 0xbf810000};
 
@@ -159,6 +172,7 @@ using CreateCbvFn = void(STDMETHODCALLTYPE*)(void*, const D3D12_CONSTANT_BUFFER_
 using CopySimpleFn = void(STDMETHODCALLTYPE*)(void*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
                                              D3D12_DESCRIPTOR_HEAP_TYPE);
 using SetHeapsFn = void(STDMETHODCALLTYPE*)(void*, UINT, void* const*);
+using SetRootVaFn = void(STDMETHODCALLTYPE*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
 using SetTableFn = void(STDMETHODCALLTYPE*)(void*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
 using SerializeRootFn = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
 
@@ -442,6 +456,48 @@ int main() {
     }
     CHECK(hr == S_OK && table_pipeline, "CreatePipelineState(console pair reading a table) hr=0x%08lx", static_cast<unsigned long>(hr));
 
+    // Case 7: a root signature of one root SRV (t0), and the vertex-pulling pipeline. No input
+    // layout: the shader fetches its own data.
+    D3D12_ROOT_PARAMETER pull_param{};
+    pull_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    pull_param.Descriptor = {0, 0};
+    pull_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC pull_root_desc{};
+    pull_root_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+    pull_root_desc.Desc_1_0.NumParameters = 1;
+    pull_root_desc.Desc_1_0.pParameters = &pull_param;
+    ID3DBlob* pull_root_blob = nullptr;
+    hr = serialize(&pull_root_desc, &pull_root_blob, nullptr);
+    void* pull_root = nullptr;
+    if (SUCCEEDED(hr) && pull_root_blob) {
+        hr = slot<CreateRootFn>(dev, kDevCreateRootSignature)(dev, 0, pull_root_blob->GetBufferPointer(), pull_root_blob->GetBufferSize(),
+                                                              __uuidof(ID3D12RootSignature), &pull_root);
+    }
+    CHECK(hr == S_OK && pull_root, "CreateRootSignature(one root SRV) hr=0x%08lx", static_cast<unsigned long>(hr));
+    const std::vector<uint8_t> pull_vs = console_container(kPullVs, sizeof(kPullVs) / 4, 2);
+    void* pull_pipeline = nullptr;
+    {
+        Stream s;
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, static_cast<ID3D12RootSignature*>(pull_root));
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{pull_vs.data(), pull_vs.size()});
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{ps.data(), ps.size()});
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+        D3D12_RT_FORMAT_ARRAY formats{};
+        formats.NumRenderTargets = 1;
+        formats.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, formats);
+        D3D12_RASTERIZER_DESC raster{};
+        raster.FillMode = D3D12_FILL_MODE_SOLID;
+        raster.CullMode = D3D12_CULL_MODE_NONE;
+        raster.DepthClipEnable = TRUE;
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster);
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC{});
+        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC{1, 0});
+        const D3D12_PIPELINE_STATE_STREAM_DESC desc{s.bytes.size(), s.bytes.data()};
+        hr = slot<CreateStreamFn>(dev, kDevCreatePipelineState)(dev, &desc, __uuidof(ID3D12PipelineState), &pull_pipeline);
+    }
+    CHECK(hr == S_OK && pull_pipeline, "CreatePipelineState(console pair with a root SRV) hr=0x%08lx", static_cast<unsigned long>(hr));
+
     // Two render targets of different formats, their views, readback buffers, the vertex buffer.
     D3D12_HEAP_PROPERTIES default_heap{}, upload_heap{}, readback_heap{};
     default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -462,8 +518,9 @@ int main() {
     buffer_desc.MipLevels = 1;
     buffer_desc.SampleDesc.Count = 1;
     buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    constexpr int kTargets = 3;   // 0, 1: the ramp in two formats; 2: the table case
-    const DXGI_FORMAT target_formats[kTargets] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
+    constexpr int kTargets = 4;   // 0, 1: the ramp in two formats; 2: the table case; 3: the root SRV case
+    const DXGI_FORMAT target_formats[kTargets] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                                  DXGI_FORMAT_R8G8B8A8_UNORM};
     void* targets[kTargets] = {};
     void* readbacks[kTargets] = {};
     void* vertices = nullptr;
@@ -502,8 +559,8 @@ int main() {
     hr = slot<CreateHeapFn>(dev, kDevCreateDescriptorHeap)(dev, &view_heap_desc, __uuidof(ID3D12DescriptorHeap), &view_heap);
     CHECK(hr == S_OK && view_heap, "CBV/SRV heap hr=0x%08lx", static_cast<unsigned long>(hr));
     if (!queue || !allocator || !list || !fence || !root || !pipeline || !same_pair || !untranslatable || !targets[0] ||
-        !targets[1] || !targets[2] || !readbacks[0] || !readbacks[1] || !readbacks[2] || !vertices || !rtv_heap || !table_root ||
-        !table_pipeline || !constants || !view_heap) {
+        !targets[1] || !targets[2] || !targets[3] || !readbacks[0] || !readbacks[1] || !readbacks[2] || !readbacks[3] || !vertices ||
+        !rtv_heap || !table_root || !table_pipeline || !constants || !view_heap || !pull_root || !pull_pipeline) {
         std::fprintf(stderr, "FAIL: test_d3d12_console_pipeline_first_draw: setup\n");
         return 1;
     }
@@ -549,6 +606,17 @@ int main() {
     std::memcpy(reinterpret_cast<void*>(view_start.ptr + 2 * 32), reinterpret_cast<const void*>(view_start.ptr + 4 * 32), 32);
     const D3D12_GPU_DESCRIPTOR_HANDLE table{view_start.ptr + 2 * 32};
 
+    // Case 7: positions for the left half at offset 8192 of the upload buffer, and positions for
+    // the top-right quarter in plain memory of this process.
+    const float left_half[] = {-1, 1, 0, 1, 0, 1, 0, 1, -1, -1, 0, 1, -1, -1, 0, 1, 0, 1, 0, 1, 0, -1, 0, 1};
+    const float top_right[] = {0, 1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 0, 1};
+    std::memcpy(static_cast<uint8_t*>(mapped) + 8192, left_half, sizeof(left_half));
+    const D3D12_GPU_VIRTUAL_ADDRESS left_half_va = vbv.BufferLocation + 8192;
+    void* plain = VirtualAlloc(nullptr, 64 * 1024, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(plain != nullptr, "VirtualAlloc for the plain-memory positions");
+    if (!plain) return 1;
+    std::memcpy(plain, top_right, sizeof(top_right));
+
     const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(kSize), static_cast<float>(kSize), 0, 1};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(kSize), static_cast<LONG>(kSize)};
     const FLOAT green[4] = {0, 1, 0, 1};
@@ -584,6 +652,16 @@ int main() {
     slot<SetObjectFn>(list, kListSetPipelineState)(list, table_pipeline);
     slot<DrawFn>(list, kListDrawInstanced)(list, 6, 1, 0, 0);
 
+    // Target 3: the root SRV case. A root SRV address is the title's own address.
+    slot<SetObjectFn>(list, kListSetGraphicsRootSignature)(list, pull_root);
+    slot<SetTargetsFn>(list, kListOMSetRenderTargets)(list, 1, &rtvs[3], FALSE, nullptr);
+    slot<ClearFn>(list, kListClearRenderTargetView)(list, rtvs[3], green, 0, nullptr);
+    slot<SetObjectFn>(list, kListSetPipelineState)(list, pull_pipeline);
+    slot<SetRootVaFn>(list, kListSetGraphicsRootShaderResourceView)(list, 0, left_half_va);
+    slot<DrawFn>(list, kListDrawInstanced)(list, 6, 1, 0, 0);
+    slot<SetRootVaFn>(list, kListSetGraphicsRootShaderResourceView)(list, 0, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(plain));
+    slot<DrawFn>(list, kListDrawInstanced)(list, 6, 1, 0, 0);
+
     for (int i = 0; i < kTargets; ++i) {
         D3D12_RESOURCE_BARRIER to_copy{};
         to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -613,6 +691,35 @@ int main() {
 
     const int red_byte[2] = {0, 2}, blue_byte[2] = {2, 0};   // R8G8B8A8, then B8G8R8A8
     const char* names[2] = {"the declared format (R8G8B8A8)", "another format (B8G8R8A8)"};
+    {
+        // Case 7: magenta (255, 0, 255) in the left half and the top-right quarter, the clear
+        // colour in the bottom-right quarter.
+        void* result = nullptr;
+        hr = slot<MapFn>(readbacks[3], kResMap)(readbacks[3], 0, nullptr, &result);
+        CHECK(hr == S_OK && result, "readback 3 Map hr=0x%08lx", static_cast<unsigned long>(hr));
+        if (!result) return 1;
+        const auto* pixels = static_cast<const uint8_t*>(result);
+        unsigned left_wrong = 0, plain_wrong = 0, rest_wrong = 0;
+        for (UINT y = 2; y < kSize; y += 7) {
+            for (UINT x = 2; x < kSize; x += 7) {
+                const uint8_t* q = pixels + static_cast<size_t>(y) * kRowPitch + static_cast<size_t>(x) * 4;
+                const bool magenta = q[0] > 250 && q[1] < 5 && q[2] > 250;
+                const bool clear = q[0] < 5 && q[1] > 250 && q[2] < 5;
+                if (x < 62) {
+                    left_wrong += magenta ? 0 : 1;
+                } else if (x >= 66 && y < 62) {
+                    plain_wrong += magenta ? 0 : 1;
+                } else if (x >= 66 && y >= 66) {
+                    rest_wrong += clear ? 0 : 1;
+                }
+            }
+        }
+        CHECK(left_wrong == 0, "positions pulled from a root SRV in an upload buffer cover the left half: %u sampled pixel(s) differ",
+              left_wrong);
+        CHECK(plain_wrong == 0, "positions pulled from a root SRV in plain memory cover the top-right quarter: %u sampled pixel(s) differ",
+              plain_wrong);
+        CHECK(rest_wrong == 0, "nothing is drawn in the bottom-right quarter: %u sampled pixel(s) differ", rest_wrong);
+    }
     for (int i = 0; i < 2; ++i) {   // the two ramp targets
         void* result = nullptr;
         hr = slot<MapFn>(readbacks[i], kResMap)(readbacks[i], 0, nullptr, &result);
@@ -646,9 +753,14 @@ int main() {
     const std::string log = read_log();
     if (!log.empty()) {
         const std::string mine = log.substr(before.size() <= log.size() ? before.size() : 0);
-        CHECK(count_of(mine, "kept for translation at first draw") == 4, "four pipelines are kept for translation (%zu)",
+        CHECK(count_of(mine, "kept for translation at first draw") == 5, "five pipelines are kept for translation (%zu)",
               count_of(mine, "kept for translation at first draw"));
-        CHECK(count_of(mine, "ms (compiled)") == 1, "the first pipeline's shaders are compiled (%zu)", count_of(mine, "ms (compiled)"));
+        // Translations are logged at the 1st, 2nd and 4th: the first pipeline (compiled), the
+        // same pair again (cached), and the root SRV pipeline (compiled).
+        CHECK(count_of(mine, "ms (compiled)") == 2, "the first and the root SRV pipeline's shaders are compiled (%zu)",
+              count_of(mine, "ms (compiled)"));
+        CHECK(count_of(mine, "\"event\":\"root_buffer\"") == 1 && mine.find("root SRV at") != std::string::npos,
+              "the plain-memory root SRV gets a host buffer, logged once (%zu)", count_of(mine, "\"event\":\"root_buffer\""));
         CHECK(count_of(mine, "console_descriptor") == 0, "every table entry read was found through its marker");
         CHECK(count_of(mine, "ms (shaders from the disk cache)") == 1, "the second pipeline's shaders come from the disk cache (%zu)",
               count_of(mine, "ms (shaders from the disk cache)"));
@@ -659,8 +771,8 @@ int main() {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
 
-    for (void* object : {view_heap, constants, table_pipeline, table_root, rtv_heap, vertices, readbacks[2], readbacks[1], readbacks[0],
-                         targets[2], targets[1], targets[0], untranslatable, same_pair, pipeline, root, fence, list, allocator, queue, dev}) {
+    for (void* object : {pull_pipeline, pull_root, view_heap, constants, table_pipeline, table_root, rtv_heap, vertices, readbacks[3],
+                         readbacks[2], readbacks[1], readbacks[0], targets[3], targets[2], targets[1], targets[0], untranslatable, same_pair, pipeline, root, fence, list, allocator, queue, dev}) {
         slot<ReleaseFn>(object, kRelease)(object);
     }
     std::printf("%s: test_d3d12_console_pipeline_first_draw (%d of %d checks passed)\n", g_failed ? "FAIL" : "PASS",

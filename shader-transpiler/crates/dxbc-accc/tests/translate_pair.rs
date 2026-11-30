@@ -8,6 +8,7 @@ use dxbc_accc::{
     BX_SHADER_ERR_INVALID_BLOB, BX_SHADER_ERR_UNSUPPORTED, BX_SHADER_OK, BxShaderPairTranslation,
     bx_shader_free_pair_translation, bx_shader_translate_pair,
 };
+use dxbc_accc::{BxShaderRootLayout, BxShaderRootParameter, bx_shader_translate_pair_rooted};
 
 const VS_HEX: &str = include_str!("../../gfx10-translate/tests/goldens/textured.vs.hex");
 const PS_HEX: &str = include_str!("../../gfx10-translate/tests/goldens/textured.ps.hex");
@@ -130,4 +131,111 @@ fn unreadable_inputs_are_invalid() {
             BX_SHADER_ERR_INVALID_BLOB
         );
     }
+}
+
+// One root SRV at t5: s0 = s8 ; s1 = s9 | (1 << 16) ; s2 = -1 ; s3 = 0x11014fac ; v1 = v0 + v0 ;
+// buffer_load_dwordx3 v[1:3], v1, s[0:3], 8 offen offset:4 ; v4 = 1.0 ; exp pos0 ; s_endpgm
+// (our own assembly through llvm-mc; the same program as gfx10-translate's root-buffer test).
+const ROOT_SRV_VS: &str = "be800308 8801ff09 00010000 be8203c1 be8303ff 11014fac 4a020100 e03c1004 88000101 7e0802f2 f80008cf 04030201 bf810000";
+/// v_mov_b32 v0, 1.0 ; exp mrt0 v0, v0, v0, v0 done vm ; s_endpgm
+const FLAT_PS: &str = "7e0002f2 f800180f 00000000 bf810000";
+
+fn translate_rooted(
+    vs: &[u8],
+    ps: &[u8],
+    layout: *const BxShaderRootLayout,
+) -> (i32, BxShaderPairTranslation) {
+    let mut out = std::mem::MaybeUninit::<BxShaderPairTranslation>::uninit();
+    // SAFETY: the inputs are readable slices, `layout` is null or valid, `out` is writable.
+    let status = unsafe {
+        bx_shader_translate_pair_rooted(
+            vs.as_ptr(),
+            vs.len(),
+            ps.as_ptr(),
+            ps.len(),
+            layout,
+            out.as_mut_ptr(),
+        )
+    };
+    // SAFETY: the bridge fills `out` in every case.
+    (status, unsafe { out.assume_init() })
+}
+
+#[test]
+fn a_root_layout_changes_what_the_registers_mean() {
+    let (vs, ps) = (code(ROOT_SRV_VS), code(FLAT_PS));
+    // Without a layout s8 is taken for a table pointer, and building a buffer from it is refused.
+    let (status, mut t) = translate_rooted(&vs, &ps, std::ptr::null());
+    assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
+    unsafe { bx_shader_free_pair_translation(&mut t) };
+    // With the layout "one root SRV at t5, space 3" it is that parameter's buffer.
+    let parameters = [BxShaderRootParameter {
+        r#type: 3,
+        num_32bit_values: 0,
+        shader_register: 5,
+        register_space: 3,
+    }];
+    let layout = BxShaderRootLayout {
+        parameters: parameters.as_ptr(),
+        parameter_count: 1,
+        flags: 0,
+    };
+    let (status, mut t) = translate_rooted(&vs, &ps, &layout);
+    assert_eq!(status, BX_SHADER_OK);
+    let hlsl = text(t.vs_hlsl, t.vs_hlsl_len);
+    assert!(
+        hlsl.contains("ByteAddressBuffer rootbuf0 : register(t5, space3);"),
+        "{hlsl}"
+    );
+    assert!(hlsl.contains("uint vertex_id : SV_VertexID"), "{hlsl}");
+    assert_eq!(text(t.layout, t.layout_len), "USE ROOT 0\n");
+    unsafe { bx_shader_free_pair_translation(&mut t) };
+    // The memory-based flag changes where root data is read: this register-form shader then
+    // reads nothing the layout accounts for and is refused.
+    let memory = BxShaderRootLayout {
+        flags: 0x0100_0000,
+        ..layout
+    };
+    let (status, mut t) = translate_rooted(&vs, &ps, &memory);
+    assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
+    unsafe { bx_shader_free_pair_translation(&mut t) };
+}
+
+#[test]
+fn inconsistent_layouts_are_invalid() {
+    let (vs, ps) = (code(ROOT_SRV_VS), code(FLAT_PS));
+    // A count without parameters.
+    let missing = BxShaderRootLayout {
+        parameters: std::ptr::null(),
+        parameter_count: 2,
+        flags: 0,
+    };
+    let (status, t) = translate_rooted(&vs, &ps, &missing);
+    assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
+    assert!(t.vs_hlsl.is_null() && t.reason.is_null());
+    // A parameter type Direct3D 12 does not have.
+    let parameters = [BxShaderRootParameter {
+        r#type: 9,
+        num_32bit_values: 0,
+        shader_register: 0,
+        register_space: 0,
+    }];
+    let unknown = BxShaderRootLayout {
+        parameters: parameters.as_ptr(),
+        parameter_count: 1,
+        flags: 0,
+    };
+    assert_eq!(
+        translate_rooted(&vs, &ps, &unknown).0,
+        BX_SHADER_ERR_INVALID_BLOB
+    );
+    // An empty signature is a layout like any other: the shader reads past it and is refused.
+    let empty = BxShaderRootLayout {
+        parameters: std::ptr::null(),
+        parameter_count: 0,
+        flags: 0,
+    };
+    let (status, mut t) = translate_rooted(&vs, &ps, &empty);
+    assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
+    unsafe { bx_shader_free_pair_translation(&mut t) };
 }

@@ -270,6 +270,74 @@ void note_unbacked(const char* what, D3D12_GPU_VIRTUAL_ADDRESS address, UINT siz
 
 } // namespace
 
+namespace {
+
+/* How much of the title memory at `address` is readable, up to `limit` bytes. */
+UINT64 readable_extent(D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 limit) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info))) return 0;
+    if (info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
+    const UINT64 end = reinterpret_cast<UINT64>(info.BaseAddress) + info.RegionSize;
+    return end - address < limit ? end - address : limit;
+}
+
+/* A root CBV or SRV. A root buffer has no size (a console shader reads it unchecked), so plain
+ * title memory behind one gets a host buffer of what is readable there, up to `limit`, copied
+ * when the list is submitted: a shader that reads further sees zeros. Only with translated
+ * console shaders enabled, the only ones that read such buffers; otherwise the address is
+ * translated as before. Returns false when the binding must be left empty. */
+bool root_buffer_address(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 limit, const char* what,
+                         const char* stub, D3D12_GPU_VIRTUAL_ADDRESS* host) {
+    *host = address;
+    if (!address || bx_xbox_try_host_gpu_va(address, host)) return true;
+    if (!bx_console_shaders_enabled()) {
+        *host = bx_xbox_host_gpu_va(address);
+        return true;
+    }
+    const UINT64 size = readable_extent(address, limit);
+    if (size && bx_xbox_bind_title_memory(list, address, size, host)) {
+        static std::atomic<uint64_t> bound{0};
+        const uint64_t n = ++bound;
+        if ((n & (n - 1)) == 0) {
+            char detail[128];
+            std::snprintf(detail, sizeof(detail), "%s at 0x%llx: %llu bytes of title memory get a host buffer; total=%llu", what,
+                          static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+                          static_cast<unsigned long long>(n));
+            bx_log_emit(BX_LOG_INFO, "d3d12_xs", "root_buffer", detail);
+        }
+        return true;
+    }
+    note_unbacked(what, address, static_cast<UINT>(size), stub);
+    return false;
+}
+
+constexpr UINT64 kRootSrvBytes = 256 * 1024;   // copied per submission: a prefix of the buffer
+constexpr UINT64 kRootCbvBytes = 64 * 1024;    // the largest constant buffer
+
+} // namespace
+
+void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_shader_resource_view(void* self, UINT param,
+                                                                           D3D12_GPU_VIRTUAL_ADDRESS address) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetGraphicsRootShaderResourceView");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (root_buffer_address(list, address, kRootSrvBytes, "root SRV", "SetGraphicsRootShaderResourceView(title memory without a host buffer)",
+                            &host)) {
+        list->SetGraphicsRootShaderResourceView(param, host);
+    }
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_constant_buffer_view(void* self, UINT param,
+                                                                           D3D12_GPU_VIRTUAL_ADDRESS address) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetGraphicsRootConstantBufferView");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (root_buffer_address(list, address, kRootCbvBytes, "root CBV", "SetGraphicsRootConstantBufferView(title memory without a host buffer)",
+                            &host)) {
+        list->SetGraphicsRootConstantBufferView(param, host);
+    }
+}
+
 void STDMETHODCALLTYPE bx_xbox_list_ia_set_vertex_buffers(void* self, UINT start, UINT count,
                                                           const D3D12_VERTEX_BUFFER_VIEW* views) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "IASetVertexBuffers");

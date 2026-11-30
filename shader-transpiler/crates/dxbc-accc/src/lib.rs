@@ -49,8 +49,9 @@ use std::fmt;
 pub use c_abi::{
     BX_SHADER_ERR_INVALID_BLOB, BX_SHADER_ERR_OOM, BX_SHADER_ERR_TRANSLATE,
     BX_SHADER_ERR_UNSUPPORTED, BX_SHADER_OK, BxShaderInspection, BxShaderPairTranslation,
-    bx_shader_free_buffer, bx_shader_free_pair_translation, bx_shader_inspect,
-    bx_shader_prepare_for_d3dmetal, bx_shader_translate_pair,
+    BxShaderRootLayout, BxShaderRootParameter, bx_shader_free_buffer,
+    bx_shader_free_pair_translation, bx_shader_inspect, bx_shader_prepare_for_d3dmetal,
+    bx_shader_translate_pair, bx_shader_translate_pair_rooted,
 };
 pub use fspx::{FSPX_MAX_SECTIONS, FspxCodeBounds, FspxInfo, FspxSection, FspxStageConfig};
 

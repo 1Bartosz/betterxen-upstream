@@ -57,15 +57,10 @@ fn refuses_what_it_does_not_model() {
             .unwrap()
             .starts_with("instruction 'v_cmp_lt_f32_e32")
     );
-    // v_add_f32_e64 v0, v1, v2 clamp: output modifiers are refused, not dropped.
+    // v_add_nc_u32_e64 v0, v1, v2 clamp: saturating integer arithmetic is refused, not dropped
+    // (float clamp and omod are translated; see vop3_float_modifiers).
     assert!(
-        refusal(Stage::Pixel, "d5038000 02020501 bf810000")
-            .unwrap()
-            .starts_with("modifier in")
-    );
-    // v_mul_f32_e64 v0, v1, v2 mul:2
-    assert!(
-        refusal(Stage::Pixel, "d5080000 0a020501 bf810000")
+        refusal(Stage::Pixel, "d5258000 02020501 bf810000")
             .unwrap()
             .starts_with("modifier in")
     );
@@ -184,4 +179,45 @@ fn wave32_mask_bookkeeping_and_half_compressed_exports() {
         "the mask copy must not be emitted:\n{}",
         t.ps_hlsl
     );
+}
+
+/// VOP3 modifiers (#719): input abs then neg on float sources, omod then clamp on a float
+/// result; clamp on an integer instruction (saturating arithmetic) stays refused. Encodings from
+/// llvm-mc (gfx1030).
+#[test]
+fn vop3_float_modifiers() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let hlsl = |inst: &str| {
+        let ps = decode(&words(&format!("{inst} f8000801 00000000 bf810000"))).unwrap();
+        translate_pair(&vs, &ps).map(|t| t.ps_hlsl)
+    };
+
+    // v_max_f32_e64 v0, v1, v2 clamp
+    let t = hlsl("d5108000 02020501").unwrap();
+    assert!(
+        t.contains("    v0 = asuint(saturate(max(asfloat(v1), asfloat(v2))));\n"),
+        "{t}"
+    );
+    // v_mul_f32_e64 v0, v1, v2 mul:2
+    let t = hlsl("d5080000 0a020501").unwrap();
+    assert!(
+        t.contains("    v0 = asuint((asfloat(v1) * asfloat(v2)) * 2.0f);\n"),
+        "{t}"
+    );
+    // v_add_f32_e64 v0, |v1|, -|v2|: abs first, then neg.
+    let t = hlsl("d5030300 42020501").unwrap();
+    assert!(t.contains("asfloat((asuint(abs(asfloat(v1)))))"), "{t}");
+    assert!(
+        t.contains("asfloat((asuint(-asfloat((asuint(abs(asfloat(v2))))))))"),
+        "{t}"
+    );
+    // v_mul_legacy_f32_e64 v0, |v1|, |v2|
+    let t = hlsl("d5070300 02020501").unwrap();
+    assert!(
+        t.contains("abs(asfloat(v1))") && t.contains("abs(asfloat(v2))"),
+        "{t}"
+    );
+    // v_add_nc_u32_e64 v0, v1, v2 clamp: integer saturation is a different operation.
+    let err = hlsl("d5258000 02020501").unwrap_err();
+    assert!(err.0.starts_with("modifier in"), "{err}");
 }

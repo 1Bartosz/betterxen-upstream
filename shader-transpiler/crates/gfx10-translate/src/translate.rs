@@ -269,11 +269,23 @@ impl Translator {
             1 + i
         };
         let neg = inst.format == Format::Vop3 && inst.mods.neg & (1 << i) != 0;
+        let abs = inst.format == Format::Vop3 && inst.mods.abs & (1 << i) != 0;
         let op = inst
             .ops
             .get(at)
             .ok_or_else(|| Unsupported(format!("missing source in '{inst}'")))?
             .clone();
+        if abs {
+            // |x| applies before negation (ISA: input modifiers abs, then neg).
+            let e = self.src(&op, false, false)?;
+            let e = format!("(asuint(abs(asfloat({e}))))");
+            let e = if neg {
+                format!("(asuint(-asfloat({e})))")
+            } else {
+                e
+            };
+            return Ok(if float { format!("asfloat({e})") } else { e });
+        }
         self.src(&op, neg, float)
     }
 
@@ -304,14 +316,52 @@ impl Translator {
                     "instruction '{name}' (SDWA/DPP forms are not translated yet)"
                 ));
             }
+            // VOP3 modifiers. abs and neg act on float sources; omod (x2, x4, /2) and then clamp
+            // (saturate to [0, 1]) act on a 32-bit float result. On integer instructions clamp
+            // means saturating integer arithmetic and abs has no meaning: those, and op_sel
+            // (16-bit halves), are refused.
+            let float_op = inst.name.contains("_f32");
+            let result_mods =
+                inst.format == Format::Vop3 && (inst.mods.clamp || inst.mods.omod != 0);
             if inst.format == Format::Vop3 {
                 let m = &inst.mods;
-                if m.clamp || m.omod != 0 || m.op_sel != 0 || m.abs != 0 {
+                if m.op_sel != 0 || (!float_op && (m.clamp || m.omod != 0 || m.abs != 0)) {
                     return refuse(format!("modifier in '{inst}'"));
                 }
             }
+            let before = self.lines.len();
             self.step(inst)?;
+            if result_mods {
+                self.apply_result_modifiers(inst, before)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Applies a VOP3 instruction's omod and clamp to the one line its rule emitted, which must
+    /// have the form `vN = asuint(<float expression>);`.
+    fn apply_result_modifiers(&mut self, inst: &Inst, before: usize) -> Result<(), Unsupported> {
+        let line = match self.lines.get(before..) {
+            Some([line]) => line.clone(),
+            _ => return refuse(format!("modifier in '{inst}'")),
+        };
+        let Some((lhs, rhs)) = line.split_once(" = asuint(") else {
+            return refuse(format!("modifier in '{inst}'"));
+        };
+        let Some(expr) = rhs.strip_suffix(");") else {
+            return refuse(format!("modifier in '{inst}'"));
+        };
+        let mut e = expr.to_string();
+        match inst.mods.omod {
+            1 => e = format!("({e}) * 2.0f"),
+            2 => e = format!("({e}) * 4.0f"),
+            3 => e = format!("({e}) * 0.5f"),
+            _ => {}
+        }
+        if inst.mods.clamp {
+            e = format!("saturate({e})");
+        }
+        self.lines[before] = format!("{lhs} = asuint({e});");
         Ok(())
     }
 

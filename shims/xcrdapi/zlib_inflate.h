@@ -25,9 +25,8 @@ enum class BxInflateResult {
 /* Decodes `input` into exactly `output_size` bytes at `output`. */
 BxInflateResult bx_zlib_inflate(const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size);
 
-/* Decodes only the first `output_size` bytes of the stream into `output`, stopping there. The
-   rest of the stream, and the Adler-32 trailer over the whole output, are not checked. A stream
-   that ends with fewer bytes gives output_mismatch. */
-BxInflateResult bx_zlib_inflate_prefix(const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size);
+/* Decodes `input` into at most `capacity` bytes and reports how many the stream produced
+   (checksum verified over those bytes). */
+BxInflateResult bx_zlib_inflate_any(const uint8_t* input, size_t input_size, uint8_t* output, size_t capacity, size_t* produced);
 
 const char* bx_inflate_result_name(BxInflateResult result);

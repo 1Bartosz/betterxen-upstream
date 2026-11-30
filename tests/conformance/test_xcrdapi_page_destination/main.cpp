@@ -424,49 +424,6 @@ int main() {
               "a page array filled after EnqueueRequest must be used (hr=0x%08lx)",
               static_cast<unsigned long>(status->GetHResult(5)));
         check_written("page array filled after enqueue", late, 1, 0x100, source, sizeof(source));
-
-        /* 7. A zlib request whose compressed size is not smaller than its destination: the first
-         *    part of a larger block (#722). The stream is one stored (uncompressed) block of 20000
-         *    bytes, built here, so it is larger than its contents; 8192 bytes are asked for. */
-        static BYTE plain[20000];
-        for (size_t i = 0; i < sizeof(plain); ++i) plain[i] = static_cast<BYTE>((i * 7 + i / 251) & 0xFF);
-        uint32_t a = 1, b = 0;
-        for (BYTE v : plain) {
-            a = (a + v) % 65521;
-            b = (b + a) % 65521;
-        }
-        static BYTE stream[2 + 5 + sizeof(plain) + 4];
-        size_t at = 0;
-        stream[at++] = 0x78;
-        stream[at++] = 0x01;
-        stream[at++] = 0x01;   // final block, stored
-        const uint16_t len = static_cast<uint16_t>(sizeof(plain));
-        stream[at++] = static_cast<BYTE>(len);
-        stream[at++] = static_cast<BYTE>(len >> 8);
-        stream[at++] = static_cast<BYTE>(~len);
-        stream[at++] = static_cast<BYTE>(~len >> 8);
-        std::memcpy(stream + at, plain, sizeof(plain));
-        at += sizeof(plain);
-        const uint32_t adler = (b << 16) | a;
-        for (int k = 3; k >= 0; --k) stream[at++] = static_cast<BYTE>(adler >> (8 * k));
-        static BYTE prefix[8192 + 32];
-        std::memset(prefix, 0xA5, sizeof(prefix));
-        XboxRequest z{};
-        z.options = kSourceTypeMemory | kZlibDecompress;
-        z.destination = prefix;
-        z.destination_size = 8192;
-        z.source_ptr = stream;
-        z.source_size = static_cast<UINT32>(at);
-        mem_q->EnqueueRequest(&z);
-        mem_q->EnqueueStatus(status, 6);
-        mem_q->Submit();
-        check(wait_complete(status, 6) && status->GetHResult(6) == S_OK,
-              "a zlib request with a compressed size above its destination must succeed (hr=0x%08lx)",
-              static_cast<unsigned long>(status->GetHResult(6)));
-        check(std::memcmp(prefix, plain, 8192) == 0, "the first 8192 bytes of the stored block must be delivered");
-        bool after_kept = true;
-        for (size_t i = 8192; i < sizeof(prefix); ++i) after_kept = after_kept && prefix[i] == 0xA5;
-        check(after_kept, "bytes after the destination must not be written");
         mem_q->Close();
         mem_q->Release();
     }

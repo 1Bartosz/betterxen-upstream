@@ -457,19 +457,28 @@ CopyResult copy_staged(HANDLE file, const Request& request) {
 }
 
 /* A title may read only the first part of a compressed block: the stream then holds more than
-   DestinationSize bytes (#708), and its compressed size can exceed DestinationSize (#722). Only
-   the first `output_size` bytes are decoded and delivered; the rest of the stream and its
-   Adler-32 trailer are not checked. A stream shorter than the destination stays an error. */
+   DestinationSize bytes. The whole stream is decoded and checked (Adler-32), and its first
+   `output_size` bytes are delivered. A stream shorter than the destination stays an error. */
 BxInflateResult inflate_first_part(const uint8_t* compressed, const Request& request) {
-    const BxInflateResult r = bx_zlib_inflate_prefix(compressed, request.size, static_cast<uint8_t*>(request.destination),
-                                                     request.output_size);
+    const size_t capacity = static_cast<size_t>(request.output_size) * 64 + 0x40000;
+    auto* whole = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, capacity));
+    if (!whole) return BxInflateResult::output_mismatch;
+    size_t produced = 0;
+    BxInflateResult r = bx_zlib_inflate_any(compressed, request.size, whole, capacity, &produced);
+    if (r == BxInflateResult::ok && produced > request.output_size) {
+        std::memcpy(request.destination, whole, request.output_size);
+    } else if (r == BxInflateResult::ok) {
+        r = BxInflateResult::output_mismatch;
+    }
     static std::atomic<UINT> logged{0};
     if (logged.fetch_add(1) < 16) {
         char detail[160];
-        std::snprintf(detail, sizeof(detail), "zlib stream of %lu bytes, destination %lu: %s", request.size, request.output_size,
+        std::snprintf(detail, sizeof(detail), "zlib stream of %lu bytes holds %llu bytes, destination %lu: %s", request.size,
+                      static_cast<unsigned long long>(produced), request.output_size,
                       r == BxInflateResult::ok ? "first part delivered" : bx_inflate_result_name(r));
         bx_log_emit(r == BxInflateResult::ok ? BX_LOG_INFO : BX_LOG_WARN, "xcrdapi", "dstorage_zlib_partial", detail);
     }
+    HeapFree(GetProcessHeap(), 0, whole);
     return r;
 }
 
@@ -521,7 +530,7 @@ HRESULT bcpack_request(HANDLE file, const Request& request) {
 }
 
 HRESULT inflate_request(HANDLE file, const Request& request) {
-    if (!request.destination || !request.output_size || !request.size) return E_INVALIDARG;
+    if (!request.destination || !request.output_size || request.size >= request.output_size) return E_INVALIDARG;
     auto* compressed = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, request.size));
     if (!compressed) return E_OUTOFMEMORY;
     HRESULT hr = read_bytes(file, request.file_offset, compressed, request.source, request.size);
@@ -1709,12 +1718,7 @@ public:
         }
         const bool to_pages = (request->options & kXboxRequestDestinationPagesBit) != 0;
         const bool zlib = (request->options & kXboxRequestCompressedBit) != 0;
-        // GDK: with decompression DestinationSize must exceed SourceSize. Under BetterXen the title
-        // also asks for the first part of large compressed blocks, with a destination smaller than
-        // the compressed size (#708). Refusing those left the waiting job unfinished until the
-        // title's hang watchdog ended the process (#722), so a zlib request needs only non-zero
-        // sizes, and the first DestinationSize bytes of the stream are delivered.
-        if (!request->destination || (zlib ? (request->source_size == 0 || request->destination_size == 0)
+        if (!request->destination || (zlib ? request->source_size >= request->destination_size
                                            : (!bcpack_mode && request->source_size != request->destination_size))) {
             reject(E_DSTORAGE_INVALID_DESTINATION_SIZE, Kind::request, "EnqueueRequest");
             return;

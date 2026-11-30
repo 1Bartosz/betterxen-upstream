@@ -37,6 +37,8 @@ static const ShimExpectation kChecks[] = {
     {"bx_shader_bridge.dll", "bx_shader_inspect"},
     {"bx_shader_bridge.dll", "bx_shader_prepare_for_d3dmetal"},
     {"bx_shader_bridge.dll", "bx_shader_free_buffer"},
+    {"bx_shader_bridge.dll", "bx_shader_translate_pair"},
+    {"bx_shader_bridge.dll", "bx_shader_free_pair_translation"},
 };
 
 /* Distinct DLLs named in kChecks, so the summary reports a counted number. */

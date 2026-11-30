@@ -420,3 +420,155 @@ fn free_buffer(ptr: *mut u8, len: usize) {
 pub unsafe extern "C" fn bx_shader_free_buffer(ptr: *mut u8, len: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| free_buffer(ptr, len)));
 }
+
+/// Mirror of `bx_shader_pair_translation_t` (abi/include/bx_shader_bridge.h).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BxShaderPairTranslation {
+    pub vs_key: u64,
+    pub ps_key: u64,
+    pub vs_hlsl: *mut u8,
+    pub vs_hlsl_len: usize,
+    pub ps_hlsl: *mut u8,
+    pub ps_hlsl_len: usize,
+    pub layout: *mut u8,
+    pub layout_len: usize,
+    pub reason: *mut u8,
+    pub reason_len: usize,
+}
+
+impl BxShaderPairTranslation {
+    const EMPTY: Self = Self {
+        vs_key: 0,
+        ps_key: 0,
+        vs_hlsl: ptr::null_mut(),
+        vs_hlsl_len: 0,
+        ps_hlsl: ptr::null_mut(),
+        ps_hlsl_len: 0,
+        layout: ptr::null_mut(),
+        layout_len: 0,
+        reason: ptr::null_mut(),
+        reason_len: 0,
+    };
+
+    fn free_buffers(&mut self) {
+        for (buffer, len) in [
+            (&mut self.vs_hlsl, &mut self.vs_hlsl_len),
+            (&mut self.ps_hlsl, &mut self.ps_hlsl_len),
+            (&mut self.layout, &mut self.layout_len),
+            (&mut self.reason, &mut self.reason_len),
+        ] {
+            free_buffer(*buffer, *len);
+            *buffer = ptr::null_mut();
+            *len = 0;
+        }
+    }
+}
+
+/// 64-bit FNV-1a, the cache key of a shader as the title passes it.
+fn fnv1a64(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Copies `text` into a caller-owned buffer; an empty text stays (NULL, 0).
+fn publish(text: &str, buffer: &mut *mut u8, len: &mut usize) -> Result<(), ()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    *buffer = alloc_copy(text.as_bytes())?;
+    *len = text.len();
+    Ok(())
+}
+
+fn translate_pair_status(vs: &[u8], ps: &[u8], out: &mut BxShaderPairTranslation) -> i32 {
+    if vs.is_empty() || ps.is_empty() {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    }
+    out.vs_key = fnv1a64(vs);
+    out.ps_key = fnv1a64(ps);
+    // An input that holds no console code is invalid; code the translator does not model is
+    // unsupported and says why.
+    if gfx10_translate::container::code_words(vs).is_err()
+        || gfx10_translate::container::code_words(ps).is_err()
+    {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    }
+    match gfx10_translate::translate_blobs(vs, ps) {
+        Ok(t) => {
+            let published = publish(&t.vs_hlsl, &mut out.vs_hlsl, &mut out.vs_hlsl_len)
+                .and_then(|()| publish(&t.ps_hlsl, &mut out.ps_hlsl, &mut out.ps_hlsl_len))
+                .and_then(|()| publish(&t.layout, &mut out.layout, &mut out.layout_len));
+            match published {
+                Ok(()) => BX_SHADER_OK,
+                Err(()) => BX_SHADER_ERR_OOM,
+            }
+        }
+        Err(e) => match publish(&e.0, &mut out.reason, &mut out.reason_len) {
+            Ok(()) => BX_SHADER_ERR_UNSUPPORTED,
+            Err(()) => BX_SHADER_ERR_OOM,
+        },
+    }
+}
+
+/// Translate a console vertex/pixel shader pair to HLSL (see `bx_shader_translate_pair` in
+/// abi/include/bx_shader_bridge.h for the contract).
+///
+/// # Safety
+///
+/// `vs_bytes` and `ps_bytes` must be readable for their lengths when non-null. `out` must be
+/// null or point to a writable `bx_shader_pair_translation_t`; its previous contents are
+/// overwritten without being freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bx_shader_translate_pair(
+    vs_bytes: *const u8,
+    vs_len: usize,
+    ps_bytes: *const u8,
+    ps_len: usize,
+    out: *mut BxShaderPairTranslation,
+) -> i32 {
+    if out.is_null() {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    }
+    // SAFETY: `out` is non-null and the caller guarantees it is writable.
+    unsafe { out.write(BxShaderPairTranslation::EMPTY) };
+    let mut result = BxShaderPairTranslation::EMPTY;
+    let status = match catch_unwind(AssertUnwindSafe(|| {
+        match (input_bytes(vs_bytes, vs_len), input_bytes(ps_bytes, ps_len)) {
+            (Some(vs), Some(ps)) => translate_pair_status(vs, ps, &mut result),
+            _ => BX_SHADER_ERR_INVALID_BLOB,
+        }
+    })) {
+        Ok(status) => status,
+        Err(_) => BX_SHADER_ERR_TRANSLATE,
+    };
+    // Buffers that do not belong to the returned status are not handed out.
+    if status != BX_SHADER_OK && status != BX_SHADER_ERR_UNSUPPORTED {
+        result.free_buffers();
+    }
+    // SAFETY: as above.
+    unsafe { out.write(result) };
+    status
+}
+
+/// Free every buffer of a translation and clear it. A null pointer is a no-op.
+///
+/// # Safety
+///
+/// `translation` must be null or point to a structure filled by [`bx_shader_translate_pair`]
+/// whose buffers have not been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bx_shader_free_pair_translation(
+    translation: *mut BxShaderPairTranslation,
+) {
+    if translation.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: non-null, and the caller guarantees it is a filled structure.
+        let t = unsafe { &mut *translation };
+        t.free_buffers();
+        *t = BxShaderPairTranslation::EMPTY;
+    }));
+}

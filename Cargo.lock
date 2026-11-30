@@ -31,6 +31,9 @@ dependencies = [
 [[package]]
 name = "dxbc-accc"
 version = "0.2.0"
+dependencies = [
+ "gfx10-translate",
+]
 
 [[package]]
 name = "gfx10-translate"

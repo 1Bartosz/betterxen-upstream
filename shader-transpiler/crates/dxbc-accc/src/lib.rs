@@ -37,8 +37,9 @@
 //! `bx_shader_inspect` fills the C struct without logging. `bx_shader_prepare_for_d3dmetal`
 //! copies `container_size` bytes when an executable `DXIL` chunk is present,
 //! including when an accompanying `FSPX` table is malformed, and logs only an
-//! ACCC-only `BX_SHADER_ERR_UNSUPPORTED` result. RDNA 2 to DXIL translation
-//! is not implemented.
+//! ACCC-only `BX_SHADER_ERR_UNSUPPORTED` result. `bx_shader_translate_pair`
+//! translates a console vertex/pixel pair to HLSL with the `gfx10-translate`
+//! crate (#720); compiling that HLSL to DXIL is the caller's step.
 
 mod c_abi;
 mod fspx;
@@ -47,8 +48,9 @@ use std::fmt;
 
 pub use c_abi::{
     BX_SHADER_ERR_INVALID_BLOB, BX_SHADER_ERR_OOM, BX_SHADER_ERR_TRANSLATE,
-    BX_SHADER_ERR_UNSUPPORTED, BX_SHADER_OK, BxShaderInspection, bx_shader_free_buffer,
-    bx_shader_inspect, bx_shader_prepare_for_d3dmetal,
+    BX_SHADER_ERR_UNSUPPORTED, BX_SHADER_OK, BxShaderInspection, BxShaderPairTranslation,
+    bx_shader_free_buffer, bx_shader_free_pair_translation, bx_shader_inspect,
+    bx_shader_prepare_for_d3dmetal, bx_shader_translate_pair,
 };
 pub use fspx::{FSPX_MAX_SECTIONS, FspxCodeBounds, FspxInfo, FspxSection, FspxStageConfig};
 

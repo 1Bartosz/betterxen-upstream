@@ -379,6 +379,10 @@ ID3DBlob* widen(const void* blob, size_t size) {
 
 } // namespace
 
+bool bx_console_compile_hlsl(const char* source, bool pixel, std::vector<uint8_t>& out, std::string& why) {
+    return compile(reinterpret_cast<const uint8_t*>(source), std::strlen(source), pixel, out, why);
+}
+
 bool bx_console_shaders_enabled() {
     static const bool enabled = [] {
         const bool on = env_is_one("BX_CONSOLE_SHADERS");

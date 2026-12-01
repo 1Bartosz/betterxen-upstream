@@ -310,6 +310,7 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_
     if (src) {
         s = *src;
         s.pResource = bx_xbox_unwrap_as(s.pResource);
+        bx_xbox_note_texture_copy_source(s.pResource);
     }
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyTextureRegion(dst ? &d : nullptr, x, y, z, src ? &s : nullptr, box);
 }

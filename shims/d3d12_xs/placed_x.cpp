@@ -21,6 +21,7 @@
 #include "console_pipelines.h"
 #include "gdk_xg.h"
 #include "xbox_facade.h"
+#include "title_memory.h"
 
 #include "bx_log.h"
 
@@ -84,17 +85,7 @@ bool remember(const Shadow& shadow) {
 }
 
 bool readable(const void* p, uint64_t size) {
-    auto cursor = reinterpret_cast<uintptr_t>(p);
-    const uintptr_t end = cursor + size;
-    while (cursor < end) {
-        MEMORY_BASIC_INFORMATION region{};
-        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &region, sizeof(region)) || region.State != MEM_COMMIT
-            || (region.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
-            return false;
-        }
-        cursor = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
-    }
-    return true;
+    return bx_title_memory_present(reinterpret_cast<uintptr_t>(p), size);
 }
 
 HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURCE_DESC& desc, const char* method,
@@ -275,9 +266,10 @@ uint64_t view_location(const void* xbox_desc) {
  * again until the GPU is past its last copy, and is released then (#782): made again only when a
  * check finds the title memory changed. Until then a check is put off. Because a title may still be filling a texture (streaming) when it is first drawn, a
  * later draw checks whether the title memory changed: a hash over a sample of it (64 bytes every
- * 64 KiB, and the last 64), at most once per interval that starts at kTextureCheckMs and doubles up
- * to kTextureCheckMaxMs while nothing changes. Only a change copies the texture again (logged), and
- * resets the interval. Render targets, depth and UAV textures are written by the GPU and are
+ * 64 KiB, and the last 64). A texture found changed is checked again at its next draw, so one the
+ * title rewrites every frame (a video's planes) is copied as often as it changes; a check that finds
+ * no change waits kTextureCheckMs before the next, doubling up to kTextureCheckMaxMs while nothing
+ * changes. Only a change copies the texture again (logged). Render targets, depth and UAV textures are written by the GPU and are
  * never copied over.
  *
  * Accepted risk: a change that falls entirely between the sampled 64-byte lines is not seen, and
@@ -288,7 +280,7 @@ uint64_t view_location(const void* xbox_desc) {
  */
 enum class TextureKind { None, Linear, Tiled };
 constexpr UINT kConsoleLayoutLinear = 0x100;
-constexpr uint64_t kTextureCheckMs = 250;
+constexpr uint64_t kTextureCheckMs = 16;     // the first wait after a check found no change
 constexpr uint64_t kTextureCheckMaxMs = 4000;
 
 struct TextureUpload {
@@ -547,24 +539,31 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     D3D12_SHADER_RESOURCE_VIEW_DESC pc{};
     std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
     BxHostFormat<D3D12_SHADER_RESOURCE_VIEW_DESC> host;
-    device->CreateShaderResourceView(resource, host.of(&pc, "CreatePlacedRawShaderResourceViewX"), bx_xbox_host_cpu_handle(dest));
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc = host.of(&pc, "CreatePlacedRawShaderResourceViewX");
+    device->CreateShaderResourceView(resource, host_desc, bx_xbox_host_cpu_handle(dest));
+    // "Raw" is a view of placed memory without a resource object, a texture as often as a buffer:
+    // the target build makes the views of its menu textures this way, once per frame, and copies
+    // them into its draws' tables. A texture view leaves the marker CreatePlacedShaderResourceViewX
+    // leaves, so translated draws find it and read the texture's contents from title memory.
+    if (pc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+        bx_console_mark_srv(dest.ptr, resource, host_desc);
+        return;
+    }
     // On the console this view is a buffer descriptor in the title's memory: titles copy it into
     // their draws' tables with plain stores, and scalar buffer loads read it like a constant buffer.
     // Leave a marker of a constant view of its title memory, so the copy carries it and translated
     // draws read the buffer's current contents (console_descriptors.cpp).
-    if (pc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-        const uint64_t element = (pc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) || !pc.Buffer.StructureByteStride
-                                     ? 4
-                                     : pc.Buffer.StructureByteStride;
-        const uint64_t offset = pc.Buffer.FirstElement * element;
-        uint64_t bytes = static_cast<uint64_t>(pc.Buffer.NumElements) * element;
-        if (bytes > D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16) bytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
-        D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
-        cbv.BufferLocation = resource->GetGPUVirtualAddress() + offset;
-        cbv.SizeInBytes = static_cast<UINT>((bytes + 255) & ~255ull);
-        // The fallback lies in the implicit shadow, which is released if the title replaces it.
-        if (bytes) bx_console_mark_cbv_of(dest.ptr, view_location(xbox_desc) + offset, cbv, resource);
-    }
+    const uint64_t element = (pc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) || !pc.Buffer.StructureByteStride
+                                 ? 4
+                                 : pc.Buffer.StructureByteStride;
+    const uint64_t offset = pc.Buffer.FirstElement * element;
+    uint64_t bytes = static_cast<uint64_t>(pc.Buffer.NumElements) * element;
+    if (bytes > D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16) bytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
+    cbv.BufferLocation = resource->GetGPUVirtualAddress() + offset;
+    cbv.SizeInBytes = static_cast<UINT>((bytes + 255) & ~255ull);
+    // The fallback lies in the implicit shadow, which is released if the title replaces it.
+    if (bytes) bx_console_mark_cbv_of(dest.ptr, view_location(xbox_desc) + offset, cbv, resource);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const D3D12_RESOURCE_DESC* resource_desc,
@@ -835,9 +834,12 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
         known.fence_value = uploads->value;
         known.filled = true;
         known.sample = sample;
-        known.interval = kTextureCheckMs;
+        // Changed: checked again at its next draw. A video or other texture the title rewrites
+        // every frame is then copied as often as it changes, not at most every few hundred ms.
+        known.interval = 0;
     } else if (hr == S_FALSE) {
-        known.interval = known.interval * 2 > kTextureCheckMaxMs ? kTextureCheckMaxMs : known.interval * 2;
+        const uint64_t next = known.interval < kTextureCheckMs ? kTextureCheckMs : known.interval * 2;
+        known.interval = next > kTextureCheckMaxMs ? kTextureCheckMaxMs : next;
     } else if (!known.filled) {
         known.checked_at = 0;   // the next draw tries again
     }
@@ -917,17 +919,10 @@ struct PagePool {
 
 PagePool* g_pools = nullptr;   // guarded by g_lock
 
+// Every page is present: committed, or mapped by xmem and not touched yet (#754). Checking maps
+// nothing, so registering a pool of 100,000 pages does not map them.
 bool fully_mapped(uint64_t address, uint64_t size) {
-    auto cursor = static_cast<uintptr_t>(address);
-    const uintptr_t end = cursor + static_cast<uintptr_t>(size);
-    while (cursor < end) {
-        MEMORY_BASIC_INFORMATION region{};
-        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &region, sizeof(region)) || region.State != MEM_COMMIT) {
-            return false;
-        }
-        cursor = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
-    }
-    return true;
+    return bx_title_memory_present(address, size);
 }
 
 } // namespace

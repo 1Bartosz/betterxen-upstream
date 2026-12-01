@@ -1,17 +1,18 @@
 /*
  * A title thread reading a page of an XMEM_MAPPABLE reservation while another thread remaps a
- * different page of the same mapped run (#722).
+ * different page of the same mapped run (#722, #729).
  *
- * xmem replaces part of a mapped run by unmapping the run's whole view and mapping the remaining
- * pages back (physical_pages.cpp), so for a moment every page of the run is unmapped. On the
- * console the page-table update is atomic: pages that are not remapped never disappear. The title
- * reads such pages without BetterXen's remap guard, so bx_runtime_veh retries a fault in the
- * title's own code once the remap is over (retry_after_remap).
+ * On the console the page-table update is atomic: pages that are not remapped never disappear and
+ * never show other data. xmem used to replace part of a mapped run by unmapping the run's whole
+ * view and mapping the remaining pages back, so for a moment the untouched pages were gone; #722
+ * made bx_runtime_veh retry such a fault in the title's own code (retry_after_remap). #729 maps
+ * every page of a reservation as its own view, so a remap takes no other page out.
  *
  * The test maps four pages as one run, keeps reading page 0 from four threads of this executable
- * (the "title"), and remaps pages 1 and 2 again and again for four seconds. No read may fault;
- * without the retry a reader dies in an access violation (4 of 4 runs). The values read are
- * reported, not checked (see the note at the end).
+ * (the "title"), and remaps pages 1 and 2 again and again for four seconds. A vectored handler of
+ * the test's own, registered ahead of bx_runtime_veh, counts every access violation on page 0, so
+ * a fault the retry would hide still counts. No read may fault, and every read must return the
+ * page's marker; the first wrong value and its offset are printed if one is seen.
  */
 #include <windows.h>
 
@@ -33,6 +34,20 @@ constexpr uint64_t kXMemCpu = 0x1;
 constexpr uint64_t kXMemMappable = 0x20;
 constexpr uint32_t kMarker = 0x5eed1234;
 
+uintptr_t g_stable = 0;
+volatile LONG g_faults = 0;
+volatile LONG g_first_wrong = -1;       // offset into page 0 of the first wrong read
+volatile LONG g_first_wrong_value = 0;
+
+LONG CALLBACK count_faults(PEXCEPTION_POINTERS ep) {
+    const EXCEPTION_RECORD& rec = *ep->ExceptionRecord;
+    if (rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec.NumberParameters >= 2) {
+        const uintptr_t at = rec.ExceptionInformation[1];
+        if (at >= g_stable && at < g_stable + kPage) InterlockedIncrement(&g_faults);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 struct Reader {
     volatile uint32_t* stable;   // page 0 of the run: never remapped
     volatile LONG stop;
@@ -44,7 +59,13 @@ DWORD WINAPI read_without_guard(void* arg) {
     auto* reader = static_cast<Reader*>(arg);
     while (!reader->stop) {
         for (int i = 0; i < 256; ++i) {
-            if (reader->stable[i * 64] != kMarker) InterlockedIncrement(&reader->wrong);
+            const uint32_t value = reader->stable[i * 64];
+            if (value != kMarker) {
+                if (InterlockedIncrement(&reader->wrong) == 1) {
+                    g_first_wrong_value = static_cast<LONG>(value);
+                    g_first_wrong = i * 64 * 4;
+                }
+            }
         }
         InterlockedIncrement(&reader->reads);
     }
@@ -77,6 +98,11 @@ int main() {
     CHECK(XMemMapPhysicalPages(base, 4, pages) == base);   // one run of four pages
     auto* stable = reinterpret_cast<volatile uint32_t*>(base);
     for (int i = 0; i < 256; ++i) stable[i * 64] = kMarker;
+    g_stable = reinterpret_cast<uintptr_t>(base);
+
+    // Ahead of bx_runtime_veh's handler (installed at load), so a retried fault is counted too.
+    PVOID handler = AddVectoredExceptionHandler(1, count_faults);
+    CHECK(handler);
 
     // Four readers, so a remap's gap is hit within the run rather than by chance.
     Reader reader{stable, 0, 0, 0};
@@ -97,12 +123,17 @@ int main() {
     InterlockedExchange(&reader.stop, 1);
     CHECK(WaitForMultipleObjects(4, threads, TRUE, 5000) == WAIT_OBJECT_0);
     for (HANDLE t : threads) CloseHandle(t);
-    std::printf("remaps=%d unguarded read batches=%ld wrong=%ld\n", remaps, static_cast<long>(reader.reads), static_cast<long>(reader.wrong));
+    RemoveVectoredExceptionHandler(handler);
+    std::printf("remaps=%d unguarded read batches=%ld faults=%ld wrong=%ld\n", remaps,
+                static_cast<long>(reader.reads), static_cast<long>(g_faults), static_cast<long>(reader.wrong));
+    if (reader.wrong) {
+        std::printf("first wrong read: offset 0x%lx value 0x%08lx (marker 0x%08lx)\n",
+                    static_cast<unsigned long>(g_first_wrong), static_cast<unsigned long>(g_first_wrong_value),
+                    static_cast<unsigned long>(kMarker));
+    }
     CHECK(remaps > 10 && reader.reads > 10);
-    // Not checked: in about one run in eight, one read in roughly 10^8 lands when the page is
-    // readable but holds other data, with no fault to retry. Only views that never take
-    // untouched pages out fix that (one view per page); tracked separately.
-    if (reader.wrong) std::printf("note: %ld read(s) saw other data during a remap\n", static_cast<long>(reader.wrong));
+    CHECK(g_faults == 0);
+    CHECK(reader.wrong == 0);
     std::puts("PASS: test_veh_remap_window");
     return 0;
 }

@@ -1,0 +1,319 @@
+/*
+ * Xbox DirectStorage requests whose destination is title memory that xmem has mapped but no one
+ * has touched yet (#754).
+ *
+ * Contract: XMemMapPhysicalPages maps pages into an XMEM_MAPPABLE reservation (authorized GDK
+ * documentation); a DSTORAGE_REQUEST writes DestinationSize bytes at its destination address
+ * (authorized GDK header and documentation; the 56-byte layout test_xcrdapi_xbox uses). BetterXen
+ * maps a page on its first touch (shims/xmem/physical_pages.cpp): an instruction that touches it
+ * faults into xmem's handler, but a system call writing into it (ReadFile) fails instead. Every
+ * request below must still write all its bytes into pages that were mapped and never touched:
+ *   1. a file request, uncompressed: XCRDAPI reads it with ReadFile into the destination;
+ *   2. a file request, zlib: XCRDAPI inflates it with its own code into the destination;
+ *   3. a memory request: XCRDAPI copies it with its own code.
+ * Each destination is checked to be untouched (MEM_RESERVE) before the request. The expected bytes
+ * come from a formula; the zlib stream was produced from it by CPython's zlib module (level 9).
+ */
+#include <windows.h>
+
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "dstorage.h"
+
+extern "C" {
+__declspec(dllimport) HRESULT WINAPI DStorageGetFactory(REFIID riid, void** ppv);
+PVOID WINAPI XMemVirtualAlloc(PVOID, SIZE_T, DWORD, uint64_t, DWORD);
+BOOL WINAPI XMemAllocatePhysicalPages(uint64_t, PULONG_PTR, PULONG_PTR);
+BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR, PULONG_PTR);
+PVOID WINAPI XMemMapPhysicalPages(PVOID, ULONG_PTR, PULONG_PTR);
+}
+
+struct XboxQueueDesc {
+    UINT64 source_type;
+    UINT16 capacity;
+    INT8 priority;
+    UINT8 reserved_pad[5];
+    PCSTR name;
+    UINT64 flags;
+};
+
+struct XboxRequest {
+    UINT64 options;
+    void* destination;
+    UINT16 destination_page_offset;
+    UINT16 reserved12;
+    UINT32 reserved14;
+    UINT32 destination_size;
+    UINT32 reserved1c;
+    void* source_ptr;
+    UINT64 file_offset;
+    UINT32 source_size;
+    UINT32 reserved34;
+};
+static_assert(sizeof(XboxRequest) == 56, "DSTORAGE_REQUEST is 56 bytes");
+
+struct IXboxDStorageFile : IUnknown {
+    virtual void STDMETHODCALLTYPE Close() = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetFileInformation(BY_HANDLE_FILE_INFORMATION* info) = 0;
+};
+
+struct IXboxDStorageStatusArray : IUnknown {
+    virtual bool STDMETHODCALLTYPE IsComplete(UINT32 index) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetHResult(UINT32 index) = 0;
+};
+
+struct IXboxDStorageQueue : IUnknown {
+    virtual void STDMETHODCALLTYPE EnqueueRequest(const XboxRequest* request) = 0;
+    virtual void STDMETHODCALLTYPE EnqueueStatus(IXboxDStorageStatusArray* status_array, UINT32 index) = 0;
+    virtual void STDMETHODCALLTYPE EnqueueSignal(void* fence, UINT64 value) = 0;
+    virtual void STDMETHODCALLTYPE Submit() = 0;
+    virtual void STDMETHODCALLTYPE CancelRequestsWithTag(UINT64 mask, UINT64 value) = 0;
+    virtual void STDMETHODCALLTYPE Close() = 0;
+};
+
+struct IXboxDStorageFactory : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE CreateQueue(const void* desc, REFIID riid, void** ppv) = 0;
+    virtual HRESULT STDMETHODCALLTYPE OpenFile(const WCHAR* path, REFIID riid, void** ppv) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateStatusArray(UINT32 capacity, PCSTR name, REFIID riid, void** ppv) = 0;
+    virtual void STDMETHODCALLTYPE SetDebugFlags(UINT32 flags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StubSlot7() = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetStagingBufferSize(UINT32 size) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StubSlot9() = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateQueueX(const XboxQueueDesc* desc, REFIID riid, void** ppv) = 0;
+};
+
+namespace {
+
+constexpr IID kXboxFactoryIid{0x62959d11, 0xd45f, 0x4884, {0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae}};
+constexpr IID kXboxFileIid{0x43704f9f, 0x27c6, 0x4a9f, {0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4}};
+constexpr IID kXboxStatusArrayIid{0xcd66d752, 0x2786, 0x44f7, {0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b}};
+constexpr IID kXboxQueueIid{0x3c02cb0c, 0xc050, 0x4195, {0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5}};
+
+constexpr UINT64 kZlibDecompress = 1ull << 0;
+constexpr UINT64 kSourceTypeMemory = 1ull << 22;
+
+constexpr SIZE_T kPage = 64 * 1024;
+constexpr DWORD kMem64KPages = 0x20400000;
+constexpr uint64_t kXMemCpu = 0x1;
+constexpr uint64_t kXMemMappable = 0x20;
+
+int g_failed = 0;
+int g_checks = 0;
+
+void check(bool cond, const char* fmt, ...) {
+    ++g_checks;
+    if (cond) return;
+    ++g_failed;
+    va_list args;
+    va_start(args, fmt);
+    std::fprintf(stderr, "FAIL: test_xcrdapi_lazy_destination: ");
+    std::vfprintf(stderr, fmt, args);
+    std::fprintf(stderr, "\n");
+    va_end(args);
+}
+
+DWORD state_of(const void* address) {
+    MEMORY_BASIC_INFORMATION region{};
+    return VirtualQuery(address, &region, sizeof(region)) ? region.State : 0;
+}
+
+/* "lz %04d;" for i % 197, i = 0..7999 (64000 bytes), zlib level 9 (CPython). */
+constexpr size_t kPlainSize = 64000;
+const uint8_t kZlibStream[] = {
+    0x78, 0xda, 0xed, 0xd5, 0xb9, 0x11, 0x1c, 0x07, 0x10, 0x04, 0x41, 0x57, 0x68, 0x02, 0xfa, 0xf6,
+    0xb9, 0xdd, 0xa0, 0x4b, 0xb0, 0x80, 0xd6, 0x13, 0x41, 0x14, 0xad, 0x40, 0x8e, 0x32, 0x5a, 0x6b,
+    0x15, 0xf9, 0xf3, 0x9f, 0xbf, 0x7e, 0xfc, 0xba, 0xbf, 0x7f, 0xfe, 0xf7, 0xd7, 0xff, 0xf4, 0x8f,
+    0xfe, 0xd9, 0xbf, 0xfa, 0x77, 0xff, 0xdb, 0x7f, 0xfa, 0xef, 0xef, 0xbf, 0xf6, 0xd6, 0xde, 0xda,
+    0x5b, 0x7b, 0x6b, 0x6f, 0xed, 0xad, 0xbd, 0xb5, 0xb7, 0xf6, 0xd6, 0xde, 0xa7, 0xbd, 0x4f, 0x7b,
+    0x9f, 0xf6, 0x3e, 0xed, 0x7d, 0xda, 0xfb, 0xb4, 0xf7, 0x69, 0xef, 0xd3, 0xde, 0xa7, 0xbd, 0x4f,
+    0x7b, 0x47, 0x7b, 0x47, 0x7b, 0x47, 0x7b, 0x47, 0x7b, 0x47, 0x7b, 0x47, 0x7b, 0x47, 0x7b, 0x47,
+    0x7b, 0x47, 0x7b, 0x47, 0x7b, 0x67, 0x7b, 0x67, 0x7b, 0x67, 0x7b, 0x67, 0x7b, 0x67, 0x7b, 0x67,
+    0x7b, 0x67, 0x7b, 0x67, 0x7b, 0x67, 0x7b, 0x67, 0x7b, 0x57, 0x7b, 0x57, 0x7b, 0x57, 0x7b, 0x57,
+    0x7b, 0x57, 0x7b, 0x57, 0x7b, 0x57, 0x7b, 0x57, 0x7b, 0x57, 0x7b, 0x57, 0x7b, 0x77, 0x7b, 0x77,
+    0x7b, 0x77, 0x7b, 0x77, 0x7b, 0x77, 0x7b, 0x77, 0x7b, 0x77, 0x7b, 0x77, 0x7b, 0x77, 0x7b, 0x77,
+    0x7b, 0xdf, 0xf6, 0xbe, 0xed, 0x7d, 0xdb, 0xfb, 0xb6, 0xf7, 0x6d, 0xef, 0xdb, 0xde, 0xb7, 0xbd,
+    0x6f, 0x7b, 0xdf, 0xf6, 0xbe, 0xed, 0x3d, 0xed, 0x3d, 0xed, 0x3d, 0xed, 0x3d, 0xed, 0x3d, 0xed,
+    0x3d, 0xed, 0x3d, 0xed, 0x3d, 0xed, 0x3d, 0xed, 0x3d, 0xed, 0xbd, 0xed, 0xbd, 0xed, 0xbd, 0xed,
+    0xbd, 0xed, 0xbd, 0xed, 0xbd, 0xed, 0xbd, 0xed, 0xbd, 0xed, 0xbd, 0xed, 0xbd, 0xbf, 0xf7, 0x56,
+    0x1f, 0xab, 0x8f, 0xd5, 0xc7, 0xea, 0x63, 0xf5, 0xb1, 0xfa, 0x58, 0x7d, 0xac, 0x3e, 0x56, 0x1f,
+    0xab, 0x8f, 0xd5, 0xc7, 0xea, 0x63, 0xf5, 0xb1, 0xfa, 0x58, 0x7d, 0xac, 0x3e, 0x56, 0x1f, 0xab,
+    0x8f, 0xd5, 0xc7, 0xea, 0x63, 0xf5, 0xb1, 0xfa, 0x58, 0x7d, 0xac, 0x3e, 0x56, 0x1f, 0xab, 0x8f,
+    0xd5, 0xc7, 0xea, 0x63, 0xf5, 0xb1, 0xfa, 0x58, 0x7d, 0xac, 0x3e, 0x56, 0x1f, 0xab, 0x8f, 0xd5,
+    0xc7, 0xea, 0x63, 0xf5, 0xb1, 0xfa, 0x58, 0x7d, 0xac, 0x3e, 0x56, 0x1f, 0xab, 0x8f, 0xd5, 0xc7,
+    0xea, 0x63, 0xf5, 0xb1, 0xfa, 0x58, 0x7d, 0xac, 0x3e, 0x56, 0x1f, 0xab, 0x8f, 0xd5, 0xc7, 0xea,
+    0x63, 0xf5, 0xb1, 0xfa, 0x58, 0x7d, 0xac, 0x3e, 0x56, 0x1f, 0xab, 0x8f, 0xd5, 0xc7, 0xea, 0x63,
+    0xf5, 0xb1, 0xfa, 0x58, 0x7d, 0xac, 0x3e, 0x56, 0x1f, 0xab, 0x8f, 0xd5, 0xc7, 0xea, 0x63, 0xf5,
+    0xb1, 0xfa, 0x58, 0x7d, 0xac, 0x3e, 0x56, 0x1f, 0xab, 0x8f, 0xd5, 0xc7, 0xea, 0x63, 0xf5, 0xb1,
+    0xfa, 0x58, 0x7d, 0xac, 0x3e, 0x56, 0x1f, 0xab, 0x8f, 0xd5, 0xc7, 0xea, 0x63, 0xf5, 0xb1, 0xfa,
+    0x58, 0x7d, 0xac, 0x3e, 0x56, 0x1f, 0xab, 0x8f, 0xd5, 0xc7, 0xea, 0x63, 0xf5, 0xb1, 0xfa, 0x58,
+    0x7d, 0xac, 0x3e, 0xf6, 0x7f, 0x1f, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82,
+    0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27,
+    0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70,
+    0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04,
+    0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e,
+    0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0,
+    0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09,
+    0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c,
+    0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1,
+    0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13,
+    0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38,
+    0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82,
+    0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27,
+    0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70,
+    0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04,
+    0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e,
+    0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0,
+    0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09,
+    0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c,
+    0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1,
+    0x09, 0x4e, 0x70, 0x82, 0x13, 0x9c, 0xe0, 0x04, 0x27, 0x38, 0xc1, 0x09, 0x4e, 0x70, 0x82, 0x13,
+    0x9c, 0xf8, 0xe3, 0x9c, 0xf8, 0x17, 0x45, 0x32, 0xc7, 0x5e,
+};
+
+char g_plain[kPlainSize + 1];
+
+void build_plain() {
+    for (int i = 0, at = 0; i < 8000; ++i) at += std::snprintf(g_plain + at, sizeof(g_plain) - at, "lz %04d;", i % 197);
+}
+
+// The raw file: a 100-byte prefix, three pages of a byte formula, then the zlib stream.
+constexpr DWORD kPrefix = 100;
+constexpr DWORD kRawSize = 3 * kPage;
+BYTE raw_byte(size_t i) { return static_cast<BYTE>((i * 7 + i / 251) & 0xff); }
+
+bool wait_complete(IXboxDStorageStatusArray* status, UINT32 index) {
+    for (int i = 0; i < 500; ++i) {
+        if (status->IsComplete(index)) return true;
+        Sleep(10);
+    }
+    return false;
+}
+
+size_t first_difference(const BYTE* got, const BYTE* want, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        if (got[i] != want[i]) return i;
+    }
+    return SIZE_MAX;
+}
+
+}  // namespace
+
+int main() {
+    SetErrorMode(SEM_NOGPFAULTERRORBOX);
+    build_plain();
+    static BYTE raw[kRawSize];
+    for (size_t i = 0; i < kRawSize; ++i) raw[i] = raw_byte(i);
+
+    WCHAR temp_dir[MAX_PATH] = {};
+    WCHAR path[MAX_PATH] = {};
+    check(GetTempPathW(MAX_PATH, temp_dir) > 0 && GetTempFileNameW(temp_dir, L"bxl", 0, path) != 0,
+          "a temporary file name must be available");
+    HANDLE out = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(out != INVALID_HANDLE_VALUE, "the temporary file must open");
+    if (g_failed) return 1;
+    BYTE prefix[kPrefix];
+    std::memset(prefix, 0x5a, sizeof(prefix));
+    DWORD written = 0;
+    check(WriteFile(out, prefix, kPrefix, &written, nullptr) && WriteFile(out, raw, kRawSize, &written, nullptr) &&
+              WriteFile(out, kZlibStream, sizeof(kZlibStream), &written, nullptr) && written == sizeof(kZlibStream),
+          "the file must be written");
+    CloseHandle(out);
+
+    ULONG_PTR count = 6;
+    ULONG_PTR pages[6]{};
+    check(XMemAllocatePhysicalPages(0, &count, pages) && count == 6, "XMemAllocatePhysicalPages(6) must succeed");
+    auto* view = static_cast<BYTE*>(
+        XMemVirtualAlloc(nullptr, 6 * kPage, MEM_RESERVE | kMem64KPages, kXMemMappable | kXMemCpu, PAGE_READWRITE));
+    check(view && XMemMapPhysicalPages(view, 6, pages) == view, "six pages must map");
+    if (g_failed) return 1;
+    for (int s = 0; s < 6; ++s) {
+        check(state_of(view + s * kPage) == MEM_RESERVE, "slot %d must be untouched before the requests", s);
+    }
+
+    IXboxDStorageFactory* factory = nullptr;
+    HRESULT hr = DStorageGetFactory(kXboxFactoryIid, reinterpret_cast<void**>(&factory));
+    check(hr == S_OK && factory, "DStorageGetFactory(Xbox) must succeed (hr=0x%08lx)", static_cast<unsigned long>(hr));
+    if (g_failed) return 1;
+    IXboxDStorageStatusArray* status = nullptr;
+    hr = factory->CreateStatusArray(4, "lazy", kXboxStatusArrayIid, reinterpret_cast<void**>(&status));
+    IXboxDStorageFile* file = nullptr;
+    HRESULT file_hr = factory->OpenFile(path, kXboxFileIid, reinterpret_cast<void**>(&file));
+    XboxQueueDesc file_desc{0, 16, 0, {}, "lazy_file_queue", 0};
+    XboxQueueDesc mem_desc{1, 16, 0, {}, "lazy_memory_queue", 0};
+    IXboxDStorageQueue* file_q = nullptr;
+    IXboxDStorageQueue* mem_q = nullptr;
+    HRESULT q_hr = factory->CreateQueueX(&file_desc, kXboxQueueIid, reinterpret_cast<void**>(&file_q));
+    HRESULT m_hr = factory->CreateQueueX(&mem_desc, kXboxQueueIid, reinterpret_cast<void**>(&mem_q));
+    check(hr == S_OK && status && file_hr == S_OK && file && q_hr == S_OK && file_q && m_hr == S_OK && mem_q,
+          "the status array, file and queues must be created (0x%08lx 0x%08lx 0x%08lx 0x%08lx)",
+          static_cast<unsigned long>(hr), static_cast<unsigned long>(file_hr), static_cast<unsigned long>(q_hr),
+          static_cast<unsigned long>(m_hr));
+    if (g_failed) return 1;
+
+    /* 1. Uncompressed file request: two pages and a bit, starting 0x3000 into slot 0. */
+    const DWORD file_size = 2 * kPage + 0x2000;
+    XboxRequest r{};
+    r.destination = view + 0x3000;
+    r.destination_size = file_size;
+    r.source_ptr = file;
+    r.file_offset = kPrefix;
+    r.source_size = file_size;
+    file_q->EnqueueRequest(&r);
+    file_q->EnqueueStatus(status, 0);
+    file_q->Submit();
+    check(wait_complete(status, 0) && status->GetHResult(0) == S_OK,
+          "the uncompressed file request into untouched pages must succeed (hr=0x%08lx)",
+          static_cast<unsigned long>(status->GetHResult(0)));
+    size_t bad = first_difference(view + 0x3000, raw, file_size);
+    check(bad == SIZE_MAX, "uncompressed file request: bytes differ first at offset 0x%zx", bad);
+
+    /* 2. zlib file request into slot 3, 0x100 in. */
+    XboxRequest z{};
+    z.options = kZlibDecompress;
+    z.destination = view + 3 * kPage + 0x100;
+    z.destination_size = kPlainSize;
+    z.source_ptr = file;
+    z.file_offset = kPrefix + kRawSize;
+    z.source_size = sizeof(kZlibStream);
+    file_q->EnqueueRequest(&z);
+    file_q->EnqueueStatus(status, 1);
+    file_q->Submit();
+    check(wait_complete(status, 1) && status->GetHResult(1) == S_OK,
+          "the zlib file request into an untouched page must succeed (hr=0x%08lx)",
+          static_cast<unsigned long>(status->GetHResult(1)));
+    bad = first_difference(view + 3 * kPage + 0x100, reinterpret_cast<const BYTE*>(g_plain), kPlainSize);
+    check(bad == SIZE_MAX, "zlib file request: bytes differ first at offset 0x%zx", bad);
+
+    /* 3. Memory request: a page and a half from the raw bytes into slots 4 and 5. */
+    const DWORD mem_size = kPage + kPage / 2;
+    XboxRequest m{};
+    m.options = kSourceTypeMemory;
+    m.destination = view + 4 * kPage + 0x800;
+    m.destination_size = mem_size;
+    m.source_ptr = raw;
+    m.source_size = mem_size;
+    mem_q->EnqueueRequest(&m);
+    mem_q->EnqueueStatus(status, 2);
+    mem_q->Submit();
+    check(wait_complete(status, 2) && status->GetHResult(2) == S_OK,
+          "the memory request into untouched pages must succeed (hr=0x%08lx)",
+          static_cast<unsigned long>(status->GetHResult(2)));
+    bad = first_difference(view + 4 * kPage + 0x800, raw, mem_size);
+    check(bad == SIZE_MAX, "memory request: bytes differ first at offset 0x%zx", bad);
+
+    mem_q->Close();
+    file_q->Close();
+    file->Close();
+    check(XMemMapPhysicalPages(view, 6, nullptr) == view, "the pages must unmap");
+    check(XMemFreePhysicalPages(6, pages), "the pages must be freed");
+    DeleteFileW(path);
+    if (g_failed) {
+        std::fprintf(stderr, "FAIL: test_xcrdapi_lazy_destination (%d of %d checks failed)\n", g_failed, g_checks);
+        return 1;
+    }
+    std::printf("PASS: test_xcrdapi_lazy_destination (%d checks)\n", g_checks);
+    return 0;
+}

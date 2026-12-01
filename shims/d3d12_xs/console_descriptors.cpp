@@ -33,6 +33,7 @@
 #include "xbox_facade.h"
 
 #include "bx_log.h"
+#include "title_memory.h"
 
 #include <array>
 #include <atomic>
@@ -103,10 +104,7 @@ void write_marker(uint64_t title_handle, uint32_t id) {
 }
 
 bool readable(uint64_t address, uint64_t size) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (!address || !VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info))) return false;
-    if (info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
-    return address + size <= reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
+    return bx_title_memory_present(address, size);
 }
 
 /* The constant data at `title_va`, copied to an upload ring at a 256-byte-aligned offset. The

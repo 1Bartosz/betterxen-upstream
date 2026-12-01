@@ -629,8 +629,12 @@ HRESULT WINAPI store_dur_lic_result(void*, void* async, void** out) {
     return XStoreAcquireLicenseForDurablesResult(async, out);
 }
 
-const std::array<const void*, 40> kStoreVtbl = [] {
-    auto v = make_default_vtbl<40>();
+// The console runtime library calls IXStore at slots up to 69 (call-site observation of a
+// project-authorized target build), and IXStoreDurables under the same CLSID at 71 and 72. A
+// 40-entry table let those calls read past its end and jump to whatever followed it (#774).
+// 80 entries, like the durables table; every slot without an implementation is a logged stub.
+const std::array<const void*, 80> kStoreVtbl = [] {
+    auto v = make_default_vtbl<80>();
     v[3] = reinterpret_cast<const void*>(&store_create_ctx);
     v[4] = reinterpret_cast<const void*>(&store_close_ctx);
     v[5] = reinterpret_cast<const void*>(&store_assoc_async);

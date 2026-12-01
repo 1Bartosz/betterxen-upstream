@@ -26,27 +26,34 @@
  *      that order by hand. So this checks that the shim untiles through XG's CopyFromSubresource,
  *      not what the console's tiling is.
  * The linear texture's view is made with CreateShaderResourceView, the tiled one's with
- * CreatePlacedShaderResourceViewX (the PC description followed by the 8-byte resource location),
- * the two ways a title makes a view of a placed texture.
+ * CreatePlacedShaderResourceViewX (the PC description followed by the 8-byte resource location).
+ * A third copy, linear like the first, has no resource object at all: its view is made with
+ * CreatePlacedRawShaderResourceViewX from a resource description, the same view description and
+ * the location. "Raw" there means a view of placed memory without a resource, not a byte-address
+ * buffer: the target build makes the views of its menu textures this way, once per frame. These
+ * are the three ways a title makes a view of a placed texture.
  * Each is drawn into its own target and read back; the expected image is the texel formula above,
  * independent of the shim. Without the copy the texture is empty and the draw is black. A placed
  * texture has one storage (#782): in round 2, a copy command out of each placed texture itself reads
  * the same texels the draw did.
  *
- * Three rounds of the two draws:
+ * Four rounds of the three draws:
  *   1. the linear texture's memory (one page) is PAGE_NOACCESS: its copy fails (logged), the
- *      tiled texture is drawn;
- *   2. at once, with the memory readable again: the failed copy is retried at this draw, not
- *      after the 250 ms check interval, and both textures are drawn;
+ *      tiled texture and the one of the raw view are drawn;
+ *   2. at once, with the memory readable again: the failed copy is retried at this draw, and all
+ *      three textures are drawn;
  *   3. after the title rewrites the linear texture (a second texel formula) and 700 ms: the
- *      changed texture is copied again and drawn with its new texels; the unchanged tiled texture
- *      is not copied again (the stand-in XG counts one untiling in all three rounds).
+ *      changed texture is copied again and drawn with its new texels; the unchanged ones are not
+ *      copied again (the stand-in XG counts one untiling in all rounds);
+ *   4. at once, the title rewrites the linear texture back, as a video rewrites its frames: the
+ *      very next draw shows those texels. A texture found changed is checked again at its next
+ *      draw, not after a fixed interval.
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
  * 14 CreateDescriptorHeap, 16 CreateRootSignature, 17 CreateConstantBufferView,
  * 18 CreateShaderResourceView, 20 CreateRenderTargetView, 27 CreateCommittedResource,
- * 36 CreateFence, 44 CreatePlacedResourceX, 46 CreatePlacedShaderResourceViewX, 48 CreateCommandQueueX, 73 CreateCommandListX,
- * 86 CreatePipelineState; resource 8 Map, 11 GetGPUVirtualAddress; descriptor heap 9
+ * 36 CreateFence, 44 CreatePlacedResourceX, 46 CreatePlacedShaderResourceViewX, 48 CreateCommandQueueX,
+ * 70 CreatePlacedRawShaderResourceViewX, 73 CreateCommandListX, 86 CreatePipelineState; resource 8 Map, 11 GetGPUVirtualAddress; descriptor heap 9
  * GetCPUDescriptorHandleForHeapStart; command allocator 8 Reset; resource 9 Unmap; command list 9 Close, 10 Reset, 12 DrawInstanced,
  * 16 CopyTextureRegion, 20 IASetPrimitiveTopology, 21 RSSetViewports, 22 RSSetScissorRects,
  * 25 SetPipelineState, 26 ResourceBarrier, 32 SetDescriptorHeaps, 34 SetGraphicsRootSignature,
@@ -72,7 +79,7 @@ constexpr int kRelease = 2;
 constexpr int kDevCreateCommandAllocator = 9, kDevCreateDescriptorHeap = 14, kDevCreateRootSignature = 16;
 constexpr int kDevCreateConstantBufferView = 17, kDevCreateShaderResourceView = 18, kDevCreateRenderTargetView = 20;
 constexpr int kDevCreateCommittedResource = 27, kDevCreateFence = 36, kDevCreatePlacedResourceX = 44;
-constexpr int kDevCreatePlacedShaderResourceViewX = 46;
+constexpr int kDevCreatePlacedShaderResourceViewX = 46, kDevCreatePlacedRawShaderResourceViewX = 70;
 constexpr int kDevCreateCommandQueueX = 48, kDevCreateCommandListX = 73, kDevCreatePipelineState = 86;
 constexpr int kResMap = 8, kResUnmap = 9, kResGetGpuVirtualAddress = 11, kHeapGetCpuStart = 9;
 constexpr int kAllocatorReset = 8, kListReset = 10;
@@ -83,6 +90,7 @@ constexpr int kListSetGraphicsRootSignature = 34, kListSetGraphicsRootDescriptor
 constexpr int kListIASetVertexBuffers = 48, kListOMSetRenderTargets = 50, kListClearRenderTargetView = 52;
 constexpr int kQueueExecuteCommandLists = 10, kQueueSignal = 16, kFenceSetEventOnCompletion = 9;
 
+constexpr int kViews = 3;                  // linear, tiled, linear through a raw view
 constexpr UINT kSize = 16;                 // texture and render target, in texels
 constexpr UINT kReadPitch = 256;           // readback rows (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
 constexpr UINT kLinearPitch = 256;         // linear console layout: rows 256-byte aligned
@@ -143,6 +151,7 @@ using CreateRootFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const void*, SIZE_
 using CreateRtvFn = void(STDMETHODCALLTYPE*)(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreateSrvFn = void(STDMETHODCALLTYPE*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreatePlacedSrvXFn = void(STDMETHODCALLTYPE*)(void*, void*, const void*, D3D12_CPU_DESCRIPTOR_HANDLE);
+using CreatePlacedRawSrvXFn = void(STDMETHODCALLTYPE*)(void*, const D3D12_RESOURCE_DESC*, const void*, D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreateCbvFn = void(STDMETHODCALLTYPE*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreateStreamFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
 using MapFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RANGE*, void**);
@@ -418,16 +427,18 @@ int main() {
     }
     CHECK(hr == S_OK && pipeline, "CreatePipelineState(textured console pair) hr=0x%08lx", static_cast<unsigned long>(hr));
 
-    // The two textures in title memory: written first, placed after, as a loaded asset would be.
+    // The three textures in title memory: written first, placed after, as a loaded asset would be.
     void* memory = VirtualAlloc(nullptr, 64 * 1024, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(memory != nullptr, "VirtualAlloc for the title memory");
     if (!memory) return 1;
     auto* linear_bytes = static_cast<uint8_t*>(memory);                 // 16 rows at 256 bytes: 4 KB
     auto* tiled_bytes = static_cast<uint8_t*>(memory) + 0x2000;         // 16 x 16 x 4 = 1 KB
+    auto* raw_bytes = static_cast<uint8_t*>(memory) + 0x4000;           // linear, like the first: 4 KB
     for (UINT y = 0; y < kSize; ++y) {
         for (UINT x = 0; x < kSize; ++x) {
             texel(x, y, linear_bytes + static_cast<size_t>(y) * kLinearPitch + static_cast<size_t>(x) * 4);
             texel(x, y, tiled_bytes + (static_cast<size_t>(kSize - 1 - y) * kSize + x) * 4);   // the stand-in's layout
+            texel(x, y, raw_bytes + static_cast<size_t>(y) * kLinearPitch + static_cast<size_t>(x) * 4);
         }
     }
     D3D12_RESOURCE_DESC tex_desc{};
@@ -448,6 +459,8 @@ int main() {
     hr = placed(dev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(tiled_bytes), &tex_desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 nullptr, __uuidof(ID3D12Resource), &textures[1]);
     CHECK(hr == S_OK && textures[1], "CreatePlacedResourceX(tiled texture) hr=0x%08lx", static_cast<unsigned long>(hr));
+    D3D12_RESOURCE_DESC raw_desc = tex_desc;   // the third texture is only described, never created
+    raw_desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(kLayoutLinear);
 
     // Render targets, readbacks, vertices and constants.
     D3D12_HEAP_PROPERTIES default_heap{}, upload_heap{}, readback_heap{};
@@ -465,10 +478,10 @@ int main() {
     buffer_desc.SampleDesc.Count = 1;
     buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     auto committed = slot<CreateCommittedFn>(dev, kDevCreateCommittedResource);
-    void* targets[2] = {};
-    void* readbacks[2] = {};
-    void* texture_readbacks[2] = {};   // copies out of the placed textures themselves (round 2)
-    for (int i = 0; i < 2; ++i) {
+    void* targets[kViews] = {};
+    void* readbacks[kViews] = {};
+    void* texture_readbacks[kViews] = {};   // copies out of the placed textures themselves (round 2)
+    for (int i = 0; i < kViews; ++i) {
         hr = committed(dev, &default_heap, D3D12_HEAP_FLAG_NONE, &target_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
                        __uuidof(ID3D12Resource), &targets[i]);
         CHECK(hr == S_OK && targets[i], "render target %d hr=0x%08lx", i, static_cast<unsigned long>(hr));
@@ -487,7 +500,7 @@ int main() {
     CHECK(hr == S_OK && upload, "upload buffer hr=0x%08lx", static_cast<unsigned long>(hr));
     D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc{};
     rtv_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    rtv_heap_desc.NumDescriptors = 2;
+    rtv_heap_desc.NumDescriptors = kViews;
     void* rtv_heap = nullptr;
     hr = slot<CreateHeapFn>(dev, kDevCreateDescriptorHeap)(dev, &rtv_heap_desc, __uuidof(ID3D12DescriptorHeap), &rtv_heap);
     CHECK(hr == S_OK && rtv_heap, "RTV heap hr=0x%08lx", static_cast<unsigned long>(hr));
@@ -498,16 +511,17 @@ int main() {
     void* view_heap = nullptr;
     hr = slot<CreateHeapFn>(dev, kDevCreateDescriptorHeap)(dev, &view_heap_desc, __uuidof(ID3D12DescriptorHeap), &view_heap);
     CHECK(hr == S_OK && view_heap, "CBV/SRV heap hr=0x%08lx", static_cast<unsigned long>(hr));
-    if (!queue || !allocator || !list || !fence || !root || !pipeline || !textures[0] || !textures[1] || !targets[0] ||
-        !targets[1] || !readbacks[0] || !readbacks[1] || !upload || !rtv_heap || !view_heap) {
+    bool made = queue && allocator && list && fence && root && pipeline && textures[0] && textures[1] && upload && rtv_heap && view_heap;
+    for (int i = 0; i < kViews; ++i) made = made && targets[i] && readbacks[i];
+    if (!made) {
         std::fprintf(stderr, "FAIL: test_d3d12_console_texture_contents: setup\n");
         return 1;
     }
     // Console descriptor handles are addresses; an RTV descriptor is 112 bytes there.
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[2];
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[kViews];
     rtvs[0] = slot<HeapStartFn>(rtv_heap, kHeapGetCpuStart)(rtv_heap);
-    rtvs[1].ptr = rtvs[0].ptr + 112;
-    for (int i = 0; i < 2; ++i) slot<CreateRtvFn>(dev, kDevCreateRenderTargetView)(dev, targets[i], nullptr, rtvs[i]);
+    for (int i = 1; i < kViews; ++i) rtvs[i].ptr = rtvs[0].ptr + static_cast<SIZE_T>(i) * 112;
+    for (int i = 0; i < kViews; ++i) slot<CreateRtvFn>(dev, kDevCreateRenderTargetView)(dev, targets[i], nullptr, rtvs[i]);
 
     // A full-target quad (x, y, u, v) at offset 0, the constants (1, 1, 0, 0) at offset 4096.
     const float quad[] = {-1, 1, 0, 0, 1, 1, 1, 0, -1, -1, 0, 1, -1, -1, 0, 1, 1, 1, 1, 0, 1, -1, 1, 1};
@@ -530,18 +544,20 @@ int main() {
     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Texture2D.MipLevels = 1;
-    D3D12_GPU_DESCRIPTOR_HANDLE tables[2];
-    for (int i = 0; i < 2; ++i) {
+    D3D12_GPU_DESCRIPTOR_HANDLE tables[kViews];
+    for (int i = 0; i < kViews; ++i) {
         const SIZE_T base = view_start.ptr + static_cast<SIZE_T>(2 * i) * 32;
         slot<CreateCbvFn>(dev, kDevCreateConstantBufferView)(dev, &cbv, {base});
+        struct alignas(8) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC pc;
+            uint64_t location;
+        } xbox_srv{srv, reinterpret_cast<uint64_t>(i == 1 ? tiled_bytes : raw_bytes)};
         if (i == 0) {
             slot<CreateSrvFn>(dev, kDevCreateShaderResourceView)(dev, textures[i], &srv, {base + 32});
-        } else {
-            struct alignas(8) {
-                D3D12_SHADER_RESOURCE_VIEW_DESC pc;
-                uint64_t location;
-            } xbox_srv{srv, reinterpret_cast<uint64_t>(tiled_bytes)};
+        } else if (i == 1) {
             slot<CreatePlacedSrvXFn>(dev, kDevCreatePlacedShaderResourceViewX)(dev, textures[i], &xbox_srv, {base + 32});
+        } else {
+            slot<CreatePlacedRawSrvXFn>(dev, kDevCreatePlacedRawShaderResourceViewX)(dev, &raw_desc, &xbox_srv, {base + 32});
         }
         tables[i].ptr = base;
     }
@@ -549,7 +565,7 @@ int main() {
     const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(kSize), static_cast<float>(kSize), 0, 1};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(kSize), static_cast<LONG>(kSize)};
     const FLOAT grey[4] = {0.5f, 0.5f, 0.5f, 0.5f};
-    // One round: both textures drawn into their targets, then read back.
+    // One round: the three textures drawn into their targets, then read back.
     auto run_round = [&](int round) -> bool {
         if (round > 1) {
             slot<ResetAllocatorFn>(allocator, kAllocatorReset)(allocator);
@@ -563,7 +579,7 @@ int main() {
         slot<SetVbFn>(list, kListIASetVertexBuffers)(list, 0, 1, &vbv);
         slot<TopologyFn>(list, kListIASetPrimitiveTopology)(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         slot<SetObjectFn>(list, kListSetPipelineState)(list, pipeline);
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < kViews; ++i) {
             if (round > 1) {   // back from the previous round's copy
                 D3D12_RESOURCE_BARRIER to_rt{};
                 to_rt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -578,7 +594,7 @@ int main() {
             slot<ClearFn>(list, kListClearRenderTargetView)(list, rtvs[i], grey, 0, nullptr);
             slot<DrawFn>(list, kListDrawInstanced)(list, 6, 1, 0, 0);
         }
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < kViews; ++i) {
             D3D12_RESOURCE_BARRIER to_copy{};
             to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             to_copy.Transition.pResource = static_cast<ID3D12Resource*>(targets[i]);
@@ -623,7 +639,8 @@ int main() {
     };
     // The image of texture i in its target after the last round: 0 when it matches `variant`.
     auto check = [&](int round, int i, int variant) {
-        static const char* names[2] = {"linear (0x100)", "tiled through XG (0x105)"};
+        static const char* names[kViews] = {"linear (0x100)", "tiled through XG (0x105)",
+                                            "linear (0x100) with a raw view (CreatePlacedRawShaderResourceViewX)"};
         void* result = nullptr;
         hr = slot<MapFn>(readbacks[i], kResMap)(readbacks[i], 0, nullptr, &result);
         CHECK(hr == S_OK && result, "round %d: readback %d Map hr=0x%08lx", round, i, static_cast<unsigned long>(hr));
@@ -635,17 +652,17 @@ int main() {
     };
 
     // Round 1: the linear texture's memory cannot be read yet (one 4 KiB page), so its copy fails;
-    // the tiled one is copied.
+    // the tiled one and the one of the raw view are copied.
     DWORD old_protect = 0;
     CHECK(VirtualProtect(linear_bytes, 4096, PAGE_NOACCESS, &old_protect), "VirtualProtect(PAGE_NOACCESS)");
     if (!run_round(1)) return 1;
     check(1, 1, 0);
+    check(1, 2, 0);
     // Round 2, at once (well within the 250 ms check interval): the memory is readable again and
     // the failed copy is retried at the next draw.
     CHECK(VirtualProtect(linear_bytes, 4096, PAGE_READWRITE, &old_protect), "VirtualProtect(PAGE_READWRITE)");
     if (!run_round(2)) return 1;
-    check(2, 0, 0);
-    check(2, 1, 0);
+    for (int i = 0; i < kViews; ++i) check(2, i, 0);
     for (int i = 0; i < 2; ++i) {
         static const char* names[2] = {"linear (0x100)", "tiled through XG (0x105)"};
         void* result = nullptr;
@@ -657,8 +674,8 @@ int main() {
               kSize * kSize);
         slot<UnmapFn>(texture_readbacks[i], kResUnmap)(texture_readbacks[i], 0, nullptr);
     }
-    // Round 3: the title rewrites the linear texture; the tiled one is unchanged. After the check
-    // interval a draw copies the changed texture again and not the other one.
+    // Round 3: the title rewrites the linear texture; the others are unchanged. After the check
+    // interval a draw copies the changed texture again and not the others.
     for (UINT y = 0; y < kSize; ++y) {
         for (UINT x = 0; x < kSize; ++x) texel(x, y, linear_bytes + static_cast<size_t>(y) * kLinearPitch + static_cast<size_t>(x) * 4, 1);
     }
@@ -666,6 +683,16 @@ int main() {
     if (!run_round(3)) return 1;
     check(3, 0, 1);
     check(3, 1, 0);
+    check(3, 2, 0);
+    // Round 4, at once: the title rewrites the linear texture back (as a video rewrites its frames);
+    // the next draw shows the new texels.
+    for (UINT y = 0; y < kSize; ++y) {
+        for (UINT x = 0; x < kSize; ++x) texel(x, y, linear_bytes + static_cast<size_t>(y) * kLinearPitch + static_cast<size_t>(x) * 4, 0);
+    }
+    if (!run_round(4)) return 1;
+    check(4, 0, 0);
+    check(4, 1, 0);
+    check(4, 2, 0);
     CHECK(fake_copies && fake_copies() == 1, "the tiled texture was untiled through XG's CopyFromSubresource once (%ld)",
           fake_copies ? fake_copies() : -1L);
 
@@ -675,10 +702,10 @@ int main() {
         CHECK(count_of(mine, "console_descriptor") == 0, "every table entry read was found through its marker");
         CHECK(count_of(mine, "hr=0x80070005") == 1, "the copy from unreadable memory fails once, logged (%zu)",
               count_of(mine, "hr=0x80070005"));
-        CHECK(count_of(mine, "subresource(s), hr=0x00000000") == 2,
-              "two first copies succeed: the tiled one, and the linear one on retry (%zu)",
+        CHECK(count_of(mine, "subresource(s), hr=0x00000000") == 3,
+              "three first copies succeed: the tiled one, the raw view's, and the linear one on retry (%zu)",
               count_of(mine, "subresource(s), hr=0x00000000"));
-        CHECK(count_of(mine, "copied again: its title memory changed") == 1, "only the changed texture is copied again (%zu)",
+        CHECK(count_of(mine, "copied again: its title memory changed") == 2, "only the changed texture is copied again, twice (%zu)",
               count_of(mine, "copied again: its title memory changed"));
         CHECK(count_of(mine, "CreatePlacedResourceX(texture contents)") == 0,
               "no texture-contents stub is logged with translation on (%zu)", count_of(mine, "CreatePlacedResourceX(texture contents)"));
@@ -686,8 +713,8 @@ int main() {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
 
-    for (void* object : {view_heap, rtv_heap, upload, texture_readbacks[1], texture_readbacks[0], readbacks[1], readbacks[0], targets[1],
-                         targets[0], textures[1], textures[0],
+    for (void* object : {view_heap, rtv_heap, upload, texture_readbacks[2], texture_readbacks[1], texture_readbacks[0], readbacks[2],
+                         readbacks[1], readbacks[0], targets[2], targets[1], targets[0], textures[1], textures[0],
                          pipeline, root, fence, list, allocator, queue, dev}) {
         slot<ReleaseFn>(object, kRelease)(object);
     }

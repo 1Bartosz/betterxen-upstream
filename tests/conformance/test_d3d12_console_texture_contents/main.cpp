@@ -35,14 +35,17 @@
  * Each is drawn into its own target and read back; the expected image is the texel formula above,
  * independent of the shim. Without the copy the texture is empty and the draw is black.
  *
- * Three rounds of the three draws:
+ * Four rounds of the three draws:
  *   1. the linear texture's memory (one page) is PAGE_NOACCESS: its copy fails (logged), the
  *      tiled texture and the one of the raw view are drawn;
- *   2. at once, with the memory readable again: the failed copy is retried at this draw, not
- *      after the 250 ms check interval, and all three textures are drawn;
+ *   2. at once, with the memory readable again: the failed copy is retried at this draw, and all
+ *      three textures are drawn;
  *   3. after the title rewrites the linear texture (a second texel formula) and 700 ms: the
  *      changed texture is copied again and drawn with its new texels; the unchanged ones are not
- *      copied again (the stand-in XG counts one untiling in all three rounds).
+ *      copied again (the stand-in XG counts one untiling in all rounds);
+ *   4. at once, the title rewrites the linear texture back, as a video rewrites its frames: the
+ *      very next draw shows those texels. A texture found changed is checked again at its next
+ *      draw, not after a fixed interval.
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
  * 14 CreateDescriptorHeap, 16 CreateRootSignature, 17 CreateConstantBufferView,
@@ -650,6 +653,15 @@ int main() {
     check(3, 0, 1);
     check(3, 1, 0);
     check(3, 2, 0);
+    // Round 4, at once: the title rewrites the linear texture back (as a video rewrites its frames);
+    // the next draw shows the new texels.
+    for (UINT y = 0; y < kSize; ++y) {
+        for (UINT x = 0; x < kSize; ++x) texel(x, y, linear_bytes + static_cast<size_t>(y) * kLinearPitch + static_cast<size_t>(x) * 4, 0);
+    }
+    if (!run_round(4)) return 1;
+    check(4, 0, 0);
+    check(4, 1, 0);
+    check(4, 2, 0);
     CHECK(fake_copies && fake_copies() == 1, "the tiled texture was untiled through XG's CopyFromSubresource once (%ld)",
           fake_copies ? fake_copies() : -1L);
 
@@ -662,7 +674,7 @@ int main() {
         CHECK(count_of(mine, "subresource(s), hr=0x00000000") == 3,
               "three first copies succeed: the tiled one, the raw view's, and the linear one on retry (%zu)",
               count_of(mine, "subresource(s), hr=0x00000000"));
-        CHECK(count_of(mine, "copied again: its title memory changed") == 1, "only the changed texture is copied again (%zu)",
+        CHECK(count_of(mine, "copied again: its title memory changed") == 2, "only the changed texture is copied again, twice (%zu)",
               count_of(mine, "copied again: its title memory changed"));
         CHECK(count_of(mine, "CreatePlacedResourceX(texture contents)") == 0,
               "no texture-contents stub is logged with translation on (%zu)", count_of(mine, "CreatePlacedResourceX(texture contents)"));

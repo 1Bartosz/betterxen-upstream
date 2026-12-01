@@ -8,7 +8,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
+
+/* HLSL to DXIL with the GDK's PC dxcompiler.dll (entry `main`, vs_6_0 or ps_6_0), through the same
+   disk cache as translated shaders. False with the reason in `why` when there is no compiler or it
+   refuses the source. */
+bool bx_console_compile_hlsl(const char* source, bool pixel, std::vector<uint8_t>& out, std::string& why);
 
 /* True when BX_CONSOLE_SHADERS=1 (opt-in while the draw path is being completed). */
 bool bx_console_shaders_enabled();
@@ -60,5 +66,7 @@ void bx_console_copy_title(uint64_t dest, uint64_t src, UINT count);
 void bx_console_note_table(ID3D12GraphicsCommandList* list, UINT param, uint64_t title_handle);
 void bx_console_record_draw(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline);
 void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list);
-/* Before the host executes `host_lists`: writes the views their translated draws read. */
-void bx_console_submit(ID3D12CommandList* const* host_lists, UINT count);
+/* Before `queue` executes `host_lists`: writes the views their translated draws read. Texture
+   contents copied for those views are uploaded by a list of the shim's own, executed on `queue`
+   first. */
+void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host_lists, UINT count);

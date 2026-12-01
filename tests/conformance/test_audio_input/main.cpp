@@ -278,24 +278,34 @@ int main() {
     CHECK(XApuDisconnect(apu) == S_OK && XApuDisconnect(peer) == S_OK);
     CHECK(XApuEnqueueCommand(apu, &result, sizeof(result)) == E_HANDLE);
 
-    // XDSP is not modelled: connecting is refused with E_NOTIMPL and the client handle is NULL,
-    // whatever the arguments. The call uses the documented argument list with a non-zero buffer
-    // length, which the earlier shape took for its out pointer (and wrote NULL to address 0x40).
+    // XDSP is not modelled. Connecting succeeds with a placeholder client handle (a title asserts
+    // when it fails), and activating a stream on it is refused with E_NOTIMPL. The call uses the
+    // documented argument list with a non-zero buffer length, which the earlier shape took for its
+    // out pointer (and wrote to address 0x40).
     {
         static float dsp_buffer[256];
-        dsp = reinterpret_cast<void*>(uintptr_t{0x1234});
-        CHECK(XDspConnectWithMaximumStreamLimit(dsp_buffer, 0x40, 1, 8, 2, &dsp) == E_NOTIMPL && dsp == nullptr);
+        dsp = nullptr;
+        CHECK(XDspConnectWithMaximumStreamLimit(dsp_buffer, 0x40, 1, 8, 2, &dsp) == S_OK && dsp != nullptr);
         CHECK(XDspConnectWithMaximumStreamLimit(dsp_buffer, 0x40, 1, 8, 2, nullptr) == E_POINTER);
-        // No client or stream can exist: every handle is refused, and the documented outputs are
-        // cleared without touching anything else.
+        // A stream on the connection is refused, its documented outputs cleared.
         void* status = reinterpret_cast<void*>(uintptr_t{0x1234});
         void* stream = reinterpret_cast<void*>(uintptr_t{0x5678});
+        CHECK(XDspActivate(dsp, nullptr, &status, &stream) == E_NOTIMPL);
+        CHECK(status == nullptr && stream == nullptr);
+        // Any other client handle is refused the same way as before.
+        status = reinterpret_cast<void*>(uintptr_t{0x1234});
+        stream = reinterpret_cast<void*>(uintptr_t{0x5678});
         CHECK(XDspActivate(reinterpret_cast<void*>(uintptr_t{0x10}), nullptr, &status, &stream) == E_HANDLE);
         CHECK(status == nullptr && stream == nullptr);
+        // No stream can exist: the stream calls refuse every handle and clear their outputs.
         uint32_t sequence = 0xFFFFFFFFu;
         CHECK(XDspSubmitCommand(reinterpret_cast<void*>(uintptr_t{0x10}), nullptr, &sequence) == E_HANDLE && sequence == 0);
         CHECK(XDspDeactivate(reinterpret_cast<void*>(uintptr_t{0x10})) == E_HANDLE);
+        // Disconnecting closes the connection once; a closed or unknown handle is refused.
         CHECK(XDspDisconnect(reinterpret_cast<void*>(uintptr_t{0x10})) == E_HANDLE);
+        CHECK(XDspDisconnect(dsp) == S_OK);
+        CHECK(XDspDisconnect(dsp) == E_HANDLE);
+        CHECK(XDspActivate(dsp, nullptr, &status, &stream) == E_HANDLE);
     }
 
     HMODULE dll = LoadLibraryW(L"GameInput.dll");
@@ -404,5 +414,5 @@ int main() {
     CHECK(v0->Release() == 1);
     CHECK(input->Release() == 0);
     FreeLibrary(dll);
-    std::puts("PASS: audio mappings, APU queues, DSP refusal, GameInput ordinal 1, device callbacks, dispatcher");
+    std::puts("PASS: audio mappings, APU queues, DSP placeholder connection, GameInput ordinal 1, device callbacks, dispatcher");
 }

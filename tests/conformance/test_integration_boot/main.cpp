@@ -868,20 +868,23 @@ int main(int argc, char** argv) {
     }
 
     begin_stage("chad_connect");
-    /* XDSP is not modelled: connecting with the documented argument list is refused with
-       E_NOTIMPL and a NULL client handle, so a title takes its "no XDSP" path (#776). */
+    /* XDSP is not modelled: connecting with the documented argument list succeeds with a
+       placeholder client handle (a title asserts when it fails), and activating a stream on it is
+       refused with E_NOTIMPL. */
     static float dsp_buffer[1024];
-    void* dsp = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD));
+    void* dsp = nullptr;
     HRESULT dsp_hr = XDspConnectWithMaximumStreamLimit(dsp_buffer, 1024u, 1u, 8u, 2u, &dsp);
     void* dsp_stream = nullptr;
     void* dsp_status = nullptr;
     HRESULT dsp_activate_hr = (dsp_hr == S_OK && dsp) ? XDspActivate(dsp, nullptr, &dsp_status, &dsp_stream) : E_FAIL;
     bool dsp_active = dsp_activate_hr == S_OK && dsp_stream;
-    if (dsp_hr == E_NOTIMPL && dsp == nullptr) {
-        checkpoint("chad_connect", Status::Pending, "XDspConnectWithMaximumStreamLimit is a stub (E_NOTIMPL, null client handle): XDSP not modelled");
+    if (dsp_hr == S_OK && dsp && dsp_activate_hr == E_NOTIMPL && !dsp_stream && !dsp_status) {
+        checkpoint("chad_connect", Status::Pending,
+                   "XDspConnectWithMaximumStreamLimit connects without a DSP model; XDspActivate is a stub (E_NOTIMPL)");
     } else {
-        checkpoint("chad_connect", Status::Fail, "XDspConnectWithMaximumStreamLimit hr=0x%08lx handle=%s (expected E_NOTIMPL and null)",
-                   static_cast<unsigned long>(dsp_hr), dsp ? "non-null" : "null");
+        checkpoint("chad_connect", Status::Fail,
+                   "XDspConnectWithMaximumStreamLimit hr=0x%08lx handle=%s, XDspActivate hr=0x%08lx (expected S_OK, non-null, E_NOTIMPL)",
+                   static_cast<unsigned long>(dsp_hr), dsp ? "non-null" : "null", static_cast<unsigned long>(dsp_activate_hr));
         if (dsp_hr != S_OK) dsp = nullptr;
     }
 

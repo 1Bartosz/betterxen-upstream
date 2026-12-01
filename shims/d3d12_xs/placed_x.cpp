@@ -381,7 +381,13 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     D3D12_SHADER_RESOURCE_VIEW_DESC pc{};
     std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
     BxHostFormat<D3D12_SHADER_RESOURCE_VIEW_DESC> host;
-    device->CreateShaderResourceView(resource, host.of(&pc, "CreatePlacedRawShaderResourceViewX"), bx_xbox_host_cpu_handle(dest));
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc = host.of(&pc, "CreatePlacedRawShaderResourceViewX");
+    device->CreateShaderResourceView(resource, host_desc, bx_xbox_host_cpu_handle(dest));
+    // "Raw" is a view of placed memory without a resource object, a texture as often as a buffer:
+    // the target build makes the views of its menu textures this way, once per frame, and copies
+    // them into its draws' tables. A texture view leaves the marker CreatePlacedShaderResourceViewX
+    // leaves, so translated draws find it and read the texture's contents from title memory.
+    if (pc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) bx_console_mark_srv(dest.ptr, resource, host_desc);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const D3D12_RESOURCE_DESC* resource_desc,

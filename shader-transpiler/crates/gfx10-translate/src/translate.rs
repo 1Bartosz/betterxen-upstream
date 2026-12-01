@@ -1797,9 +1797,6 @@ impl Translator {
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        let (c, _) = inst.ops[1]
-            .vgpr()
-            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
         let comps: Vec<&str> = (0..4)
             .filter(|i| inst.mods.dmask & (1 << i) != 0)
             .map(|i| ["x", "y", "z", "w"][i])
@@ -1808,15 +1805,13 @@ impl Translator {
             return refuse(format!("dmask and destination size differ: '{inst}'"));
         }
         let tex = self.image_texture(inst, &[1, 2])?;
+        let a = self.addresses(inst, if inst.mods.dim == 1 { 2 } else { 3 })?;
         let coords = if inst.mods.dim == 1 {
-            self.used_v.extend([c, c + 1]);
-            format!("float2(asfloat(v{c}), asfloat(v{}))", c + 1)
+            format!("float2(asfloat(v{}), asfloat(v{}))", a[0], a[1])
         } else {
-            self.used_v.extend([c, c + 1, c + 2]);
             format!(
-                "float3(asfloat(v{c}), asfloat(v{}), asfloat(v{}))",
-                c + 1,
-                c + 2
+                "float3(asfloat(v{}), asfloat(v{}), asfloat(v{}))",
+                a[0], a[1], a[2]
             )
         };
         let call = if inst.name == "image_sample_lz" {
@@ -1832,6 +1827,17 @@ impl Translator {
         }
         self.emit("}");
         Ok(())
+    }
+
+    /// The first `n` address VGPRs of an image instruction (contiguous, or listed by the NSA
+    /// encoding), marked as read.
+    fn addresses(&mut self, inst: &Inst, n: usize) -> Result<Vec<u16>, Unsupported> {
+        let a: Vec<u16> = (0..n).map_while(|k| inst.address(k)).collect();
+        if a.len() != n {
+            return refuse(format!("'{inst}'"));
+        }
+        self.used_v.extend(a.iter().copied());
+        Ok(a)
     }
 
     /// The texture an image instruction reads, recorded with its dimension. A texture read with
@@ -1859,9 +1865,6 @@ impl Translator {
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        let (c, _) = inst.ops[1]
-            .vgpr()
-            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
         let comps: Vec<&str> = (0..4)
             .filter(|i| inst.mods.dmask & (1 << i) != 0)
             .map(|i| ["x", "y", "z", "w"][i])
@@ -1870,11 +1873,14 @@ impl Translator {
             return refuse(format!("dmask and destination size differ: '{inst}'"));
         }
         let coords = if inst.mods.dim == 1 {
-            self.used_v.extend([c, c + 1]);
-            format!("int3(asint(v{c}), asint(v{}), 0)", c + 1)
+            let a = self.addresses(inst, 2)?;
+            format!("int3(asint(v{}), asint(v{}), 0)", a[0], a[1])
         } else {
-            self.used_v.extend([c, c + 1, c + 2]);
-            format!("int4(asint(v{c}), asint(v{}), asint(v{}), 0)", c + 1, c + 2)
+            let a = self.addresses(inst, 3)?;
+            format!(
+                "int4(asint(v{}), asint(v{}), asint(v{}), 0)",
+                a[0], a[1], a[2]
+            )
         };
         self.emit(format!("{{ float4 r = tex{tex}.Load({coords});"));
         for (i, comp) in comps.iter().enumerate() {
@@ -1893,9 +1899,7 @@ impl Translator {
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        let (c, _) = inst.ops[1]
-            .vgpr()
-            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let a = self.addresses(inst, 2)?;
         let call = match inst.mods.dmask {
             1 => "GatherRed",
             2 => "GatherGreen",
@@ -1906,10 +1910,9 @@ impl Translator {
         if count != 4 {
             return refuse(format!("'{inst}'"));
         }
-        self.used_v.extend([c, c + 1]);
         self.emit(format!(
-            "{{ float4 r = tex{tex}.{call}(smp0, float2(asfloat(v{c}), asfloat(v{})));",
-            c + 1
+            "{{ float4 r = tex{tex}.{call}(smp0, float2(asfloat(v{}), asfloat(v{})));",
+            a[0], a[1]
         ));
         for (i, comp) in ["x", "y", "z", "w"].iter().enumerate() {
             let reg = d + i as u16;

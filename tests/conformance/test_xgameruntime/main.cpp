@@ -971,6 +971,23 @@ int main() {
             close(com_user, second);
         }
 
+        // IXStore (#774). The console runtime library calls this interface at slots up to 69, and
+        // IXStoreDurables (same CLSID) at 71 and 72. Every slot of an 80-slot table must be callable:
+        // the ones BetterXen does not implement answer E_NOTIMPL. A shorter table makes these calls
+        // read past its end, which crashes or returns garbage.
+        {
+            const GUID store_clsid = {0x0DD112AC, 0x7C24, 0x448C, {0xB9, 0x2B, 0x39, 0x60, 0xFB, 0x5B, 0xD3, 0x0C}};
+            const GUID store_iid = {0xB09D803C, 0x2414, 0x4A05, {0x82, 0xC6, 0x66, 0xDF, 0xDC, 0x9E, 0x9A, 0x44}};
+            void* com_store = nullptr;
+            CHECK(SUCCEEDED(query_api(&store_clsid, &store_iid, &com_store)) && com_store);
+            auto** store_vtbl = *static_cast<void***>(com_store);
+            for (int slot = 40; slot < 80; ++slot) {
+                auto stub = reinterpret_cast<HRESULT(WINAPI*)(void*)>(store_vtbl[slot]);
+                CHECK(stub(com_store) == E_NOTIMPL);
+            }
+            CHECK(reinterpret_cast<ULONG(WINAPI*)(void*)>(store_vtbl[2])(com_store) >= 1);
+        }
+
         check_delayed_callback(query_api);
         check_async_run_and_queue_handles(query_api);
     }

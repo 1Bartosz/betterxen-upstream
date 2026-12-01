@@ -466,6 +466,9 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Reso
                                                            D3D12_CPU_DESCRIPTOR_HANDLE dest);
 /* Drops the shadow record of a destroyed resource. */
 void bx_xbox_placed_forget(IUnknown* host);
+/* gpu_writes.cpp, at each ExecuteCommandLists: counts submissions and releases implicit shadows
+   retired long enough ago (placed_x.cpp). */
+void bx_xbox_placed_note_submission();
 
 /* Command-list slots whose structures carry interface pointers, unwrapped before the host call.
    The Xbox ResourceBarrier also returns the actions it took; 0 is returned. */

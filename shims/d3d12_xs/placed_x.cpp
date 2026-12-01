@@ -43,6 +43,8 @@ struct Shadow {
     D3D12_RESOURCE_DESC desc;
     ULONGLONG title_attributes;    // non-zero: title_va came from XMemAlloc and is freed with the resource
     int mapped = 0;                // outstanding Map calls on title memory (buffers)
+    bool implicit = false;         // made for a view of placed memory (implicit_shadow); owned by this table
+    uint64_t span = 0;             // implicit: the bytes of title memory the resource covers
 };
 
 // Copies between a buffer's title memory and its host resource, when the host is CPU-mappable.
@@ -165,17 +167,63 @@ bool same_shape(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
            a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels && a.Format == b.Format;
 }
 
-// A view of placed memory with no resource object: reuse the shadow made for the same address
-// and shape, or make one. These shadows live for the rest of the process (logged).
+// The bytes of title memory a placed resource of `desc` covers: XG's size for console layouts,
+// 256-byte rows for the linear layout, packed elements otherwise. At least 1.
+uint64_t title_span(const D3D12_RESOURCE_DESC& desc) {
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return desc.Width ? desc.Width : 1;
+    uint64_t size = 0, alignment = 0;
+    if (static_cast<UINT>(desc.Layout) > 0x100 && bx_gdk_xg_layout_size(desc, &size, &alignment) && size) return size;
+    bool block = false;
+    const UINT element = bx_texture_element_bytes(desc.Format, &block);
+    const uint64_t width = block ? (desc.Width + 3) / 4 : desc.Width;
+    const uint64_t height = block ? (desc.Height + 3) / 4 : desc.Height;
+    uint64_t row = width * (element ? element : 4);
+    if (static_cast<UINT>(desc.Layout) == 0x100) row = (row + 255) / 256 * 256;
+    size = row * (height ? height : 1) * (desc.DepthOrArraySize ? desc.DepthOrArraySize : 1);
+    return size ? size : 1;
+}
+
+// Implicit shadows the title has replaced, released once enough submissions have passed.
+void retire_implicit(const std::vector<ID3D12Resource*>& hosts);
+
+/*
+ * A view of placed memory with no resource object: reuse the shadow made for the same address
+ * and shape, or make one (#782). A title streams textures and buffers through recycled memory, so
+ * a new view whose title range overlaps an older implicit shadow of another address or shape means
+ * the title has placed something else there and no longer uses the old one: that shadow is retired
+ * and released later (retire_implicit). Without this, every (address, shape) a title ever viewed kept
+ * a host resource for the life of the process.
+ */
 ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURCE_DESC& desc) {
+    const uint64_t span = title_span(desc);
+    std::vector<ID3D12Resource*> replaced;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         for (size_t i = 0; i < g_count; ++i) {
             if (g_shadows[i].title_va == title_va && same_shape(g_shadows[i].desc, desc)) return g_shadows[i].host;
         }
+        for (size_t i = 0; i < g_count;) {
+            const Shadow& s = g_shadows[i];
+            if (s.implicit && title_va < s.title_va + s.span && s.title_va < title_va + span) {
+                replaced.push_back(s.host);
+                g_shadows[i] = g_shadows[--g_count];
+            } else {
+                ++i;
+            }
+        }
     }
+    if (!replaced.empty()) retire_implicit(replaced);
     ID3D12Resource* resource = nullptr;
-    return SUCCEEDED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", &resource)) ? resource : nullptr;
+    if (FAILED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", &resource))) return nullptr;
+    std::lock_guard<std::mutex> guard(g_lock);
+    for (size_t i = g_count; i-- > 0;) {
+        if (g_shadows[i].host == resource) {
+            g_shadows[i].implicit = true;
+            g_shadows[i].span = span;
+            break;
+        }
+    }
+    return resource;
 }
 
 // The Xbox view descriptions start with the PC description's 40 bytes; ResourceLocation follows.
@@ -348,6 +396,85 @@ void sweep_retired_locked() {
     }
 }
 
+/*
+ * Implicit shadows the title replaced (#782). The title reuses memory only once its own GPU work on
+ * the old contents is done, so the host resource is no longer needed by the title; it is still
+ * released only kReleaseAfter queue submissions later, as a margin for host work in flight. Its
+ * texture-contents copy is retired through the copy's own fence (retire_locked), and translated-draw
+ * markers of it stop referencing it (bx_console_forget_resource) and resolve to null views.
+ */
+constexpr uint64_t kReleaseAfter = 64;   // queue submissions
+struct RetiredShadow {
+    ID3D12Resource* host;
+    uint64_t submission;
+};
+std::mutex g_implicit_lock;
+std::vector<RetiredShadow> g_implicit_retired;   // under g_implicit_lock
+std::atomic<uint64_t> g_submissions{0};
+std::atomic<uint64_t> g_implicit_retired_total{0};
+std::atomic<uint64_t> g_implicit_released_total{0};
+
+void retire_implicit(const std::vector<ID3D12Resource*>& hosts) {
+    {
+        std::lock_guard<std::mutex> guard(g_texture_lock);
+        for (ID3D12Resource* host : hosts) {
+            auto copy = g_texture_copies.find(host);
+            if (copy != g_texture_copies.end()) {
+                retire_locked(copy->second);
+                g_texture_copies.erase(copy);
+            }
+        }
+    }
+    const uint64_t now = g_submissions.load();
+    std::lock_guard<std::mutex> guard(g_implicit_lock);
+    for (ID3D12Resource* host : hosts) g_implicit_retired.push_back({host, now});
+    g_implicit_retired_total += hosts.size();
+}
+
+void sweep_implicit() {
+    const uint64_t now = g_submissions.load();
+    std::vector<ID3D12Resource*> release;
+    size_t pending = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_implicit_lock);
+        for (size_t i = 0; i < g_implicit_retired.size();) {
+            if (g_implicit_retired[i].submission + kReleaseAfter <= now) {
+                release.push_back(g_implicit_retired[i].host);
+                g_implicit_retired[i] = g_implicit_retired.back();
+                g_implicit_retired.pop_back();
+            } else {
+                ++i;
+            }
+        }
+        pending = g_implicit_retired.size();
+    }
+    if (release.empty()) return;
+    for (ID3D12Resource* host : release) {
+        bx_console_forget_resource(host);
+        host->Release();
+    }
+    const uint64_t before = g_implicit_released_total.fetch_add(release.size());
+    const uint64_t after = before + release.size();
+    // Logged at the first release and whenever the total passes a power of two.
+    auto bits = [](uint64_t v) {
+        int n = 0;
+        for (; v; v >>= 1) ++n;
+        return n;
+    };
+    if (before == 0 || bits(after) > bits(before)) {
+        size_t live = 0;
+        {
+            std::lock_guard<std::mutex> guard(g_lock);
+            for (size_t i = 0; i < g_count; ++i) live += g_shadows[i].implicit ? 1 : 0;
+        }
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "live=%zu retired=%llu released=%llu pending=%zu", live,
+                      static_cast<unsigned long long>(g_implicit_retired_total.load()), static_cast<unsigned long long>(after),
+                      pending);
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "implicit_shadows", detail);
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -396,7 +523,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
         D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
         cbv.BufferLocation = resource->GetGPUVirtualAddress() + offset;
         cbv.SizeInBytes = static_cast<UINT>((bytes + 255) & ~255ull);
-        if (bytes) bx_console_mark_cbv(dest.ptr, view_location(xbox_desc) + offset, cbv);
+        // The fallback lies in the implicit shadow, which is released if the title replaces it.
+        if (bytes) bx_console_mark_cbv_of(dest.ptr, view_location(xbox_desc) + offset, cbv, resource);
     }
 }
 
@@ -697,6 +825,11 @@ void bx_xbox_note_texture_copy_source(ID3D12Resource* source) {
                   "host texture (logged once)",
                   static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format));
     bx_log_emit(BX_LOG_WARN, "d3d12_xs", "texture_contents", detail);
+}
+
+void bx_xbox_placed_note_submission() {
+    ++g_submissions;
+    sweep_implicit();
 }
 
 void bx_xbox_placed_forget(IUnknown* host) {

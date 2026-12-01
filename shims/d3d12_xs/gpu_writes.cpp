@@ -147,6 +147,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     auto* queue = bx_xbox_host<ID3D12CommandQueue>(self);
     BxXboxUnwrapArray<ID3D12CommandList> host(lists, count);
     if (!host.ok()) return;
+    bx_xbox_placed_note_submission();   // releases implicit shadows replaced long enough ago (#782)
     std::vector<Write> pending;
     {
         std::lock_guard<std::mutex> guard(g_lock);

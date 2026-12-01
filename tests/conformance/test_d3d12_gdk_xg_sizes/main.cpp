@@ -4,8 +4,11 @@
  * Console textures carry a tiled layout (D3D12XBOX_TEXTURE_LAYOUT, 0x100 | swizzle mode), and a
  * title sizes its loads and placements from the allocation size the device reports. When the
  * GDK's XG library is the loaded xg_xs.dll, d3d12_xs answers console layouts with XG's size and
- * base alignment, and everything else with the host's answer; several descriptions are laid out
- * one after another at their alignments (Direct3D 12 rules), the total aligned to the largest.
+ * base alignment. A texture whose Layout is D3D12_TEXTURE_LAYOUT_UNKNOWN is a console texture too:
+ * on the console UNKNOWN selects the default tiling (GDK documentation of XG_RESOURCE_DESC::Layout),
+ * so XG answers it with the layout left UNKNOWN (#708). Buffers keep the host's answer. Several
+ * descriptions are laid out one after another at their alignments (Direct3D 12 rules), the total
+ * aligned to the largest.
  *
  * The library here is a stand-in with answers this test computes (fake_xg.cpp), not Microsoft's.
  * The test also checks that the shim enabled XG's exclusive locking at device creation.
@@ -105,17 +108,34 @@ int main() {
     expect("256x256x6 BC7 layout 0x109: size", got.SizeInBytes, fake_size(big));
     expect("256x256x6 BC7 layout 0x109: alignment", got.Alignment, fake_alignment(big));
 
-    // A PC-layout texture keeps the host's answer.
-    const D3D12_RESOURCE_DESC pc = texture(256, 256, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_TEXTURE_LAYOUT_UNKNOWN);
-    const D3D12_RESOURCE_ALLOCATION_INFO host = info(dev, 0, 1, &pc);
-    expect("PC-layout texture: host size is answered", host.SizeInBytes != 0 && host.SizeInBytes != UINT64_MAX, 1);
+    // A texture left at Layout UNKNOWN, as a title sizes its loads (#708: 128x4 RGBA16, 4 KB
+    // alignment asked): XG's answer for the layout as given, not the host's.
+    D3D12_RESOURCE_DESC unknown = texture(128, 4, 1, DXGI_FORMAT_R16G16B16A16_UNORM, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+    unknown.Alignment = 0x1000;
+    got = info(dev, 0, 1, &unknown);
+    expect("128x4 RGBA16 layout UNKNOWN: size", got.SizeInBytes, fake_size(unknown));
+    expect("128x4 RGBA16 layout UNKNOWN: alignment", got.Alignment, fake_alignment(unknown));
 
-    // Console then PC texture: each at its alignment, in order; total alignment the largest.
-    const D3D12_RESOURCE_DESC pair[2] = {tiled, pc};
+    // A buffer keeps the host's answer (XG's stand-in would answer Width * 16).
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = 0x10000;
+    buffer.Height = 1;
+    buffer.DepthOrArraySize = 1;
+    buffer.MipLevels = 1;
+    buffer.Format = DXGI_FORMAT_UNKNOWN;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const D3D12_RESOURCE_ALLOCATION_INFO host = info(dev, 0, 1, &buffer);
+    expect("buffer: host size is answered", host.SizeInBytes >= buffer.Width && host.SizeInBytes != UINT64_MAX &&
+                                                host.SizeInBytes != buffer.Width * 16, 1);
+
+    // Console texture then buffer: each at its alignment, in order; total alignment the largest.
+    const D3D12_RESOURCE_DESC pair[2] = {tiled, buffer};
     got = info(dev, 0, 2, pair);
     const UINT64 second = (fake_size(tiled) + host.Alignment - 1) / host.Alignment * host.Alignment;
-    expect("console + PC texture: total size", got.SizeInBytes, second + host.SizeInBytes);
-    expect("console + PC texture: total alignment", got.Alignment,
+    expect("console texture + buffer: total size", got.SizeInBytes, second + host.SizeInBytes);
+    expect("console texture + buffer: total alignment", got.Alignment,
            host.Alignment > fake_alignment(tiled) ? host.Alignment : fake_alignment(tiled));
 
     slot<ReleaseFn>(dev, kRelease)(dev);

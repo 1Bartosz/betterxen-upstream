@@ -75,9 +75,14 @@ bool bx_is_console_texture_layout(const D3D12_RESOURCE_DESC& desc) {
            static_cast<UINT>(desc.Layout) >= 0x100;
 }
 
+bool bx_is_console_default_texture(const D3D12_RESOURCE_DESC& desc) {
+    return desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Dimension != D3D12_RESOURCE_DIMENSION_UNKNOWN &&
+           desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN;
+}
+
 bool bx_gdk_xg_layout_size(const D3D12_RESOURCE_DESC& desc, uint64_t* size, uint64_t* alignment) {
     const CreateTextureComputerFn create = create_computer();
-    if (!create || !bx_is_console_texture_layout(desc)) return false;
+    if (!create || !(bx_is_console_texture_layout(desc) || bx_is_console_default_texture(desc))) return false;
     XgComputer* computer = nullptr;
     const HRESULT hr = create(&desc, &computer);
     if (FAILED(hr) || !computer) {

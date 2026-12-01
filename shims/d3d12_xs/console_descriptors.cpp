@@ -152,7 +152,7 @@ std::atomic<uint64_t> g_resolved{0};
 std::atomic<uint64_t> g_unmarked{0};
 
 /* Writes the host view for one table entry a translated draw reads. */
-void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uint64_t entry) {
+void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uint64_t entry, BxTextureUploads* uploads) {
     uint32_t words[8] = {};
     std::memcpy(words, reinterpret_cast<const void*>(entry), sizeof(words));
     View view;
@@ -174,7 +174,8 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
         }
         ++g_resolved;
     } else if (ok && use.texture && view.texture) {
-        device->CreateShaderResourceView(view.resource, view.has_srv_desc ? &view.srv : nullptr, host);
+        // A texture placed in title memory is read through a copy of its contents (#745).
+        device->CreateShaderResourceView(bx_xbox_texture_contents(view.resource, uploads), view.has_srv_desc ? &view.srv : nullptr, host);
         ++g_resolved;
     } else if (sampled(g_unmarked, &total)) {
         log(BX_LOG_WARN, "console_descriptor",
@@ -242,7 +243,61 @@ void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list) {
     g_tables.erase(list);
 }
 
-void bx_console_submit(ID3D12CommandList* const* host_lists, UINT count) {
+namespace {
+
+/* Per queue: a list of the shim's own that uploads texture contents (placed_x.cpp) ahead of the
+   title's lists, its allocators in turn, and a fence for both (#745). */
+struct UploadContext {
+    static constexpr UINT kTurns = 4;
+    std::mutex lock;
+    ID3D12CommandAllocator* allocators[kTurns] = {};
+    UINT64 allocator_values[kTurns] = {};
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = nullptr;
+    UINT64 next = 1;
+    UINT turn = 0;
+    bool failed = false;
+};
+std::mutex g_upload_lock;
+std::unordered_map<const void*, std::unique_ptr<UploadContext>> g_uploads;
+
+UploadContext* upload_context(ID3D12CommandQueue* queue) {
+    UploadContext* ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_upload_lock);
+        auto& slot = g_uploads[queue];
+        if (!slot) slot = std::make_unique<UploadContext>();
+        ctx = slot.get();
+    }
+    std::lock_guard<std::mutex> guard(ctx->lock);
+    if (ctx->list || ctx->failed) return ctx->failed ? nullptr : ctx;
+    ID3D12Device* device = nullptr;
+    HRESULT hr = queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device));
+    const D3D12_COMMAND_LIST_TYPE type = queue->GetDesc().Type;
+    for (UINT i = 0; SUCCEEDED(hr) && i < UploadContext::kTurns; ++i) {
+        hr = device->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&ctx->allocators[i]));
+    }
+    if (SUCCEEDED(hr)) {
+        hr = device->CreateCommandList(0, type, ctx->allocators[0], nullptr, __uuidof(ID3D12GraphicsCommandList),
+                                       reinterpret_cast<void**>(&ctx->list));
+    }
+    if (SUCCEEDED(hr)) hr = ctx->list->Close();
+    if (SUCCEEDED(hr)) hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&ctx->fence));
+    if (device) device->Release();
+    ctx->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (FAILED(hr) || !ctx->event) {
+        ctx->failed = true;
+        log(BX_LOG_WARN, "texture_upload", "no upload list for this queue (hr=0x%08lx); texture contents are not uploaded on it",
+            static_cast<unsigned long>(FAILED(hr) ? hr : E_OUTOFMEMORY));
+        return nullptr;
+    }
+    return ctx;
+}
+
+} // namespace
+
+void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host_lists, UINT count) {
     if (!bx_console_shaders_enabled()) return;
     std::vector<Draw> draws;
     {
@@ -250,6 +305,22 @@ void bx_console_submit(ID3D12CommandList* const* host_lists, UINT count) {
         for (UINT i = 0; i < count; ++i) {
             auto it = g_draws.find(host_lists[i]);
             if (it != g_draws.end()) draws.insert(draws.end(), it->second.begin(), it->second.end());
+        }
+    }
+    if (draws.empty()) return;
+    UploadContext* ctx = queue ? upload_context(queue) : nullptr;
+    std::unique_lock<std::mutex> held;
+    BxTextureUploads uploads{nullptr, nullptr, 0, false};
+    UINT turn = 0;
+    if (ctx) {
+        held = std::unique_lock<std::mutex>(ctx->lock);
+        turn = ctx->turn % UploadContext::kTurns;
+        if (ctx->fence->GetCompletedValue() < ctx->allocator_values[turn]) {
+            ctx->fence->SetEventOnCompletion(ctx->allocator_values[turn], ctx->event);
+            WaitForSingleObject(ctx->event, 2000);
+        }
+        if (SUCCEEDED(ctx->allocators[turn]->Reset()) && SUCCEEDED(ctx->list->Reset(ctx->allocators[turn], nullptr))) {
+            uploads = BxTextureUploads{ctx->list, ctx->fence, ctx->next, false};
         }
     }
     std::unordered_set<uint64_t> done;   // entries written for this submission
@@ -264,7 +335,18 @@ void bx_console_submit(ID3D12CommandList* const* host_lists, UINT count) {
             const uint64_t entry = draw.tables[uses[u].param] + static_cast<uint64_t>(kDescriptorSize) * uses[u].entry;
             if (!bx_xbox_title_descriptors(entry, 1)) continue;
             if (!done.insert(entry * 2 + (uses[u].texture ? 1 : 0)).second) continue;
-            resolve(device, key, uses[u], entry);
+            resolve(device, key, uses[u], entry, uploads.list ? &uploads : nullptr);
+        }
+    }
+    if (uploads.list) {
+        ctx->list->Close();
+        if (uploads.recorded) {
+            ID3D12CommandList* lists[] = {ctx->list};
+            queue->ExecuteCommandLists(1, lists);
+            queue->Signal(ctx->fence, uploads.value);
+            ctx->allocator_values[turn] = uploads.value;
+            ++ctx->next;
+            ++ctx->turn;
         }
     }
 }

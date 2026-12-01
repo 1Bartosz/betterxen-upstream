@@ -15,6 +15,10 @@
  *   right half (1, 0, 0) = (255, 0, 0).
  * Present 2 shows plane 1's left half (source rectangle 0, 0, 64, 128) in the output's right half
  * (destination 0.5, 0, 1, 1): left half red, right half (128, 128, 0).
+ * Presents 3 and 4 give plane 0 as two resources (a colour/alpha pair) and pass ViewCount 2 in
+ * D3D12XBOX_PRESENT_PARAMETERS. Only the first resource and view are composed (frame 3 is frame 1's
+ * left half), and each limit is logged once (`only its first resource is composed`, `only the first
+ * view is composed`), not dropped silently.
  *
  * The output is read from the frame dump (BX_PRESENT_DUMP, every present): a BMP of the composed
  * frame, downscaled 4x (16 x 16 here), 24-bit, bottom row first. Pixels next to the half-way line
@@ -36,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 extern "C" __declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID riid,
@@ -162,6 +167,26 @@ unsigned wrong(const std::vector<uint8_t>& rgb, UINT w, UINT h, UINT x0, UINT x1
 }
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM l) { return DefWindowProcW(window, message, w, l); }
+
+std::string read_log() {
+    char path[MAX_PATH];
+    const DWORD n = GetEnvironmentVariableA("BX_LOG_FILE", path, sizeof(path));
+    if (n == 0 || n >= sizeof(path)) return {};
+    std::string text;
+    if (FILE* f = std::fopen(path, "rb")) {
+        char buffer[4096];
+        size_t got;
+        while ((got = std::fread(buffer, 1, sizeof(buffer), f)) > 0) text.append(buffer, got);
+        std::fclose(f);
+    }
+    return text;
+}
+
+size_t count_of(const std::string& text, const char* needle) {
+    size_t n = 0;
+    for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + 1)) ++n;
+    return n;
+}
 
 } // namespace
 
@@ -292,6 +317,26 @@ int main() {
     p[1].pDestPlacementBase = &right_half;
     hr = present(queue, 2, p, nullptr);
     CHECK(hr == S_OK, "PresentX(two planes, rectangles) hr=0x%08lx", static_cast<unsigned long>(hr));
+    // Present 3: plane 0 given as a colour/alpha pair and two views (D3D12XBOX_PRESENT_PARAMETERS
+    // ViewCount at offset 4). Only the first resource and view are composed: the frame is frame 1's,
+    // and each limit is logged once.
+    const std::string log_before = read_log();
+    void* pair[2] = {planes[0], planes[1]};
+    p[0].ResourceCount = 2;
+    p[0].ppResources = pair;
+    p[1].pSrcViewRects = nullptr;
+    p[1].pDestPlacementBase = nullptr;
+    struct {
+        float ImmediateThresholdPercent;
+        UINT ViewCount;
+        UINT ExtendedDescCount;
+        void* pExtendedDescs;
+        UINT Flags;
+    } params{0.0f, 2, 0, nullptr, 0};
+    hr = present(queue, 2, p, &params);
+    CHECK(hr == S_OK, "PresentX(colour/alpha pair, two views) hr=0x%08lx", static_cast<unsigned long>(hr));
+    hr = present(queue, 2, p, &params);
+    CHECK(hr == S_OK, "PresentX(again) hr=0x%08lx", static_cast<unsigned long>(hr));
 
     UINT w = 0, h = 0;
     std::vector<uint8_t> first = read_dump(folder, 1, &w, &h);
@@ -308,6 +353,23 @@ int main() {
         CHECK(wrong(second, w, h, 1, kDump / 2 - 1, 255, 0, 0, "frame 2 left") == 0, "frame 2, left half: no HUD, red");
         CHECK(wrong(second, w, h, kDump / 2 + 1, kDump - 1, 128, 128, 0, "frame 2 right") == 0,
               "frame 2, right half: the HUD's left half placed there, (128, 128, 0)");
+    }
+
+    std::vector<uint8_t> third = read_dump(folder, 3, &w, &h);
+    CHECK(!third.empty() && w == kDump && h == kDump, "frame 3 is dumped at %ux%u (got %ux%u)", kDump, kDump, w, h);
+    if (!third.empty() && w == kDump && h == kDump) {
+        CHECK(wrong(third, w, h, 1, kDump / 2 - 1, 128, 128, 0, "frame 3 left") == 0,
+              "frame 3, left half: plane 0's first resource only, as frame 1");
+    }
+    const std::string log = read_log();
+    if (!log.empty()) {
+        const std::string mine = log.substr(log_before.size() <= log.size() ? log_before.size() : 0);
+        CHECK(count_of(mine, "only its first resource is composed") == 1, "the colour/alpha pair is logged once (%zu)",
+              count_of(mine, "only its first resource is composed"));
+        CHECK(count_of(mine, "only the first view is composed") == 1, "two views are logged once (%zu)",
+              count_of(mine, "only the first view is composed"));
+    } else {
+        std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
 
     for (void* object : {rtv_heap, planes[1], planes[0], fence, list, allocator, queue, dev}) {

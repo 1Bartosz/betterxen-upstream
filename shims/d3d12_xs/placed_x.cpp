@@ -204,9 +204,10 @@ uint64_t view_location(const void* xbox_desc) {
  * draw tries again). An upload buffer is not written again until the GPU is past its last copy;
  * until then a check is put off. Because a title may still be filling a texture (streaming) when it is first drawn, a
  * later draw checks whether the title memory changed: a hash over a sample of it (64 bytes every
- * 64 KiB, and the last 64), at most once per interval that starts at kTextureCheckMs and doubles up
- * to kTextureCheckMaxMs while nothing changes. Only a change copies the texture again (logged), and
- * resets the interval. Render targets, depth and UAV textures are written by the GPU and are
+ * 64 KiB, and the last 64). A texture found changed is checked again at its next draw, so one the
+ * title rewrites every frame (a video's planes) is copied as often as it changes; a check that finds
+ * no change waits kTextureCheckMs before the next, doubling up to kTextureCheckMaxMs while nothing
+ * changes. Only a change copies the texture again (logged). Render targets, depth and UAV textures are written by the GPU and are
  * never copied over.
  *
  * Accepted risk: a change that falls entirely between the sampled 64-byte lines is not seen, and
@@ -218,7 +219,7 @@ uint64_t view_location(const void* xbox_desc) {
  */
 enum class TextureKind { None, Linear, Tiled };
 constexpr UINT kConsoleLayoutLinear = 0x100;
-constexpr uint64_t kTextureCheckMs = 250;
+constexpr uint64_t kTextureCheckMs = 16;     // the first wait after a check found no change
 constexpr uint64_t kTextureCheckMaxMs = 4000;
 
 struct TextureCopy {
@@ -657,9 +658,12 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
         known.fence_value = uploads->value;
         known.filled = true;
         known.sample = sample;
-        known.interval = kTextureCheckMs;
+        // Changed: checked again at its next draw. A video or other texture the title rewrites
+        // every frame is then copied as often as it changes, not at most every few hundred ms.
+        known.interval = 0;
     } else if (hr == S_FALSE) {
-        known.interval = known.interval * 2 > kTextureCheckMaxMs ? kTextureCheckMaxMs : known.interval * 2;
+        const uint64_t next = known.interval < kTextureCheckMs ? kTextureCheckMs : known.interval * 2;
+        known.interval = next > kTextureCheckMaxMs ? kTextureCheckMaxMs : next;
     } else if (!known.filled) {
         known.checked_at = 0;   // the next draw tries again
     }

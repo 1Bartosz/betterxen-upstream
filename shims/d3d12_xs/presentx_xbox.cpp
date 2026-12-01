@@ -463,7 +463,6 @@ void dump_frame(ID3D12CommandQueue* queue, ID3D12Resource* source, const D3D12_R
 extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_queue_present_x(void* self, UINT plane_count, const void* planes_raw,
                                                             const void* parameters) {
     BX_D3D_TRACE("XboxCommandQueue", "PresentX");
-    (void)parameters;
     // Call and return times for GetFrameStatisticsX, kept for the first plane's pipeline token.
     struct PresentTimes {
         UINT64 token;
@@ -490,6 +489,32 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_queue_present_x(void* self, UINT pl
     if (!g.swapchain && !create_locked(queue, desc)) {
         g.failed = true;
         return S_OK;   // the title keeps running; frames are not shown (logged)
+    }
+    // Limits of the composition, logged once each (GDK documentation, D3D12XBOX_PRESENT_PLANE_PARAMETERS
+    // and "Hardware overlays and swap resources"): a plane's resources may be a colour texture and
+    // a separate alpha texture (an RGBE + A8 pair, colour first), and with several views (split
+    // screen) each view has its own source rectangle.
+    static std::atomic<bool> logged_pair{false};
+    for (UINT i = 0; i < plane_count; ++i) {
+        if (planes[i].ResourceCount > 1 && !logged_pair.exchange(true)) {
+            char detail[200];
+            std::snprintf(detail, sizeof(detail),
+                          "plane %u has %u resources (a colour/alpha pair such as RGBE + A8); only its first resource is "
+                          "composed, so a separate alpha is not applied",
+                          i, planes[i].ResourceCount);
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "presentx_xbox", detail);
+        }
+    }
+    if (parameters) {
+        UINT views = 0;   // D3D12XBOX_PRESENT_PARAMETERS::ViewCount, after a FLOAT
+        std::memcpy(&views, static_cast<const char*>(parameters) + 4, sizeof(views));
+        static std::atomic<bool> logged_views{false};
+        if (views > 1 && !logged_views.exchange(true)) {
+            char detail[160];
+            std::snprintf(detail, sizeof(detail),
+                          "PresentX with %u views; only the first view is composed (its source rectangle and placement)", views);
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "presentx_xbox", detail);
+        }
     }
     const bool layered = plane_count > 1 || planes[0].pSrcViewRects || planes[0].pDestPlacementBase;
     if (layered) {

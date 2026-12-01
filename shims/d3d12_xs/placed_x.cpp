@@ -209,6 +209,9 @@ uint64_t view_location(const void* xbox_desc) {
  * resets the interval. Render targets, depth and UAV textures are written by the GPU and are
  * never copied over.
  *
+ * Accepted risk: a change that falls entirely between the sampled 64-byte lines is not seen, and
+ * the texture keeps its earlier contents until a sampled line changes too.
+ *
  * Limit: the contents live in this side copy, not in the host texture. Only views resolved for
  * translated draws read it; a copy command out of the texture, or any other view, reads the empty
  * host texture (bx_xbox_note_texture_copy_source logs the first such copy).

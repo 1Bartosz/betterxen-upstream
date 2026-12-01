@@ -273,13 +273,10 @@ View* map_run(Page* first, SIZE_T pages, BYTE* address, DWORD protect, View** ta
     View** link = &head;
     View* last = nullptr;
     for (uintptr_t at = begin; at < end;) {
-        MEMORY_BASIC_INFORMATION region{};
-        uintptr_t piece_end = end;
-        if (VirtualQuery(reinterpret_cast<void*>(at), &region, sizeof(region)) && region.State == MEM_RESERVE) {
-            const uintptr_t region_end = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
-            if (region_end < piece_end) piece_end = region_end;
-        }
-        if (piece_end - at > small_page) piece_end = at + small_page;
+        // One page per piece. Placeholders in a reservation begin and end on 64 KB boundaries, so
+        // no placeholder boundary falls inside a piece and the range needs no query: on the target
+        // build a VirtualQuery per page cost about 7 s of the boot's 100,000 pages.
+        const uintptr_t piece_end = at + small_page;
         const SIZE_T piece_pages = (piece_end - at) / small_page;
         Page* piece_first = first + (at - begin) / small_page;
         auto* view = new (std::nothrow) View{piece_first, piece_pages, reinterpret_cast<BYTE*>(at), nullptr, true};

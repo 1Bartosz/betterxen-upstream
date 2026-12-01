@@ -282,6 +282,7 @@ struct TextureCopy {
     uint64_t sample = 0;                // the sample hash the copy was made from
     ID3D12Fence* fence = nullptr;       // the upload list's fence and the value after the last copy
     uint64_t fence_value = 0;
+    uint64_t upload_bytes = 0;          // the upload buffer's size; the buffer exists only while needed
 };
 std::mutex g_texture_lock;
 std::unordered_map<const void*, TextureCopy> g_texture_copies;   // host texture -> its copy
@@ -324,6 +325,41 @@ void note_texture_skipped(const D3D12_RESOURCE_DESC& desc, const char* why) {
     bx_log_emit(BX_LOG_WARN, "d3d12_xs", "texture_contents", detail);
 }
 
+/* The upload buffer of `t` (t.upload_bytes, persistently mapped at t.mapped), made when a copy is
+   about to be written. Released again once the GPU has copied from it (#782): a texture whose title
+   memory never changes keeps only its copy. */
+HRESULT make_upload(ID3D12Device* device, TextureCopy& t) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = t.upload_bytes;
+    buffer.Height = 1;
+    buffer.DepthOrArraySize = 1;
+    buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    HRESULT hr = t.upload_bytes ? device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                                 nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.upload))
+                                : E_INVALIDARG;
+    if (SUCCEEDED(hr) && t.upload) hr = t.upload->Map(0, nullptr, reinterpret_cast<void**>(&t.mapped));
+    if (FAILED(hr) || !t.mapped) {
+        if (t.upload) t.upload->Release();
+        t.upload = nullptr;
+        t.mapped = nullptr;
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    return S_OK;
+}
+
+HRESULT make_upload(ID3D12Resource* owner, TextureCopy& t) {
+    ID3D12Device* device = nullptr;
+    if (!owner || FAILED(owner->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device) return E_FAIL;
+    const HRESULT hr = make_upload(device, t);
+    device->Release();
+    return hr;
+}
+
 /* A default-heap copy of `host`'s description and an upload buffer for all its subresources. */
 bool make_texture_copy(ID3D12Resource* host, TextureCopy& t) {
     ID3D12Device* device = nullptr;
@@ -335,24 +371,12 @@ bool make_texture_copy(ID3D12Resource* host, TextureCopy& t) {
     std::vector<UINT64> row_bytes(subresources);
     UINT64 total = 0;
     device->GetCopyableFootprints(&desc, 0, subresources, 0, t.footprints.data(), t.rows.data(), row_bytes.data(), &total);
+    t.upload_bytes = total;
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
                                                  __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.copy));
-    D3D12_RESOURCE_DESC buffer{};
-    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    buffer.Width = total;
-    buffer.Height = 1;
-    buffer.DepthOrArraySize = 1;
-    buffer.MipLevels = 1;
-    buffer.SampleDesc.Count = 1;
-    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    if (SUCCEEDED(hr) && total) {
-        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                             __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.upload));
-    }
-    if (SUCCEEDED(hr) && t.upload) hr = t.upload->Map(0, nullptr, reinterpret_cast<void**>(&t.mapped));
+    if (SUCCEEDED(hr) && total) hr = make_upload(device, t);
     device->Release();
     if (FAILED(hr) || !total || !t.mapped) {
         bx_xbox_log_host_failure("XboxResource", "CreateCommittedResource(texture contents copy)", FAILED(hr) ? hr : E_FAIL);
@@ -723,6 +747,13 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
     if (known.filled && now - known.checked_at < known.interval) return known.copy;
     // The GPU is still copying from this buffer (from an earlier submission): check later.
     if (known.fence && known.fence->GetCompletedValue() < known.fence_value) return known.filled ? known.copy : host;
+    // The GPU is past the last copy: the upload buffer is not needed until the title memory
+    // changes, and is made again then (#782).
+    if (known.filled && known.upload) {
+        known.upload->Release();
+        known.upload = nullptr;
+        known.mapped = nullptr;
+    }
     known.checked_at = now;
     // The title memory the texture occupies.
     uint64_t bytes = 0;
@@ -748,6 +779,8 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
         sample = sample_hash(shadow.title_va, bytes);
         if (filled && sample == known.sample) {
             hr = S_FALSE;   // checked, unchanged
+        } else if (!known.upload && FAILED(hr = make_upload(known.copy, known))) {
+            // no upload buffer: logged below, the next draw tries again
         } else if (kind == TextureKind::Linear) {
             const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = known.footprints[0];
             const size_t row = static_cast<size_t>(shadow.desc.Width) * element;

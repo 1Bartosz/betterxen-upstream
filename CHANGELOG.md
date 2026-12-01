@@ -10,6 +10,7 @@ Guest execution uses original, purpose-built test programs. Commercial Xbox game
 remains unsupported.
 
 ### Fixed
+- **`gfx10-translate`: image instructions in the NSA encoding read their addresses from the registers it lists.** MIMG with NSA (non-sequential address) set lists the address VGPRs after the first one byte each in extra words. The decoder counted those words but read the addresses as a contiguous range from the first, so a 2D `image_sample` of `[v4, v7]` sampled at `(v4, v5)`. The list is now decoded, printed as LLVM prints it, and used by `image_sample`, `image_load` and `image_gather4`. Tests: NSA vectors from llvm-mc in `llvm_vectors.txt` (the vector test now compares up to runs of spaces: llvm-mc prints two after an NSA mnemonic), and `image_instructions_read_nsa_addresses`.
 - **`gfx10-translate`: scan all `XBCH` candidates and support version 2/3 payloads** (#721). `container_code` previously stopped at the first `b"XBCH"` byte sequence in a container, so incidental `b"XBCH"` bytes earlier in the blob (for example in `STAT` or `DXIL` bitcode) caused it to read garbage sizes and fail with `XBCH record: compressed size past the end`. It now scans all `b"XBCH"` occurrences, validates the 24-byte header, bounds, version (`2` uncompressed `FSSM`, `1` and `3` zlib-compressed `FSSM`), and `FSSM` magic, and skips non-matching candidates. Covered by synthetic unit tests in `gfx10_translate::container::tests`.
 
 ### Changed

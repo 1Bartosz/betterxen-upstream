@@ -10,6 +10,7 @@ Guest execution uses original, purpose-built test programs. Commercial Xbox game
 remains unsupported.
 
 ### Fixed
+- **`xgameruntime`: the IXStore dispatch table covers every slot titles call** (#774). The table behind `QueryApiImpl` for the store interface (CLSID `0DD112AC-…`, IID `B09D803C-…`) had 40 entries, while the console runtime library calls it at slots up to 69 (call-site observation of a project-authorized target build); such a call read past the end of the table and jumped to whatever followed it. The table now has 80 entries, like the IXStoreDurables table under the same CLSID, and every slot without an implementation is the logged `E_NOTIMPL` stub. `test_xgameruntime` calls slots 40 to 79 through `QueryApiImpl`.
 - **`gfx10-translate`: scan all `XBCH` candidates and support version 2/3 payloads** (#721). `container_code` previously stopped at the first `b"XBCH"` byte sequence in a container, so incidental `b"XBCH"` bytes earlier in the blob (for example in `STAT` or `DXIL` bitcode) caused it to read garbage sizes and fail with `XBCH record: compressed size past the end`. It now scans all `b"XBCH"` occurrences, validates the 24-byte header, bounds, version (`2` uncompressed `FSSM`, `1` and `3` zlib-compressed `FSSM`), and `FSSM` magic, and skips non-matching candidates. Covered by synthetic unit tests in `gfx10_translate::container::tests`.
 
 ### Changed

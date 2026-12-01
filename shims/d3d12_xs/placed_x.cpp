@@ -387,7 +387,24 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     // the target build makes the views of its menu textures this way, once per frame, and copies
     // them into its draws' tables. A texture view leaves the marker CreatePlacedShaderResourceViewX
     // leaves, so translated draws find it and read the texture's contents from title memory.
-    if (pc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) bx_console_mark_srv(dest.ptr, resource, host_desc);
+    if (pc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+        bx_console_mark_srv(dest.ptr, resource, host_desc);
+        return;
+    }
+    // On the console this view is a buffer descriptor in the title's memory: titles copy it into
+    // their draws' tables with plain stores, and scalar buffer loads read it like a constant buffer.
+    // Leave a marker of a constant view of its title memory, so the copy carries it and translated
+    // draws read the buffer's current contents (console_descriptors.cpp).
+    const uint64_t element = (pc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) || !pc.Buffer.StructureByteStride
+                                 ? 4
+                                 : pc.Buffer.StructureByteStride;
+    const uint64_t offset = pc.Buffer.FirstElement * element;
+    uint64_t bytes = static_cast<uint64_t>(pc.Buffer.NumElements) * element;
+    if (bytes > D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16) bytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
+    cbv.BufferLocation = resource->GetGPUVirtualAddress() + offset;
+    cbv.SizeInBytes = static_cast<UINT>((bytes + 255) & ~255ull);
+    if (bytes) bx_console_mark_cbv(dest.ptr, view_location(xbox_desc) + offset, cbv);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const D3D12_RESOURCE_DESC* resource_desc,

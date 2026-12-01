@@ -10,6 +10,7 @@ Guest execution uses original, purpose-built test programs. Commercial Xbox game
 remains unsupported.
 
 ### Fixed
+- **`d3d12_xs`: a buffer view made with `CreatePlacedRawShaderResourceViewX` reaches translated draws as a constant buffer.** The view wrote nothing into the title's 32-byte descriptor, so a title that copies it into a draw's table with plain stores copied zeros, and a console shader that reads it with scalar buffer loads (a constant buffer) read zeros. The view now leaves a marker of a constant view of its title memory, and translated draws get the buffer's current contents. New test `test_d3d12_console_raw_buffer_constants`.
 - **`gfx10-translate`: scan all `XBCH` candidates and support version 2/3 payloads** (#721). `container_code` previously stopped at the first `b"XBCH"` byte sequence in a container, so incidental `b"XBCH"` bytes earlier in the blob (for example in `STAT` or `DXIL` bitcode) caused it to read garbage sizes and fail with `XBCH record: compressed size past the end`. It now scans all `b"XBCH"` occurrences, validates the 24-byte header, bounds, version (`2` uncompressed `FSSM`, `1` and `3` zlib-compressed `FSSM`), and `FSSM` magic, and skips non-matching candidates. Covered by synthetic unit tests in `gfx10_translate::container::tests`.
 
 ### Changed

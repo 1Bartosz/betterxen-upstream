@@ -128,6 +128,8 @@ tbuffer_load_format_xyzw v[0:3], v4, s[0:3], 0 format:[BUF_FMT_16_16_FLOAT] idxe
 image_sample v[0:3], v[4:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
 image_sample v0, v[4:5], s[8:15], s[16:19] dmask:0x8 dim:SQ_RSRC_IMG_2D
 image_sample_lz v[0:1], v[2:3], s[8:15], s[16:19] dmask:0x3 dim:SQ_RSRC_IMG_2D
+image_sample v3, [v4, v7], s[20:27], s[36:39] dmask:0x1 dim:SQ_RSRC_IMG_2D
+image_sample_lz v[0:2], [v4, v9, v2], s[8:15], s[16:19] dmask:0x7 dim:SQ_RSRC_IMG_3D
 exp pos0, v0, v1, v2, v3 done
 exp mrt0, v0, v1, v2, v3 done vm
 exp mrt0, v0, off, off, off

@@ -29,7 +29,9 @@
  * CreatePlacedShaderResourceViewX (the PC description followed by the 8-byte resource location),
  * the two ways a title makes a view of a placed texture.
  * Each is drawn into its own target and read back; the expected image is the texel formula above,
- * independent of the shim. Without the copy the texture is empty and the draw is black.
+ * independent of the shim. Without the copy the texture is empty and the draw is black. A placed
+ * texture has one storage (#782): in round 2, a copy command out of each placed texture itself reads
+ * the same texels the draw did.
  *
  * Three rounds of the two draws:
  *   1. the linear texture's memory (one page) is PAGE_NOACCESS: its copy fails (logged), the
@@ -465,6 +467,7 @@ int main() {
     auto committed = slot<CreateCommittedFn>(dev, kDevCreateCommittedResource);
     void* targets[2] = {};
     void* readbacks[2] = {};
+    void* texture_readbacks[2] = {};   // copies out of the placed textures themselves (round 2)
     for (int i = 0; i < 2; ++i) {
         hr = committed(dev, &default_heap, D3D12_HEAP_FLAG_NONE, &target_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
                        __uuidof(ID3D12Resource), &targets[i]);
@@ -473,6 +476,9 @@ int main() {
         hr = committed(dev, &readback_heap, D3D12_HEAP_FLAG_NONE, &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                        __uuidof(ID3D12Resource), &readbacks[i]);
         CHECK(hr == S_OK && readbacks[i], "readback buffer %d hr=0x%08lx", i, static_cast<unsigned long>(hr));
+        hr = committed(dev, &readback_heap, D3D12_HEAP_FLAG_NONE, &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                       __uuidof(ID3D12Resource), &texture_readbacks[i]);
+        CHECK(hr == S_OK && texture_readbacks[i], "texture readback buffer %d hr=0x%08lx", i, static_cast<unsigned long>(hr));
     }
     void* upload = nullptr;
     buffer_desc.Width = 64 * 1024;
@@ -589,6 +595,20 @@ int main() {
             src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             slot<CopyTextureFn>(list, kListCopyTextureRegion)(list, &dst, 0, 0, 0, &src, nullptr);
         }
+        if (round == 2) {
+            // A copy command out of the placed texture itself, after a translated draw has read it:
+            // a placed texture has one storage, so the copy sees the same texels the draw did.
+            for (int i = 0; i < 2; ++i) {
+                D3D12_TEXTURE_COPY_LOCATION dst{};
+                dst.pResource = static_cast<ID3D12Resource*>(texture_readbacks[i]);
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, kSize, kSize, 1, kReadPitch};
+                D3D12_TEXTURE_COPY_LOCATION src{};
+                src.pResource = static_cast<ID3D12Resource*>(textures[i]);
+                src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                slot<CopyTextureFn>(list, kListCopyTextureRegion)(list, &dst, 0, 0, 0, &src, nullptr);
+            }
+        }
         CHECK(slot<CloseFn>(list, kListClose)(list) == S_OK, "round %d: list Close", round);
         void* lists[] = {list};
         slot<ExecuteFn>(queue, kQueueExecuteCommandLists)(queue, 1, lists);
@@ -626,6 +646,17 @@ int main() {
     if (!run_round(2)) return 1;
     check(2, 0, 0);
     check(2, 1, 0);
+    for (int i = 0; i < 2; ++i) {
+        static const char* names[2] = {"linear (0x100)", "tiled through XG (0x105)"};
+        void* result = nullptr;
+        hr = slot<MapFn>(texture_readbacks[i], kResMap)(texture_readbacks[i], 0, nullptr, &result);
+        CHECK(hr == S_OK && result, "texture readback %d Map hr=0x%08lx", i, static_cast<unsigned long>(hr));
+        if (!result) continue;
+        const unsigned wrong = wrong_pixels(static_cast<const uint8_t*>(result), names[i], 0);
+        CHECK(wrong == 0, "a copy command out of the %s texture itself reads its texels: %u of %u pixel(s) differ", names[i], wrong,
+              kSize * kSize);
+        slot<UnmapFn>(texture_readbacks[i], kResUnmap)(texture_readbacks[i], 0, nullptr);
+    }
     // Round 3: the title rewrites the linear texture; the tiled one is unchanged. After the check
     // interval a draw copies the changed texture again and not the other one.
     for (UINT y = 0; y < kSize; ++y) {
@@ -655,7 +686,8 @@ int main() {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
 
-    for (void* object : {view_heap, rtv_heap, upload, readbacks[1], readbacks[0], targets[1], targets[0], textures[1], textures[0],
+    for (void* object : {view_heap, rtv_heap, upload, texture_readbacks[1], texture_readbacks[0], readbacks[1], readbacks[0], targets[1],
+                         targets[0], textures[1], textures[0],
                          pipeline, root, fence, list, allocator, queue, dev}) {
         slot<ReleaseFn>(object, kRelease)(object);
     }

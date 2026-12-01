@@ -248,8 +248,6 @@ struct BxTextureUploads {
    backed-off interval); `host` itself for everything else, without `uploads`, and until a copy
    has been recorded (failures are logged). */
 ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads* uploads);
-/* Logs once when a copy command reads a texture whose contents are only in that side copy. */
-void bx_xbox_note_texture_copy_source(ID3D12Resource* source);
 
 /* Logs a host call that failed (`host_call_failed`), so a refusal is never silent. */
 void bx_xbox_log_host_failure(const char* iface, const char* method, HRESULT hr);

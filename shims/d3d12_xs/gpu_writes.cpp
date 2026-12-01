@@ -1,11 +1,25 @@
 /*
- * GPU value writes into title memory (ADR 0009): Write32/64BitValueBottomOfPipeX and
- * ...TopOfPipeX record "when the GPU reaches this point, store this value at this address".
- * On the console the address is title memory that the CPU polls. The host GPU cannot write
- * title memory, so each command list keeps its writes in recording order, and when a queue
- * executes lists that carry writes, it waits for the host GPU (an internal fence) and stores the
- * values from the CPU, in submission order, before the Execute call returns. Executes with
- * writes are therefore synchronous (logged once); executes without writes are not changed.
+ * GPU value writes and waits in title memory (ADR 0009, #773).
+ *
+ * Write32/64BitValueBottomOfPipeX and ...TopOfPipeX record "when the GPU reaches this point, store
+ * this value at this address"; Wait32/64BitValueX "the GPU waits here until the value at this
+ * address meets the comparison". On the console the address is title memory, and both take effect
+ * at their position in the command list. The host GPU can neither write nor read title memory, so:
+ *
+ *  - An Execute whose lists carry no writes or waits goes to the host unchanged.
+ *  - Otherwise the submission is split at list boundaries. A list's waits come before it: the
+ *    host queue waits on a fence (a fence slot itself when the address is one, or a fence this
+ *    file signals once the CPU sees the value in title memory). A list's writes come after it:
+ *    the queue signals a fence when it has finished the list, and the values are stored then.
+ *  - The stores and the memory checks are done by one worker thread per host queue, in
+ *    submission order, so the Execute call returns at once: CPU and GPU overlap as on the console.
+ *    A wait the worker cannot satisfy within 10 s is released anyway (logged), as is a GPU fence
+ *    that does not complete; a host queue never stays blocked for good.
+ *
+ * Accepted difference: inside one list, its waits are treated as being at its start and its
+ * writes at its end (a host command list cannot be split once recorded). A write is never seen
+ * before the work in front of it; a wait in a list on a write earlier in the same list is
+ * released after 10 s.
  */
 #include "xbox_facade.h"
 
@@ -13,8 +27,11 @@
 #include "title_memory.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -76,126 +93,206 @@ bool satisfied(const Write& w) {
     }
 }
 
-// A GPU wait on memory becomes a host queue Wait when the memory is a fence slot and the
-// comparison is >=; otherwise the CPU polls the memory before submitting (10 s limit, logged).
-void apply_wait(ID3D12CommandQueue* queue, const Write& w) {
+constexpr DWORD kLimitMs = 10000;
+
+void store(const Write& w) {
+    if (!writable(w.address, w.wide ? 8 : 4)) {
+        static std::atomic<int> bad{0};
+        if (bad.fetch_add(1) < 8) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "address 0x%llx is not writable title memory; value dropped",
+                          static_cast<unsigned long long>(w.address));
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes", detail);
+        }
+        return;
+    }
+    if (w.wide) {
+        reinterpret_cast<std::atomic<uint64_t>*>(w.address)->store(w.value, std::memory_order_release);
+    } else {
+        reinterpret_cast<std::atomic<uint32_t>*>(w.address)->store(static_cast<uint32_t>(w.value), std::memory_order_release);
+    }
+    ID3D12Fence* fence = nullptr;
+    if (w.wide && bx_xbox_fence_slot(w.address, &fence)) fence->Signal(w.value);
+}
+
+// Waits on the CPU for `w` to hold in title memory, without spinning a core: a few yields, then
+// 1 ms sleeps. False after kLimitMs.
+bool poll(const Write& w) {
+    const ULONGLONG start = GetTickCount64();
+    for (unsigned n = 0; !satisfied(w); ++n) {
+        if (GetTickCount64() - start > kLimitMs) return false;
+        if (n < 64) {
+            SwitchToThread();
+        } else {
+            Sleep(1);
+        }
+    }
+    return true;
+}
+
+// One per host queue that carried a write or a wait.
+struct QueueState {
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12Fence* gpu = nullptr;     // signalled by the queue after a list that carries writes
+    uint64_t gpu_value = 0;
+    ID3D12Fence* cpu = nullptr;     // signalled by the worker once a memory wait holds
+    uint64_t cpu_value = 0;
+    std::mutex submit;              // keeps one Execute's splits, signals and items together
+
+    struct Item {
+        bool is_wait = false;
+        uint64_t value = 0;         // gpu value to wait for (writes) or cpu value to signal (wait)
+        std::vector<Write> writes;  // in list order
+        Write wait{};
+    };
+    std::mutex items_lock;
+    std::condition_variable ready;
+    std::deque<Item> items;
+
+    void push(Item item) {
+        {
+            std::lock_guard<std::mutex> guard(items_lock);
+            items.push_back(std::move(item));
+        }
+        ready.notify_one();
+    }
+
+    void run() {
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        for (;;) {
+            Item item;
+            {
+                std::unique_lock<std::mutex> guard(items_lock);
+                ready.wait(guard, [this] { return !items.empty(); });
+                item = std::move(items.front());
+                items.pop_front();
+            }
+            if (item.is_wait) {
+                if (!poll(item.wait)) {
+                    char detail[128];
+                    std::snprintf(detail, sizeof(detail), "wait on 0x%llx not satisfied after 10 s; the queue goes on",
+                                  static_cast<unsigned long long>(item.wait.address));
+                    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_wait", detail);
+                }
+                cpu->Signal(item.value);
+                continue;
+            }
+            bool done = gpu->GetCompletedValue() >= item.value;
+            if (!done && event && SUCCEEDED(gpu->SetEventOnCompletion(item.value, event))) {
+                done = WaitForSingleObject(event, kLimitMs) == WAIT_OBJECT_0;
+            }
+            if (!done) {
+                bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes",
+                            "the host GPU did not finish a list carrying writes within 10 s; values stored anyway");
+            }
+            for (const Write& w : item.writes) store(w);
+        }
+    }
+};
+
+std::mutex g_states_lock;
+std::vector<QueueState*> g_states;   // never freed: a worker may still run for a queue being released
+
+QueueState* state_for(ID3D12CommandQueue* queue) {
+    std::lock_guard<std::mutex> guard(g_states_lock);
+    for (QueueState* s : g_states) {
+        if (s->queue == queue) return s;
+    }
+    ID3D12Device* device = nullptr;
+    if (FAILED(queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device)))) return nullptr;
+    auto* s = new QueueState;
+    s->queue = queue;
+    const bool ok =
+        SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&s->gpu))) &&
+        SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&s->cpu)));
+    device->Release();
+    if (!ok) {
+        if (s->gpu) s->gpu->Release();
+        if (s->cpu) s->cpu->Release();
+        delete s;
+        return nullptr;
+    }
+    std::thread([s] { s->run(); }).detach();
+    g_states.push_back(s);
+    return s;
+}
+
+// A list's wait, before the list: a host Wait on the fence slot itself when the address is one
+// and the comparison is >= on the whole value; otherwise on this queue's CPU fence, which the
+// worker signals once the value holds.
+void enqueue_wait(QueueState* s, const Write& w) {
     ID3D12Fence* fence = nullptr;
     if (w.wide && w.compare == D3D12_COMPARISON_FUNC_GREATER_EQUAL && w.mask == ~0ull && bx_xbox_fence_slot(w.address, &fence)) {
-        queue->Wait(fence, w.value);
+        s->queue->Wait(fence, w.value);
         return;
     }
     if (!writable(w.address, w.wide ? 8 : 4)) {
         bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_wait", "wait address is not title memory; wait skipped");
         return;
     }
-    const ULONGLONG start = GetTickCount64();
-    while (!satisfied(w)) {
-        if (GetTickCount64() - start > 10000) {
-            char detail[128];
-            std::snprintf(detail, sizeof(detail), "wait on 0x%llx not satisfied after 10 s; submitting anyway",
-                          static_cast<unsigned long long>(w.address));
-            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_wait", detail);
-            return;
-        }
-        SwitchToThread();
-    }
-}
-
-
-struct QueueFence {
-    ID3D12CommandQueue* queue;
-    ID3D12Fence* fence;
-    uint64_t value;
-};
-std::vector<QueueFence> g_fences;   // guarded by g_lock
-
-HRESULT wait_for_queue(ID3D12CommandQueue* queue) {
-    ID3D12Fence* fence = nullptr;
-    uint64_t value = 0;
-    {
-        std::lock_guard<std::mutex> guard(g_lock);
-        for (QueueFence& q : g_fences) {
-            if (q.queue == queue) {
-                fence = q.fence;
-                value = ++q.value;
-            }
-        }
-        if (!fence) {
-            ID3D12Device* device = nullptr;
-            if (FAILED(queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device)))) return E_FAIL;
-            const HRESULT hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
-            device->Release();
-            if (FAILED(hr)) return hr;
-            value = 1;
-            g_fences.push_back({queue, fence, value});
-        }
-    }
-    HRESULT hr = queue->Signal(fence, value);
-    if (FAILED(hr)) return hr;
-    if (fence->GetCompletedValue() >= value) return S_OK;
-    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!event) return E_OUTOFMEMORY;
-    hr = fence->SetEventOnCompletion(value, event);
-    if (SUCCEEDED(hr) && WaitForSingleObject(event, 10000) != WAIT_OBJECT_0) hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
-    CloseHandle(event);
-    return hr;
+    QueueState::Item item;
+    item.is_wait = true;
+    item.value = ++s->cpu_value;
+    item.wait = w;
+    s->queue->Wait(s->cpu, item.value);
+    s->push(std::move(item));
 }
 
 void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     auto* queue = bx_xbox_host<ID3D12CommandQueue>(self);
     BxXboxUnwrapArray<ID3D12CommandList> host(lists, count);
     if (!host.ok()) return;
-    std::vector<Write> pending;
+    std::vector<std::vector<Write>> ops(count);
+    bool any = false;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         for (UINT i = 0; i < count; ++i) {
             if (ListWrites* entry = find_locked(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host.data()[i])))) {
-                pending.insert(pending.end(), entry->writes.begin(), entry->writes.end());
+                ops[i] = entry->writes;
+                any = any || !ops[i].empty();
             }
         }
     }
     bx_xbox_sync_mapped_buffers();
     bx_xbox_refresh_bound_memory(host.data(), count);
     bx_console_submit(queue, host.data(), count);
-    for (const Write& w : pending) {
-        if (w.wait) apply_wait(queue, w);
+    QueueState* s = any ? state_for(queue) : nullptr;
+    if (!s) {
+        if (any) bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes", "no fences for this queue; writes and waits dropped");
+        queue->ExecuteCommandLists(count, host.data());
+        return;
     }
-    queue->ExecuteCommandLists(count, host.data());
-    bool any_write = false;
-    for (const Write& w : pending) any_write = any_write || !w.wait;
-    if (!any_write) return;
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) {
         bx_log_emit(BX_LOG_INFO, "d3d12_xs", "gpu_value_writes",
-                    "executes carrying Write*BitValue*X wait for the host GPU, then store the values in title memory");
+                    "submissions with Write*/Wait*BitValue*X are split at their lists: waits hold the host queue, "
+                    "writes are stored when the host GPU has finished their list");
     }
-    const HRESULT hr = wait_for_queue(queue);
-    if (FAILED(hr)) {
-        char detail[96];
-        std::snprintf(detail, sizeof(detail), "waiting for the host GPU failed hr=0x%08lx; values still written",
-                      static_cast<unsigned long>(hr));
-        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes", detail);
-    }
-    for (const Write& w : pending) {
-        if (w.wait) continue;
-        if (!writable(w.address, w.wide ? 8 : 4)) {
-            static std::atomic<int> bad{0};
-            if (bad.fetch_add(1) < 8) {
-                char detail[96];
-                std::snprintf(detail, sizeof(detail), "address 0x%llx is not writable title memory; value dropped",
-                              static_cast<unsigned long long>(w.address));
-                bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes", detail);
+    std::lock_guard<std::mutex> guard(s->submit);
+    UINT start = 0;
+    for (UINT i = 0; i < count; ++i) {
+        bool has_wait = false, has_write = false;
+        for (const Write& w : ops[i]) (w.wait ? has_wait : has_write) = true;
+        if (has_wait) {
+            if (i > start) queue->ExecuteCommandLists(i - start, host.data() + start);
+            start = i;
+            for (const Write& w : ops[i]) {
+                if (w.wait) enqueue_wait(s, w);
             }
-            continue;
         }
-        if (w.wide) {
-            reinterpret_cast<std::atomic<uint64_t>*>(w.address)->store(w.value, std::memory_order_release);
-        } else {
-            reinterpret_cast<std::atomic<uint32_t>*>(w.address)->store(static_cast<uint32_t>(w.value), std::memory_order_release);
+        if (has_write) {
+            queue->ExecuteCommandLists(i + 1 - start, host.data() + start);
+            start = i + 1;
+            QueueState::Item item;
+            item.value = ++s->gpu_value;
+            for (const Write& w : ops[i]) {
+                if (!w.wait) item.writes.push_back(w);
+            }
+            queue->Signal(s->gpu, item.value);
+            s->push(std::move(item));
         }
-        ID3D12Fence* fence = nullptr;
-        if (w.wide && bx_xbox_fence_slot(w.address, &fence)) fence->Signal(w.value);
     }
+    if (start < count) queue->ExecuteCommandLists(count - start, host.data() + start);
 }
 
 } // namespace

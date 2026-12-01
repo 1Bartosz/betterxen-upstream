@@ -48,8 +48,8 @@ ULONG64 page_offset(const Page* page) {
 //
 // In a reservation a view is recorded first and mapped when the slot is first touched (#754): each
 // MapViewOfFile3 is a Wine server round trip whose cost grows with the number of views in the
-// process, and a title maps far more pages than it touches (the target build: about 120,000 pages
-// mapped, about 20,000 touched in two minutes). Until then the slot is still a placeholder, so a touch faults, and
+// process, and a title maps far more pages than it touches (the target build: 135,040 pages
+// mapped, fewer than 20,480 touched in two minutes). Until then the slot is still a placeholder, so a touch faults, and
 // xmem's vectored exception handler maps the slot and resumes the instruction (lazy_fault).
 struct View {
     Page* page;

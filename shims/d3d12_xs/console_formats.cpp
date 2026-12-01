@@ -100,23 +100,32 @@ D3D12_RESOURCE_DESC as_desc(const D3D12_RESOURCE_DESC1& d) {
     return out;
 }
 
-/* Allocation info for descriptions that include a console texture layout. The console sizes come
-   from the GDK's XG (gdk_xg.h); other descriptions keep the host's answer, one at a time. The
+/* Descriptions the GDK's XG answers: an explicit console layout, or a texture left at
+   D3D12_TEXTURE_LAYOUT_UNKNOWN, which selects the console's default tiling. A title sizes its loads
+   from these answers (#708: a 128x4 RGBA16 texture is 16 KB in 4 KB tiles; the host's 4 KB answer
+   made it request a quarter of the compressed chunk). Buffers and the PC layouts (row major,
+   64 KB swizzles) keep the host's answer. */
+bool xg_sized(const D3D12_RESOURCE_DESC& desc) {
+    return bx_is_console_texture_layout(desc) || bx_is_console_default_texture(desc);
+}
+
+/* Allocation info for descriptions that include a console texture (xg_sized). The console sizes
+   come from the GDK's XG (gdk_xg.h); other descriptions keep the host's answer, one at a time. The
    total follows Direct3D 12: each resource at its alignment, in order; the total alignment is the
-   largest. Returns false (the host answers everything) when no description has a console layout
+   largest. Returns false (the host answers everything) when no description is a console texture
    or XG is not loaded. */
 template <typename Desc>
 bool console_allocation(ID3D12Device* device, UINT mask, UINT count, const Desc* descs, D3D12_RESOURCE_ALLOCATION_INFO* total,
                         D3D12_RESOURCE_ALLOCATION_INFO1* each, const char* method) {
     if (!descs || !count || !bx_gdk_xg_available()) return false;
     bool any = false;
-    for (UINT i = 0; i < count && !any; ++i) any = bx_is_console_texture_layout(as_desc(descs[i]));
+    for (UINT i = 0; i < count && !any; ++i) any = xg_sized(as_desc(descs[i]));
     if (!any) return false;
     uint64_t offset = 0, max_alignment = 0;
     for (UINT i = 0; i < count; ++i) {
         const D3D12_RESOURCE_DESC desc = as_desc(descs[i]);
         uint64_t size = 0, alignment = 0;
-        if (!bx_is_console_texture_layout(desc) || !bx_gdk_xg_layout_size(desc, &size, &alignment)) {
+        if (!xg_sized(desc) || !bx_gdk_xg_layout_size(desc, &size, &alignment)) {
             D3D12_RESOURCE_DESC host = desc;
             if (bx_is_console_only_format(host.Format)) host.Format = bx_host_resource_format(host.Format);
             if (bx_is_console_texture_layout(host)) host.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;

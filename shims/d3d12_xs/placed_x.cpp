@@ -17,6 +17,7 @@
  */
 #include "console_formats.h"
 #include "xbox_facade.h"
+#include "title_memory.h"
 
 #include <atomic>
 #include <cstdio>
@@ -75,17 +76,7 @@ bool remember(const Shadow& shadow) {
 }
 
 bool readable(const void* p, uint64_t size) {
-    auto cursor = reinterpret_cast<uintptr_t>(p);
-    const uintptr_t end = cursor + size;
-    while (cursor < end) {
-        MEMORY_BASIC_INFORMATION region{};
-        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &region, sizeof(region)) || region.State != MEM_COMMIT
-            || (region.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
-            return false;
-        }
-        cursor = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
-    }
-    return true;
+    return bx_title_memory_present(reinterpret_cast<uintptr_t>(p), size);
 }
 
 HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURCE_DESC& desc, const char* method,
@@ -422,17 +413,10 @@ struct PagePool {
 
 PagePool* g_pools = nullptr;   // guarded by g_lock
 
+// Every page is present: committed, or mapped by xmem and not touched yet (#754). Checking maps
+// nothing, so registering a pool of 100,000 pages does not map them.
 bool fully_mapped(uint64_t address, uint64_t size) {
-    auto cursor = static_cast<uintptr_t>(address);
-    const uintptr_t end = cursor + static_cast<uintptr_t>(size);
-    while (cursor < end) {
-        MEMORY_BASIC_INFORMATION region{};
-        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &region, sizeof(region)) || region.State != MEM_COMMIT) {
-            return false;
-        }
-        cursor = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
-    }
-    return true;
+    return bx_title_memory_present(address, size);
 }
 
 } // namespace

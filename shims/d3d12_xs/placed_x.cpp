@@ -387,9 +387,19 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     // their draws' tables with plain stores, and scalar buffer loads read it like a constant buffer.
     // Leave a marker of a constant view of its title memory, so the copy carries it and translated
     // draws read the buffer's current contents (console_descriptors.cpp).
-    const uint64_t element = (pc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) || !pc.Buffer.StructureByteStride
-                                 ? 4
-                                 : pc.Buffer.StructureByteStride;
+    // Bytes per element: 4 for a raw view, the stride for a structured one, the format's size for a
+    // typed one (16 for R32G32B32A32_FLOAT). A typed view of a format without a known size, or of a
+    // block-compressed one, gets no marker.
+    uint64_t element = 4;
+    if (!(pc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW)) {
+        if (pc.Buffer.StructureByteStride) {
+            element = pc.Buffer.StructureByteStride;
+        } else {
+            bool block = false;
+            element = bx_texture_element_bytes(pc.Format, &block);
+            if (!element || block) return;
+        }
+    }
     const uint64_t offset = pc.Buffer.FirstElement * element;
     uint64_t bytes = static_cast<uint64_t>(pc.Buffer.NumElements) * element;
     if (bytes > D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16) bytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;

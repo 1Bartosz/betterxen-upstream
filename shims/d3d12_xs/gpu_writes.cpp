@@ -10,6 +10,7 @@
 #include "xbox_facade.h"
 
 #include "console_pipelines.h"
+#include "title_memory.h"
 
 #include <atomic>
 #include <cstdio>
@@ -43,10 +44,7 @@ ListWrites* find_locked(ID3D12GraphicsCommandList* list) {
 }
 
 bool writable(uint64_t address, size_t size) {
-    MEMORY_BASIC_INFORMATION region{};
-    if (!VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof(region)) || region.State != MEM_COMMIT) return false;
-    constexpr DWORD kWritable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    return (region.Protect & kWritable) && address + size <= reinterpret_cast<uint64_t>(region.BaseAddress) + region.RegionSize;
+    return bx_title_memory_present(address, size, true);
 }
 
 void record(void* self, const Write& op) {

@@ -9,6 +9,14 @@ exact revision and known limitations.
 Guest execution uses original, purpose-built test programs. Commercial Xbox game execution
 remains unsupported.
 
+### Added
+- **Ghidra first: unimplemented calls name their callers, and `bx-cli ghidra` finds the function.**
+  - `runtime_veh` logs a `stub_caller` event once for each unimplemented call (signature, stub, direct caller): the stub, its caller and one more frame, as `module+offset`. The stub's own event is unchanged, so report signatures don't change.
+  - `bx-cli report` lists those caller chains under each unimplemented call.
+  - `bx-cli ghidra <module> <offset>` (or `<module+offset>`) names the function holding that offset in the configured Ghidra results (`exports/<program>/functions.csv`, image base from `sections.csv`) and its decompiled file.
+  - AGENTS.md Step 3.2 and the working method's new "Order of lookup" say to look the call up in the Ghidra results before instrumenting or running the build again. Ghidra's rank as a source of truth is unchanged.
+  - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
+
 ### Fixed
 - **`d3d12_xs`: a compute pipeline the host cannot make comes back as the logged null pipeline, so the target build no longer exits with status 5 on its next dispatch** (#722). Console compute shaders are not translated yet (#746), and `CreateComputePipelineStateX` returned `E_NOTIMPL` unless `BX_NULL_RENDER=1` was set. The target build keeps the shader program it was making even then, with no pipeline in it, and the next dispatch through that program read inside the missing pipeline (call-site observation). Refused compute pipelines now return the null pipeline whatever `BX_NULL_RENDER` says, logged as before (`pipeline_refused ... null pipeline returned`); dispatches with it are skipped and logged, as every untranslated dispatch is. Serialized and derived pipelines still fail. New test `test_d3d12_compute_placeholder`.
 - **`d3d12_xs.dll`: a placed texture has one host storage; host resources for title memory are released** (#782, #745).

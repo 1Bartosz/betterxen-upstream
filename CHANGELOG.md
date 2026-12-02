@@ -18,6 +18,16 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **`d3d12_xs`: host memory for read-only placed textures is mapped at first use** (#782).
+  - **Before:** every texture a title placed got a full host copy at once. On the target build's Series S runs, 23,105 live host textures held 5.9 GB while translated draws read 16 of them (24 MB).
+  - **Now:** a read-only 2D texture of at least 64 KiB (not a render target, depth-stencil or UAV texture) is a reserved resource with no memory. One heap holding all its tiles is mapped:
+    - when its contents are first uploaded for a draw, on the submitting queue ahead of the upload;
+    - or when a title's `CopyTextureRegion(X)`, `CopyResource` or `ResolveSubresource` writes it, on a queue of the shim's own, waited for.
+  - **Unchanged:** the resource and its views stay the same, and unmapped tiles read as zero, as a texture never filled did before. The memory is released with the texture.
+  - **Measured:** on D3DMetal, 2,000 unmapped 1024×1024 BC1 textures add 9 MB, and 1.3 GB once mapped. On a Series S run of the target build the footprint at 2 minutes was 7.2 GB, against 12 GB before.
+  - **Settings:** `BX_LAZY_TEXTURES=0` restores committed textures; `BX_LAZY_TEXTURES_MIN` changes the 64 KiB threshold.
+  - **Generated tables:** `CopyResource` and `ResolveSubresource` now go through hand-written slots, regenerated with `gen_xbox_tables.py`.
+  - **Tests:** new `test_d3d12_lazy_texture_memory`, which also fails when a copy into a texture without memory is not mapped first; new `test_d3d12_console_texture_contents_reserved`, the texture-contents test with every texture reserved.
 - **`d3d12_xs`: a compute pipeline the host cannot make comes back as the logged null pipeline, so the target build no longer exits with status 5 on its next dispatch** (#722). Console compute shaders are not translated yet (#746), and `CreateComputePipelineStateX` returned `E_NOTIMPL` unless `BX_NULL_RENDER=1` was set. The target build keeps the shader program it was making even then, with no pipeline in it, and the next dispatch through that program read inside the missing pipeline (call-site observation). Refused compute pipelines now return the null pipeline whatever `BX_NULL_RENDER` says, logged as before (`pipeline_refused ... null pipeline returned`); dispatches with it are skipped and logged, as every untranslated dispatch is. Serialized and derived pipelines still fail. New test `test_d3d12_compute_placeholder`.
 - **`d3d12_xs.dll`: a placed texture has one host storage; host resources for title memory are released** (#782, #745).
   - **One storage per texture.** A texture placed in title memory now gets its contents uploaded into its host shadow itself, not into a side copy. On the console a placed texture has one storage, and now every view and copy command of it sees the texels; before, only views resolved for translated draws did, and copy commands read an empty texture. Read-only shadows are made with simultaneous access, so the upload promotes them from COMMON without barriers that contradict the title's own. A drawn texture no longer occupies a second host texture.

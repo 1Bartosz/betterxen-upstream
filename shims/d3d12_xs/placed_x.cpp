@@ -27,6 +27,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -47,7 +48,132 @@ struct Shadow {
     bool implicit = false;         // made for a view of placed memory (implicit_shadow); owned by this table
     bool simultaneous = false;     // texture made with D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
     uint64_t span = 0;             // implicit: the bytes of title memory the resource covers
+    bool reserved = false;         // texture made as a reserved resource: memory mapped at first use
 };
+
+/*
+ * Texture memory on first use (#782). The host copy of every texture a title places costs as much
+ * as the texture, but only the textures a draw reads ever get contents: on the target build's
+ * Series S runs, 23,105 live host textures held 5.9 GB while translated draws read 16 of them
+ * (24 MB). A read-only 2D texture of at least 64 KiB is therefore made as a reserved resource (no
+ * memory: 2,000 unmapped 1024x1024 BC1 textures add 9 MB on D3DMetal, mapped 1.3 GB). Its memory,
+ * one heap holding every tile, is mapped when its contents are first uploaded for a draw (on the
+ * submitting queue, ahead of the upload) or when a title's GPU copy or resolve writes it (on a
+ * queue of this layer's own, waited for). The resource and every view of it stay the same. Unmapped
+ * tiles read as zero, as a texture never filled did before. BX_LAZY_TEXTURES=0 makes every texture
+ * committed, as before.
+ */
+constexpr uint64_t kLazyTextureMinBytes = 64 * 1024;
+
+/* The smallest texture made reserved: 64 KiB, one tile, unless BX_LAZY_TEXTURES_MIN (bytes) says
+   otherwise (a conformance test uses 0 to put small textures on this path). */
+uint64_t lazy_texture_min_bytes() {
+    static const uint64_t min = [] {
+        char v[24] = {};
+        const DWORD n = GetEnvironmentVariableA("BX_LAZY_TEXTURES_MIN", v, sizeof(v));
+        return n > 0 && n < sizeof(v) ? std::strtoull(v, nullptr, 10) : kLazyTextureMinBytes;
+    }();
+    return min;
+}
+
+bool lazy_textures_enabled() {
+    static const bool on = [] {
+        char v[4] = {};
+        return !(GetEnvironmentVariableA("BX_LAZY_TEXTURES", v, sizeof(v)) > 0 && v[0] == '0');
+    }();
+    return on;
+}
+
+struct TextureMemory {
+    ID3D12Heap* heap = nullptr;   // null until mapped
+    uint64_t bytes = 0;
+};
+std::mutex g_memory_lock;
+std::unordered_map<const void*, TextureMemory> g_texture_memory;   // reserved host texture -> its memory
+std::atomic<uint64_t> g_reserved_made{0}, g_mapped_count{0}, g_mapped_bytes{0};
+
+void note_texture_memory(const char* what) {
+    const uint64_t n = g_mapped_count.load();
+    char detail[200];
+    std::snprintf(detail, sizeof(detail), "%s; reserved=%llu mapped=%llu mapped_bytes=%llu", what,
+                  static_cast<unsigned long long>(g_reserved_made.load()), static_cast<unsigned long long>(n),
+                  static_cast<unsigned long long>(g_mapped_bytes.load()));
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "texture_memory", detail);
+}
+
+/* Maps one heap behind every tile of reserved texture `host` on `queue`, once. g_memory_lock held. */
+HRESULT map_texture_memory_locked(ID3D12CommandQueue* queue, ID3D12Resource* host, TextureMemory& memory) {
+    if (memory.heap) return S_FALSE;
+    ID3D12Device* device = nullptr;
+    if (FAILED(host->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device) return E_FAIL;
+    const D3D12_RESOURCE_DESC desc = host->GetDesc();
+    const UINT slices = desc.DepthOrArraySize ? desc.DepthOrArraySize : 1;
+    const UINT mips = desc.MipLevels ? desc.MipLevels : 1;
+    UINT total = 0, count = mips * slices;
+    D3D12_PACKED_MIP_INFO packed{};
+    D3D12_TILE_SHAPE shape{};
+    std::vector<D3D12_SUBRESOURCE_TILING> tiling(count);
+    device->GetResourceTiling(host, &total, &packed, &shape, &count, 0, tiling.data());
+    D3D12_HEAP_DESC heap_desc{};
+    heap_desc.SizeInBytes = static_cast<UINT64>(total) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+    heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+    ID3D12Heap* heap = nullptr;
+    HRESULT hr = total ? device->CreateHeap(&heap_desc, __uuidof(ID3D12Heap), reinterpret_cast<void**>(&heap)) : E_FAIL;
+    device->Release();
+    if (FAILED(hr) || !heap) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+    // One region per standard subresource, and one per array slice for its packed mips; the heap's
+    // tiles follow in that order.
+    std::vector<D3D12_TILED_RESOURCE_COORDINATE> coords;
+    std::vector<D3D12_TILE_REGION_SIZE> sizes;
+    UINT used = 0;
+    for (UINT slice = 0; slice < slices; ++slice) {
+        for (UINT mip = 0; mip < mips; ++mip) {
+            const UINT sub = slice * mips + mip;
+            D3D12_TILE_REGION_SIZE size{};
+            if (mip < packed.NumStandardMips) {
+                size.NumTiles = tiling[sub].WidthInTiles * tiling[sub].HeightInTiles * tiling[sub].DepthInTiles;
+            } else if (mip == packed.NumStandardMips && packed.NumPackedMips) {
+                size.NumTiles = packed.NumTilesForPackedMips;
+            } else {
+                continue;
+            }
+            if (!size.NumTiles) continue;
+            coords.push_back(D3D12_TILED_RESOURCE_COORDINATE{0, 0, 0, sub});
+            sizes.push_back(size);
+            used += size.NumTiles;
+        }
+    }
+    if (used > total) {
+        heap->Release();
+        return E_UNEXPECTED;
+    }
+    const D3D12_TILE_RANGE_FLAGS flags = D3D12_TILE_RANGE_FLAG_NONE;
+    const UINT start = 0, range = used;
+    queue->UpdateTileMappings(host, static_cast<UINT>(coords.size()), coords.data(), sizes.data(), heap, 1, &flags, &start,
+                              &range, D3D12_TILE_MAPPING_FLAG_NONE);
+    memory.heap = heap;
+    memory.bytes = heap_desc.SizeInBytes;
+    const uint64_t before = g_mapped_count.fetch_add(1);
+    g_mapped_bytes += memory.bytes;
+    // Logged for the first 16 mappings, then whenever the count passes a power of two.
+    if (before < 16 || (before & (before + 1)) == 0) note_texture_memory("texture memory mapped at first use");
+    return S_OK;
+}
+
+/* The memory of a reserved texture being released (or of a texture this layer drops). */
+void release_texture_memory(const void* host) {
+    ID3D12Heap* heap = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_memory_lock);
+        auto it = g_texture_memory.find(host);
+        if (it == g_texture_memory.end()) return;
+        heap = it->second.heap;
+        if (heap) g_mapped_bytes -= it->second.bytes;
+        g_texture_memory.erase(it);
+    }
+    if (heap) heap->Release();
+}
 
 // Copies between a buffer's title memory and its host resource, when the host is CPU-mappable.
 bool copy_buffer(const Shadow& s, bool to_host, uint64_t begin, uint64_t end) {
@@ -117,10 +243,46 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
     const bool simultaneous = !buffer && host_desc.SampleDesc.Count <= 1 && !(static_cast<UINT>(host_desc.Flags) & kGpuWrites);
     if (simultaneous) host_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     ID3D12Resource* resource = nullptr;
-    HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &host_desc, D3D12_RESOURCE_STATE_COMMON,
-                                                 nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resource));
-    bool made_simultaneous = simultaneous && SUCCEEDED(hr);
-    if (simultaneous && FAILED(hr)) {   // the host refuses the flag: without it, uploads use barriers from COMMON
+    HRESULT hr = E_FAIL;
+    bool made_simultaneous = false;
+    bool reserved = false;
+    // A read-only 2D texture of at least 64 KiB: reserved, its memory mapped at first use.
+    if (simultaneous && lazy_textures_enabled() && host_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        host_desc.SampleDesc.Count <= 1) {
+        const UINT subs = (host_desc.MipLevels ? host_desc.MipLevels : 1) * (host_desc.DepthOrArraySize ? host_desc.DepthOrArraySize : 1);
+        UINT64 packed_bytes = 0;
+        device->GetCopyableFootprints(&host_desc, 0, subs, 0, nullptr, nullptr, nullptr, &packed_bytes);
+        if (packed_bytes >= lazy_texture_min_bytes()) {
+            D3D12_RESOURCE_DESC reserved_desc = host_desc;
+            reserved_desc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+            hr = device->CreateReservedResource(&reserved_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
+                                                reinterpret_cast<void**>(&resource));
+            made_simultaneous = SUCCEEDED(hr);
+            if (FAILED(hr)) {
+                reserved_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(reserved_desc.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+                hr = device->CreateReservedResource(&reserved_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
+                                                    reinterpret_cast<void**>(&resource));
+            }
+            reserved = SUCCEEDED(hr) && resource;
+            if (!reserved) {
+                static std::atomic<bool> noted{false};
+                if (!noted.exchange(true)) {
+                    char detail[160];
+                    std::snprintf(detail, sizeof(detail), "the host refused a reserved texture (hr=0x%08lx); textures are committed",
+                                  static_cast<unsigned long>(hr));
+                    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "texture_memory", detail);
+                }
+            } else if (g_reserved_made.fetch_add(1) == 0) {
+                note_texture_memory("read-only textures of 64 KiB or more are reserved; memory is mapped at first use");
+            }
+        }
+    }
+    if (!reserved) {
+        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &host_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                             __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resource));
+        made_simultaneous = simultaneous && SUCCEEDED(hr);
+    }
+    if (simultaneous && !reserved && FAILED(hr)) {   // the host refuses the flag: without it, uploads use barriers from COMMON
         static std::atomic<bool> noted{false};
         if (!noted.exchange(true)) {
             bx_log_emit(BX_LOG_WARN, "d3d12_xs", "placed_x_shadow", "the host refuses simultaneous access on a texture; made without it");
@@ -154,7 +316,13 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
     }
     Shadow record{resource, title_va, desc.Width, buffer, desc, 0};
     record.simultaneous = made_simultaneous;
+    record.reserved = reserved;
+    if (reserved) {
+        std::lock_guard<std::mutex> guard(g_memory_lock);
+        g_texture_memory[resource] = TextureMemory{};
+    }
     if (!remember(record)) {
+        release_texture_memory(resource);
         resource->Release();
         return E_OUTOFMEMORY;
     }
@@ -483,6 +651,7 @@ void sweep_implicit() {
     for (ID3D12Resource* host : release) {
         bx_console_forget_resource(host);
         host->Release();
+        release_texture_memory(host);
     }
     const uint64_t before = g_implicit_released_total.fetch_add(release.size());
     const uint64_t after = before + release.size();
@@ -737,6 +906,52 @@ bool bx_xbox_title_memory_attach(ID3D12Resource* host, uint64_t title_va, uint64
                      attributes});
 }
 
+void bx_xbox_texture_memory_for_write(ID3D12Resource* host) {
+    if (!host) return;
+    {
+        std::lock_guard<std::mutex> guard(g_memory_lock);
+        auto it = g_texture_memory.find(host);
+        if (it == g_texture_memory.end() || it->second.heap) return;
+    }
+    // A GPU write into a reserved texture without memory would be dropped. The title's list runs
+    // later on a queue of its own, so the mapping is made on this layer's queue and waited for.
+    static std::mutex queue_lock;
+    static ID3D12CommandQueue* queue = nullptr;
+    static ID3D12Fence* fence = nullptr;
+    static UINT64 value = 0;
+    std::lock_guard<std::mutex> serial(queue_lock);
+    if (!queue) {
+        ID3D12Device* device = nullptr;
+        if (SUCCEEDED(host->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) && device) {
+            D3D12_COMMAND_QUEUE_DESC qd{};
+            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            if (FAILED(device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue)))) queue = nullptr;
+            if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence)))) fence = nullptr;
+            device->Release();
+        }
+    }
+    HRESULT hr = E_FAIL;
+    if (queue && fence) {
+        std::lock_guard<std::mutex> guard(g_memory_lock);
+        auto it = g_texture_memory.find(host);
+        hr = it == g_texture_memory.end() ? S_FALSE : map_texture_memory_locked(queue, host, it->second);
+    }
+    if (hr == S_OK) {
+        queue->Signal(fence, ++value);
+        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (done && SUCCEEDED(fence->SetEventOnCompletion(value, done))) WaitForSingleObject(done, 2000);
+        if (done) CloseHandle(done);
+    } else if (FAILED(hr)) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 8) {
+            char detail[160];
+            std::snprintf(detail, sizeof(detail), "texture memory for a GPU write not mapped (hr=0x%08lx); the write is lost",
+                          static_cast<unsigned long>(hr));
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "texture_memory", detail);
+        }
+    }
+}
+
 ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads* uploads) {
     if (!uploads || !uploads->list) return host;
     Shadow shadow{};
@@ -819,6 +1034,26 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
                                   known.rows.data(), static_cast<UINT>(known.footprints.size()), &subresources);
         }
     }
+    if (hr == S_OK && shadow.reserved) {
+        // Texture memory on first use: mapped on the submitting queue, which executes the upload
+        // list after it.
+        HRESULT mapped = E_FAIL;
+        if (uploads->queue) {
+            std::lock_guard<std::mutex> guard(g_memory_lock);
+            auto it = g_texture_memory.find(host);
+            mapped = it == g_texture_memory.end() ? E_UNEXPECTED : map_texture_memory_locked(uploads->queue, host, it->second);
+        }
+        if (FAILED(mapped)) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 8) {
+                char detail[160];
+                std::snprintf(detail, sizeof(detail), "texture memory not mapped (hr=0x%08lx); contents not uploaded",
+                              static_cast<unsigned long>(mapped));
+                bx_log_emit(BX_LOG_WARN, "d3d12_xs", "texture_memory", detail);
+            }
+            hr = mapped;
+        }
+    }
     if (hr == S_OK) {
         ID3D12GraphicsCommandList* list = uploads->list;
         // A simultaneous-access shadow is promoted from COMMON by the copy and decays back after
@@ -896,6 +1131,7 @@ void bx_xbox_placed_forget(IUnknown* host) {
             g_texture_uploads.erase(upload);
         }
     }
+    release_texture_memory(host);
     if (gone.title_attributes) XMemFree(reinterpret_cast<void*>(gone.title_va), gone.title_attributes);
 }
 

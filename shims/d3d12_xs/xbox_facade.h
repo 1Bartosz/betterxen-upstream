@@ -248,8 +248,6 @@ struct BxTextureUploads {
    backed-off interval); `host` itself for everything else, without `uploads`, and until a copy
    has been recorded (failures are logged). */
 ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads* uploads);
-/* Logs once when a copy command reads a texture whose contents are only in that side copy. */
-void bx_xbox_note_texture_copy_source(ID3D12Resource* source);
 
 /* Logs a host call that failed (`host_call_failed`), so a refusal is never silent. */
 void bx_xbox_log_host_failure(const char* iface, const char* method, HRESULT hr);
@@ -466,6 +464,9 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Reso
                                                            D3D12_CPU_DESCRIPTOR_HANDLE dest);
 /* Drops the shadow record of a destroyed resource. */
 void bx_xbox_placed_forget(IUnknown* host);
+/* gpu_writes.cpp, at each ExecuteCommandLists: counts submissions and releases implicit shadows
+   retired long enough ago (placed_x.cpp). */
+void bx_xbox_placed_note_submission();
 
 /* Command-list slots whose structures carry interface pointers, unwrapped before the host call.
    The Xbox ResourceBarrier also returns the actions it took; 0 is returned. */

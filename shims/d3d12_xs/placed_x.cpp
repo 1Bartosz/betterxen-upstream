@@ -44,6 +44,9 @@ struct Shadow {
     D3D12_RESOURCE_DESC desc;
     ULONGLONG title_attributes;    // non-zero: title_va came from XMemAlloc and is freed with the resource
     int mapped = 0;                // outstanding Map calls on title memory (buffers)
+    bool implicit = false;         // made for a view of placed memory (implicit_shadow); owned by this table
+    bool simultaneous = false;     // texture made with D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+    uint64_t span = 0;             // implicit: the bytes of title memory the resource covers
 };
 
 // Copies between a buffer's title memory and its host resource, when the host is CPU-mappable.
@@ -106,9 +109,26 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
         bx_note_console_format(desc.Format, "CreatePlacedResourceX");
         host_desc.Format = bx_host_resource_format(desc.Format);
     }
+    // A texture the GPU never writes gets its contents from title memory, uploaded into it by the
+    // shim (bx_xbox_texture_contents). Simultaneous access lets that copy promote the texture from
+    // COMMON without barriers of the shim's own against the states the title's barriers name.
+    constexpr UINT kGpuWrites = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const bool simultaneous = !buffer && host_desc.SampleDesc.Count <= 1 && !(static_cast<UINT>(host_desc.Flags) & kGpuWrites);
+    if (simultaneous) host_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     ID3D12Resource* resource = nullptr;
     HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &host_desc, D3D12_RESOURCE_STATE_COMMON,
                                                  nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resource));
+    bool made_simultaneous = simultaneous && SUCCEEDED(hr);
+    if (simultaneous && FAILED(hr)) {   // the host refuses the flag: without it, uploads use barriers from COMMON
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true)) {
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "placed_x_shadow", "the host refuses simultaneous access on a texture; made without it");
+        }
+        host_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(host_desc.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &host_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                             __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resource));
+    }
     char detail[224];
     std::snprintf(detail, sizeof(detail), "%s title_va=0x%llx dim=%d width=%llu height=%u format=%d hr=0x%08lx",
                   method, static_cast<unsigned long long>(title_va), static_cast<int>(desc.Dimension),
@@ -132,7 +152,9 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
         // Contents are copied only for views of translated draws (bx_xbox_texture_contents).
         BX_STUB_LOG("d3d12_xs.dll", "CreatePlacedResourceX(texture contents)");
     }
-    if (!remember({resource, title_va, desc.Width, buffer, desc, 0})) {
+    Shadow record{resource, title_va, desc.Width, buffer, desc, 0};
+    record.simultaneous = made_simultaneous;
+    if (!remember(record)) {
         resource->Release();
         return E_OUTOFMEMORY;
     }
@@ -156,17 +178,63 @@ bool same_shape(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
            a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels && a.Format == b.Format;
 }
 
-// A view of placed memory with no resource object: reuse the shadow made for the same address
-// and shape, or make one. These shadows live for the rest of the process (logged).
+// The bytes of title memory a placed resource of `desc` covers: XG's size for console layouts,
+// 256-byte rows for the linear layout, packed elements otherwise. At least 1.
+uint64_t title_span(const D3D12_RESOURCE_DESC& desc) {
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return desc.Width ? desc.Width : 1;
+    uint64_t size = 0, alignment = 0;
+    if (static_cast<UINT>(desc.Layout) > 0x100 && bx_gdk_xg_layout_size(desc, &size, &alignment) && size) return size;
+    bool block = false;
+    const UINT element = bx_texture_element_bytes(desc.Format, &block);
+    const uint64_t width = block ? (desc.Width + 3) / 4 : desc.Width;
+    const uint64_t height = block ? (desc.Height + 3) / 4 : desc.Height;
+    uint64_t row = width * (element ? element : 4);
+    if (static_cast<UINT>(desc.Layout) == 0x100) row = (row + 255) / 256 * 256;
+    size = row * (height ? height : 1) * (desc.DepthOrArraySize ? desc.DepthOrArraySize : 1);
+    return size ? size : 1;
+}
+
+// Implicit shadows the title has replaced, released once enough submissions have passed.
+void retire_implicit(const std::vector<ID3D12Resource*>& hosts);
+
+/*
+ * A view of placed memory with no resource object: reuse the shadow made for the same address
+ * and shape, or make one (#782). A title streams textures and buffers through recycled memory, so
+ * a new view whose title range overlaps an older implicit shadow of another address or shape means
+ * the title has placed something else there and no longer uses the old one: that shadow is retired
+ * and released later (retire_implicit). Without this, every (address, shape) a title ever viewed kept
+ * a host resource for the life of the process.
+ */
 ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURCE_DESC& desc) {
+    const uint64_t span = title_span(desc);
+    std::vector<ID3D12Resource*> replaced;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         for (size_t i = 0; i < g_count; ++i) {
             if (g_shadows[i].title_va == title_va && same_shape(g_shadows[i].desc, desc)) return g_shadows[i].host;
         }
+        for (size_t i = 0; i < g_count;) {
+            const Shadow& s = g_shadows[i];
+            if (s.implicit && title_va < s.title_va + s.span && s.title_va < title_va + span) {
+                replaced.push_back(s.host);
+                g_shadows[i] = g_shadows[--g_count];
+            } else {
+                ++i;
+            }
+        }
     }
+    if (!replaced.empty()) retire_implicit(replaced);
     ID3D12Resource* resource = nullptr;
-    return SUCCEEDED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", &resource)) ? resource : nullptr;
+    if (FAILED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", &resource))) return nullptr;
+    std::lock_guard<std::mutex> guard(g_lock);
+    for (size_t i = g_count; i-- > 0;) {
+        if (g_shadows[i].host == resource) {
+            g_shadows[i].implicit = true;
+            g_shadows[i].span = span;
+            break;
+        }
+    }
+    return resource;
 }
 
 // The Xbox view descriptions start with the PC description's 40 bytes; ResourceLocation follows.
@@ -181,19 +249,22 @@ uint64_t view_location(const void* xbox_desc) {
 }
 
 /*
- * Texture contents (#745). A texture placed in title memory gets its pixels from that memory when
- * a view of it is resolved for a translated draw (console_descriptors.cpp): into a copy of its host
- * texture on a default heap, which the view then reads. The texels are written into an upload
- * buffer of the copy's own (persistently mapped) and copied into it by the GPU, on a list the shim
- * executes on the submitting queue ahead of the title's lists (BxTextureUploads); the copy is only
- * ever in the shim's states (shader resource, or copy destination during that list). A linear layout (D3D12XBOX_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR, 0x100) is copied
+ * Texture contents (#745, #782). On the console a placed texture has one storage, the title's
+ * memory. Here its one host storage is the shadow texture itself: when a view of it is resolved for
+ * a translated draw (console_descriptors.cpp), its pixels are uploaded from title memory into the
+ * shadow, so every view and copy command of the texture sees them. The texels are written into an
+ * upload buffer (persistently mapped while it exists) and copied by the GPU, on a list the shim
+ * executes on the submitting queue ahead of the title's lists (BxTextureUploads). A read-only shadow
+ * has simultaneous access (make_shadow), so that copy promotes it from COMMON and it decays back
+ * after the list, without barriers that would contradict the states the title's own barriers name.
+ * A linear layout (D3D12XBOX_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR, 0x100) is copied
  * row by row: rows in title memory are 256-byte aligned, the layout XG reports for linear
  * textures. Other console layouts are untiled through the GDK's XG library (ADR 0010).
  *
- * The copy is made the first time a translated draw reads the texture, and returned only once its
- * upload has been recorded (until then, and after a failure, the view reads `host` and the next
- * draw tries again). An upload buffer is not written again until the GPU is past its last copy;
- * until then a check is put off. Because a title may still be filling a texture (streaming) when it is first drawn, a
+ * The upload is made the first time a translated draw reads the texture (until then, and after a
+ * failure, the shadow is empty and the next draw tries again). An upload buffer is not written
+ * again until the GPU is past its last copy, and is released then (#782): made again only when a
+ * check finds the title memory changed. Until then a check is put off. Because a title may still be filling a texture (streaming) when it is first drawn, a
  * later draw checks whether the title memory changed: a hash over a sample of it (64 bytes every
  * 64 KiB, and the last 64). A texture found changed is checked again at its next draw, so one the
  * title rewrites every frame (a video's planes) is copied as often as it changes; a check that finds
@@ -204,18 +275,16 @@ uint64_t view_location(const void* xbox_desc) {
  * Accepted risk: a change that falls entirely between the sampled 64-byte lines is not seen, and
  * the texture keeps its earlier contents until a sampled line changes too.
  *
- * Limit: the contents live in this side copy, not in the host texture. Only views resolved for
- * translated draws read it; a copy command out of the texture, or any other view, reads the empty
- * host texture (bx_xbox_note_texture_copy_source logs the first such copy).
+ * Limit: contents are uploaded when a translated draw first reads the texture. A copy command or
+ * view of a texture no translated draw has read yet still sees an empty shadow.
  */
 enum class TextureKind { None, Linear, Tiled };
 constexpr UINT kConsoleLayoutLinear = 0x100;
 constexpr uint64_t kTextureCheckMs = 16;     // the first wait after a check found no change
 constexpr uint64_t kTextureCheckMaxMs = 4000;
 
-struct TextureCopy {
-    ID3D12Resource* copy = nullptr;     // owned; default heap, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
-    ID3D12Resource* upload = nullptr;   // owned; upload heap, mapped at `mapped`
+struct TextureUpload {
+    ID3D12Resource* upload = nullptr;   // owned; upload heap, mapped at `mapped`; null while not needed
     uint8_t* mapped = nullptr;
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
     std::vector<UINT> rows;
@@ -226,9 +295,10 @@ struct TextureCopy {
     uint64_t sample = 0;                // the sample hash the copy was made from
     ID3D12Fence* fence = nullptr;       // the upload list's fence and the value after the last copy
     uint64_t fence_value = 0;
+    uint64_t upload_bytes = 0;          // the upload buffer's size; the buffer exists only while needed
 };
 std::mutex g_texture_lock;
-std::unordered_map<const void*, TextureCopy> g_texture_copies;   // host texture -> its copy
+std::unordered_map<const void*, TextureUpload> g_texture_uploads;   // host texture -> its upload state
 
 /* FNV-1a over 64 bytes every 64 KiB of [va, va + bytes), and the last 64 bytes. */
 uint64_t sample_hash(uint64_t va, uint64_t bytes) {
@@ -268,8 +338,43 @@ void note_texture_skipped(const D3D12_RESOURCE_DESC& desc, const char* why) {
     bx_log_emit(BX_LOG_WARN, "d3d12_xs", "texture_contents", detail);
 }
 
-/* A default-heap copy of `host`'s description and an upload buffer for all its subresources. */
-bool make_texture_copy(ID3D12Resource* host, TextureCopy& t) {
+/* The upload buffer of `t` (t.upload_bytes, persistently mapped at t.mapped), made when a copy is
+   about to be written. Released again once the GPU has copied from it (#782): a texture whose title
+   memory never changes keeps only its copy. */
+HRESULT make_upload(ID3D12Device* device, TextureUpload& t) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = t.upload_bytes;
+    buffer.Height = 1;
+    buffer.DepthOrArraySize = 1;
+    buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    HRESULT hr = t.upload_bytes ? device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                                 nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.upload))
+                                : E_INVALIDARG;
+    if (SUCCEEDED(hr) && t.upload) hr = t.upload->Map(0, nullptr, reinterpret_cast<void**>(&t.mapped));
+    if (FAILED(hr) || !t.mapped) {
+        if (t.upload) t.upload->Release();
+        t.upload = nullptr;
+        t.mapped = nullptr;
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    return S_OK;
+}
+
+HRESULT make_upload(ID3D12Resource* owner, TextureUpload& t) {
+    ID3D12Device* device = nullptr;
+    if (!owner || FAILED(owner->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device) return E_FAIL;
+    const HRESULT hr = make_upload(device, t);
+    device->Release();
+    return hr;
+}
+
+/* The footprints of all of `host`'s subresources and an upload buffer for them. */
+bool prepare_upload(ID3D12Resource* host, TextureUpload& t) {
     ID3D12Device* device = nullptr;
     if (FAILED(host->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device) return false;
     const D3D12_RESOURCE_DESC desc = host->GetDesc();
@@ -279,36 +384,18 @@ bool make_texture_copy(ID3D12Resource* host, TextureCopy& t) {
     std::vector<UINT64> row_bytes(subresources);
     UINT64 total = 0;
     device->GetCopyableFootprints(&desc, 0, subresources, 0, t.footprints.data(), t.rows.data(), row_bytes.data(), &total);
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
-                                                 __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.copy));
-    D3D12_RESOURCE_DESC buffer{};
-    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    buffer.Width = total;
-    buffer.Height = 1;
-    buffer.DepthOrArraySize = 1;
-    buffer.MipLevels = 1;
-    buffer.SampleDesc.Count = 1;
-    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    if (SUCCEEDED(hr) && total) {
-        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                             __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.upload));
-    }
-    if (SUCCEEDED(hr) && t.upload) hr = t.upload->Map(0, nullptr, reinterpret_cast<void**>(&t.mapped));
+    t.upload_bytes = total;
+    const HRESULT hr = total ? make_upload(device, t) : E_FAIL;
     device->Release();
-    if (FAILED(hr) || !total || !t.mapped) {
-        bx_xbox_log_host_failure("XboxResource", "CreateCommittedResource(texture contents copy)", FAILED(hr) ? hr : E_FAIL);
-        if (t.upload) t.upload->Release();
-        if (t.copy) t.copy->Release();
-        t = TextureCopy{};
+    if (FAILED(hr) || !t.mapped) {
+        bx_xbox_log_host_failure("XboxResource", "CreateCommittedResource(texture contents upload buffer)", FAILED(hr) ? hr : E_FAIL);
+        t = TextureUpload{};
         return false;
     }
     return true;
 }
 
-/* Upload buffers and copies the GPU may still be reading, released once their fence passes. */
+/* Upload buffers the GPU may still be reading, released once their fence passes. */
 struct Retired {
     ID3D12Resource* resource;
     ID3D12Fence* fence;
@@ -316,16 +403,16 @@ struct Retired {
 };
 std::vector<Retired> g_retired;   // under g_texture_lock
 
-void retire_locked(TextureCopy& t) {
-    for (ID3D12Resource* r : {t.upload, t.copy}) {
-        if (!r) continue;
+void retire_locked(TextureUpload& t) {
+    if (t.upload) {
         if (t.fence && t.fence->GetCompletedValue() < t.fence_value) {
-            g_retired.push_back({r, t.fence, t.fence_value});
+            g_retired.push_back({t.upload, t.fence, t.fence_value});
         } else {
-            r->Release();
+            t.upload->Release();
         }
     }
-    t.upload = t.copy = nullptr;
+    t.upload = nullptr;
+    t.mapped = nullptr;
 }
 
 void sweep_retired_locked() {
@@ -337,6 +424,85 @@ void sweep_retired_locked() {
         } else {
             ++i;
         }
+    }
+}
+
+/*
+ * Implicit shadows the title replaced (#782). The title reuses memory only once its own GPU work on
+ * the old contents is done, so the host resource is no longer needed by the title; it is still
+ * released only kReleaseAfter queue submissions later, as a margin for host work in flight. Its
+ * texture-contents copy is retired through the copy's own fence (retire_locked), and translated-draw
+ * markers of it stop referencing it (bx_console_forget_resource) and resolve to null views.
+ */
+constexpr uint64_t kReleaseAfter = 64;   // queue submissions
+struct RetiredShadow {
+    ID3D12Resource* host;
+    uint64_t submission;
+};
+std::mutex g_implicit_lock;
+std::vector<RetiredShadow> g_implicit_retired;   // under g_implicit_lock
+std::atomic<uint64_t> g_submissions{0};
+std::atomic<uint64_t> g_implicit_retired_total{0};
+std::atomic<uint64_t> g_implicit_released_total{0};
+
+void retire_implicit(const std::vector<ID3D12Resource*>& hosts) {
+    {
+        std::lock_guard<std::mutex> guard(g_texture_lock);
+        for (ID3D12Resource* host : hosts) {
+            auto upload = g_texture_uploads.find(host);
+            if (upload != g_texture_uploads.end()) {
+                retire_locked(upload->second);
+                g_texture_uploads.erase(upload);
+            }
+        }
+    }
+    const uint64_t now = g_submissions.load();
+    std::lock_guard<std::mutex> guard(g_implicit_lock);
+    for (ID3D12Resource* host : hosts) g_implicit_retired.push_back({host, now});
+    g_implicit_retired_total += hosts.size();
+}
+
+void sweep_implicit() {
+    const uint64_t now = g_submissions.load();
+    std::vector<ID3D12Resource*> release;
+    size_t pending = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_implicit_lock);
+        for (size_t i = 0; i < g_implicit_retired.size();) {
+            if (g_implicit_retired[i].submission + kReleaseAfter <= now) {
+                release.push_back(g_implicit_retired[i].host);
+                g_implicit_retired[i] = g_implicit_retired.back();
+                g_implicit_retired.pop_back();
+            } else {
+                ++i;
+            }
+        }
+        pending = g_implicit_retired.size();
+    }
+    if (release.empty()) return;
+    for (ID3D12Resource* host : release) {
+        bx_console_forget_resource(host);
+        host->Release();
+    }
+    const uint64_t before = g_implicit_released_total.fetch_add(release.size());
+    const uint64_t after = before + release.size();
+    // Logged at the first release and whenever the total passes a power of two.
+    auto bits = [](uint64_t v) {
+        int n = 0;
+        for (; v; v >>= 1) ++n;
+        return n;
+    };
+    if (before == 0 || bits(after) > bits(before)) {
+        size_t live = 0;
+        {
+            std::lock_guard<std::mutex> guard(g_lock);
+            for (size_t i = 0; i < g_count; ++i) live += g_shadows[i].implicit ? 1 : 0;
+        }
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "live=%zu retired=%llu released=%llu pending=%zu", live,
+                      static_cast<unsigned long long>(g_implicit_retired_total.load()), static_cast<unsigned long long>(after),
+                      pending);
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "implicit_shadows", detail);
     }
 }
 
@@ -406,7 +572,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
     cbv.BufferLocation = resource->GetGPUVirtualAddress() + offset;
     cbv.SizeInBytes = static_cast<UINT>((bytes + 255) & ~255ull);
-    if (bytes) bx_console_mark_cbv(dest.ptr, view_location(xbox_desc) + offset, cbv);
+    // The fallback lies in the implicit shadow, which is released if the title replaces it.
+    if (bytes) bx_console_mark_cbv_of(dest.ptr, view_location(xbox_desc) + offset, cbv, resource);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const D3D12_RESOURCE_DESC* resource_desc,
@@ -589,21 +756,28 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
     // the upload writes the entry's buffer and records onto the submission's list.
     std::lock_guard<std::mutex> guard(g_texture_lock);
     sweep_retired_locked();
-    TextureCopy& known = g_texture_copies[host];
-    if (!known.copy || known.title_va != shadow.title_va) {
+    TextureUpload& known = g_texture_uploads[host];
+    if (!known.upload_bytes || known.title_va != shadow.title_va) {
         retire_locked(known);
-        known = TextureCopy{};
-        if (!make_texture_copy(host, known)) {
-            g_texture_copies.erase(host);
-            note_texture_skipped(shadow.desc, "the host refused a copy or its upload buffer");
+        known = TextureUpload{};
+        if (!prepare_upload(host, known)) {
+            g_texture_uploads.erase(host);
+            note_texture_skipped(shadow.desc, "the host refused its upload buffer");
             return host;
         }
         known.title_va = shadow.title_va;
     }
     const uint64_t now = GetTickCount64();
-    if (known.filled && now - known.checked_at < known.interval) return known.copy;
+    if (known.filled && now - known.checked_at < known.interval) return host;
     // The GPU is still copying from this buffer (from an earlier submission): check later.
-    if (known.fence && known.fence->GetCompletedValue() < known.fence_value) return known.filled ? known.copy : host;
+    if (known.fence && known.fence->GetCompletedValue() < known.fence_value) return host;
+    // The GPU is past the last copy: the upload buffer is not needed until the title memory
+    // changes, and is made again then (#782).
+    if (known.filled && known.upload) {
+        known.upload->Release();
+        known.upload = nullptr;
+        known.mapped = nullptr;
+    }
     known.checked_at = now;
     // The title memory the texture occupies.
     uint64_t bytes = 0;
@@ -629,6 +803,8 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
         sample = sample_hash(shadow.title_va, bytes);
         if (filled && sample == known.sample) {
             hr = S_FALSE;   // checked, unchanged
+        } else if (!known.upload && FAILED(hr = make_upload(host, known))) {
+            // no upload buffer: logged below, the next draw tries again
         } else if (kind == TextureKind::Linear) {
             const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = known.footprints[0];
             const size_t row = static_cast<size_t>(shadow.desc.Width) * element;
@@ -645,22 +821,24 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
     }
     if (hr == S_OK) {
         ID3D12GraphicsCommandList* list = uploads->list;
+        // A simultaneous-access shadow is promoted from COMMON by the copy and decays back after
+        // the list; one without it (the host refused the flag) is moved explicitly from COMMON.
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = known.copy;
+        b.Transition.pResource = host;
         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        list->ResourceBarrier(1, &b);
+        if (!shadow.simultaneous) list->ResourceBarrier(1, &b);
         for (UINT sub = 0; sub < subresources; ++sub) {
-            D3D12_TEXTURE_COPY_LOCATION dst{known.copy, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            D3D12_TEXTURE_COPY_LOCATION dst{host, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
             dst.SubresourceIndex = sub;
             D3D12_TEXTURE_COPY_LOCATION src{known.upload, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
             src.PlacedFootprint = known.footprints[sub];
             list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         }
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        list->ResourceBarrier(1, &b);
+        if (!shadow.simultaneous) list->ResourceBarrier(1, &b);
         uploads->recorded = true;
         known.fence = uploads->fence;
         known.fence_value = uploads->value;
@@ -690,25 +868,12 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
             bx_log_emit(FAILED(hr) ? BX_LOG_WARN : BX_LOG_INFO, "d3d12_xs", "texture_contents", detail);
         }
     }
-    return known.filled ? known.copy : host;
+    return host;
 }
 
-void bx_xbox_note_texture_copy_source(ID3D12Resource* source) {
-    if (!source) return;
-    {
-        std::lock_guard<std::mutex> guard(g_texture_lock);
-        auto it = g_texture_copies.find(source);
-        if (it == g_texture_copies.end() || !it->second.filled) return;
-    }
-    static std::atomic<bool> logged{false};
-    if (logged.exchange(true)) return;
-    const D3D12_RESOURCE_DESC d = source->GetDesc();
-    char detail[200];
-    std::snprintf(detail, sizeof(detail),
-                  "a copy command reads texture %llux%u format=%d, whose contents are in a side copy only; the copy reads the empty "
-                  "host texture (logged once)",
-                  static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format));
-    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "texture_contents", detail);
+void bx_xbox_placed_note_submission() {
+    ++g_submissions;
+    sweep_implicit();
 }
 
 void bx_xbox_placed_forget(IUnknown* host) {
@@ -725,10 +890,10 @@ void bx_xbox_placed_forget(IUnknown* host) {
     }
     {
         std::lock_guard<std::mutex> guard(g_texture_lock);
-        auto copy = g_texture_copies.find(host);
-        if (copy != g_texture_copies.end()) {
-            retire_locked(copy->second);
-            g_texture_copies.erase(copy);
+        auto upload = g_texture_uploads.find(host);
+        if (upload != g_texture_uploads.end()) {
+            retire_locked(upload->second);
+            g_texture_uploads.erase(upload);
         }
     }
     if (gone.title_attributes) XMemFree(reinterpret_cast<void*>(gone.title_va), gone.title_attributes);

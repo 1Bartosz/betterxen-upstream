@@ -24,8 +24,9 @@
  * known here): a title that reads its descriptors back, rather than only copying them, would
  * see it. Entries without a marker are left as the host heap has them and are logged.
  *
- * Limits, logged when met: a registered texture is kept referenced for the life of the process;
- * a table changed between a draw and the submission of its list is read at submission.
+ * Limits, logged when met: a registered texture is kept referenced until the shim releases it
+ * (placed_x.cpp releases implicit shadows the title has replaced; their markers then resolve to null
+ * views); a table changed between a draw and the submission of its list is read at submission.
  */
 #include "console_pipelines.h"
 
@@ -77,15 +78,21 @@ struct View {
 
 std::mutex g_view_lock;
 std::vector<View> g_views(1);   // id 0 is never used
+std::vector<std::string> g_view_keys(1);
 std::unordered_map<std::string, uint32_t> g_view_ids;
+std::unordered_map<const ID3D12Resource*, std::vector<uint32_t>> g_views_of;   // resource -> ids of its views
 
-uint32_t intern(const std::string& key, const View& view) {
+/* `owner`: the resource the view depends on, when the shim may release it early; an SRV's own
+   resource otherwise. */
+uint32_t intern(const std::string& key, const View& view, ID3D12Resource* owner = nullptr) {
     std::lock_guard<std::mutex> guard(g_view_lock);
     auto it = g_view_ids.find(key);
     if (it != g_view_ids.end()) return it->second;
     const uint32_t id = static_cast<uint32_t>(g_views.size());
     g_views.push_back(view);
+    g_view_keys.push_back(key);
     if (view.resource) view.resource->AddRef();
+    if (const ID3D12Resource* index = owner ? owner : view.resource) g_views_of[index].push_back(id);
     g_view_ids.emplace(key, id);
     return id;
 }
@@ -159,21 +166,28 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
         std::lock_guard<std::mutex> guard(g_view_lock);
         ok = words[1] != 0 && words[1] < g_views.size();
         if (ok) view = g_views[words[1]];
+        // Held for this resolve: bx_console_forget_resource may drop the registry's reference.
+        if (ok && view.resource) view.resource->AddRef();
     }
     const D3D12_CPU_DESCRIPTOR_HANDLE host = bx_xbox_host_cpu_handle({static_cast<SIZE_T>(entry)});
     uint64_t total = 0;
+    // A view whose resource the shim has released (an implicit shadow the title replaced) resolves
+    // to a null view: never to memory that is gone.
+    const bool released = ok && view.texture && !view.resource;
     if (ok && !use.texture && !view.texture) {
         D3D12_CONSTANT_BUFFER_VIEW_DESC copy{};
-        // Fresh bytes from title memory when it can be read; otherwise the view as created.
+        // Fresh bytes from title memory when it can be read; otherwise the view as created, or a
+        // null view when the buffer behind it has been released.
         if (constant_copy(device, view.title_va, view.cbv.SizeInBytes, &copy)) {
             device->CreateConstantBufferView(&copy, host);
         } else {
-            device->CreateConstantBufferView(&view.cbv, host);
+            device->CreateConstantBufferView(view.cbv.BufferLocation ? &view.cbv : nullptr, host);
         }
         ++g_resolved;
-    } else if (ok && use.texture && view.texture) {
+    } else if (ok && use.texture && view.texture && !(released && !view.has_srv_desc)) {
         // A texture placed in title memory is read through a copy of its contents (#745).
-        device->CreateShaderResourceView(bx_xbox_texture_contents(view.resource, uploads), view.has_srv_desc ? &view.srv : nullptr, host);
+        ID3D12Resource* contents = released ? nullptr : bx_xbox_texture_contents(view.resource, uploads);
+        device->CreateShaderResourceView(contents, view.has_srv_desc ? &view.srv : nullptr, host);
         ++g_resolved;
     } else if (sampled(g_unmarked, &total)) {
         log(BX_LOG_WARN, "console_descriptor",
@@ -183,11 +197,13 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
             ok ? "a view of the other kind" : "no view this layer created", words[0], words[1], words[2], words[3],
             static_cast<unsigned long long>(total), static_cast<unsigned long long>(g_resolved.load()));
     }
+    if (ok && view.resource) view.resource->Release();
 }
 
 } // namespace
 
-void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc) {
+void bx_console_mark_cbv_of(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc,
+                            ID3D12Resource* owner) {
     if (!bx_console_shaders_enabled() || !title_handle) return;
     View view;
     view.cbv = host_desc;
@@ -195,7 +211,34 @@ void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_C
     char key[80];
     std::snprintf(key, sizeof(key), "c%llx:%llx:%u", static_cast<unsigned long long>(title_va),
                   static_cast<unsigned long long>(host_desc.BufferLocation), host_desc.SizeInBytes);
-    write_marker(title_handle, intern(key, view));
+    write_marker(title_handle, intern(key, view, owner));
+}
+
+void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc) {
+    bx_console_mark_cbv_of(title_handle, title_va, host_desc, nullptr);
+}
+
+void bx_console_forget_resource(ID3D12Resource* resource) {
+    if (!resource) return;
+    std::vector<ID3D12Resource*> references;
+    {
+        std::lock_guard<std::mutex> guard(g_view_lock);
+        auto it = g_views_of.find(resource);
+        if (it == g_views_of.end()) return;
+        for (const uint32_t id : it->second) {
+            View& v = g_views[id];
+            if (v.resource == resource) {
+                references.push_back(resource);
+                v.resource = nullptr;
+            }
+            if (!v.texture) v.cbv.BufferLocation = 0;   // the fallback lay in the released buffer
+            // A new view made later with the same description gets a new id.
+            auto key = g_view_ids.find(g_view_keys[id]);
+            if (key != g_view_ids.end() && key->second == id) g_view_ids.erase(key);
+        }
+        g_views_of.erase(it);
+    }
+    for (ID3D12Resource* r : references) r->Release();
 }
 
 void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc) {

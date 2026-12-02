@@ -8,6 +8,8 @@
 #include <string>
 #include <thread>
 
+#include "xapu_layout.h"
+
 extern "C" {
 HRESULT WINAPI AcpHalCreate(void**);
 HRESULT WINAPI AcpHalAllocateShapeContexts(void*);
@@ -18,11 +20,13 @@ HRESULT WINAPI ApuFree(void*);
 BOOL WINAPI ApuIsVirtualAddressValid(const void*, uint32_t);
 void* WINAPI ApuMapApuAddress(uint32_t);
 uint32_t WINAPI ApuMapVirtualAddress(const void*);
-HRESULT WINAPI XApuConnect(void**);
-HRESULT WINAPI XApuDisconnect(void*);
-HRESULT WINAPI XApuEnqueueCommand(void*, const void*, uint32_t);
-HRESULT WINAPI XApuDequeueResult(void*, void*, uint32_t);
-uint32_t WINAPI XApuGetResultCount(void*);
+// xapu.dll, with the prototypes of the GDK header xapu.h (#777). Handles are opaque.
+// Connect writes XApuConnectOutputParameters and the handle, not the input block.
+HRESULT WINAPI XApuConnect(XApuConnectInputParameters* params, XApuConnectOutputParameters* data, XApu** handle);
+HRESULT WINAPI XApuDisconnect(XApu* handle);
+HRESULT WINAPI XApuEnqueueCommand(XApu* handle, XApuCommandId* command, uint32_t* totalCommandCount);
+HRESULT WINAPI XApuDequeueResult(XApu* handle, XApuResult* commandResult);
+uint32_t WINAPI XApuGetResultCount(XApu* handle, uint32_t* totalResultCount);
 // chad.dll, with the prototypes of the GDK header xdspaudio.h (#776). The handles are opaque
 // pointers; the parameter, status and command structures are only passed through here.
 HRESULT WINAPI XDspConnectWithMaximumStreamLimit(float* baseBuffer, uint32_t baseBufferLength,
@@ -230,29 +234,55 @@ int main() {
         return 1;
     }
 
-    void *apu = nullptr, *peer = nullptr, *dsp = nullptr;
-    CHECK(XApuConnect(&apu) == S_OK && XApuConnect(&peer) == S_OK && peer != apu);
-    unsigned result = 0;
-    CHECK(XApuDequeueResult(apu, &result, sizeof(result)) == S_FALSE);
+    XApu *apu = nullptr, *peer = nullptr;
+    void* dsp = nullptr;
+    XApuConnectInputParameters params{};
+    params.processType = 1;
+    params.maxStreamCount = 1;
+    params.maxQueuedCommandsPerStream = 16;
+    params.baseDataLength = 64u * 1024u;
+    params.maxFrameCountPerOutput = 0;
+    params.options = 0;
+    const XApuConnectInputParameters params_before = params;
+    XApuConnectOutputParameters apu_out{};
+    XApuConnectOutputParameters peer_out{};
+    CHECK(XApuConnect(&params, &apu_out, &apu) == S_OK && apu && apu_out.baseData && !apu_out.resultReadyEvent);
+    CHECK(std::memcmp(&params, &params_before, sizeof(params)) == 0);
+    CHECK(XApuConnect(&params, &peer_out, &peer) == S_OK && peer && peer != apu && peer_out.baseData &&
+          peer_out.baseData != apu_out.baseData && !peer_out.resultReadyEvent);
+    XApuResult result{};
+    CHECK(XApuDequeueResult(apu, &result) == XAPU_E_PENDING_RESULTS);
     for (unsigned cycle = 0; cycle < 3; ++cycle) {
         HRESULT status = S_OK;
         unsigned accepted = 0;
         std::thread producer([&] {
             for (; accepted < 1024; ++accepted) {
-                unsigned command = cycle * 1024 + accepted;
-                status = XApuEnqueueCommand(apu, &command, sizeof(command));
+                XApuCommandId command{};
+                command.type = 3;
+                command.streamIndex = 0;
+                command.sequence = cycle * 16u + accepted;
+                command.context = reinterpret_cast<void*>(static_cast<uintptr_t>(command.sequence));
+                status = XApuEnqueueCommand(apu, &command, nullptr);
                 if (status != S_OK) break;
             }
         });
         producer.join();
-        CHECK(accepted && status == HRESULT_FROM_WIN32(ERROR_BUSY));
-        CHECK(XApuGetResultCount(apu) == accepted && XApuGetResultCount(peer) == 0);
-        CHECK(XApuDequeueResult(apu, &result, 1) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+        CHECK(accepted == 16 && status == XAPU_E_QUEUE_FULL);
+        uint32_t queued_total = 0;
+        CHECK(XApuGetResultCount(apu, &queued_total) == accepted);
+        CHECK(queued_total == (cycle + 1) * accepted);
+        uint32_t peer_total = 1;
+        CHECK(XApuGetResultCount(peer, &peer_total) == 0 && peer_total == 0);
+        CHECK(XApuDequeueResult(apu, nullptr) == E_POINTER);
+        CHECK(XApuGetResultCount(apu, nullptr) == accepted);
         for (unsigned i = 0; i < accepted; ++i) {
-            CHECK(XApuDequeueResult(apu, &result, sizeof(result)) == S_OK);
-            CHECK(result == cycle * 1024 + i);
+            CHECK(XApuDequeueResult(apu, &result) == S_OK);
+            CHECK(result.id.sequence == cycle * 16u + i);
+            CHECK(result.id.context == reinterpret_cast<void*>(static_cast<uintptr_t>(result.id.sequence)));
         }
-        CHECK(XApuGetResultCount(apu) == 0);
+        uint32_t drained_total = 0;
+        CHECK(XApuGetResultCount(apu, &drained_total) == 0);
+        CHECK(drained_total == (cycle + 1) * accepted);
     }
     // A stalled peer must fail this test rather than wait forever.
     constexpr unsigned messages = 4096;
@@ -260,23 +290,28 @@ int main() {
     std::atomic<bool> failed{false};
     std::thread worker([&] {
         for (unsigned i = 0; i < messages && !failed;) {
-            const auto hr = XApuEnqueueCommand(apu, &i, sizeof(i));
+            XApuCommandId command{};
+            command.sequence = i;
+            const auto hr = XApuEnqueueCommand(apu, &command, nullptr);
             if (hr == S_OK) ++i;
-            else if (hr != HRESULT_FROM_WIN32(ERROR_BUSY) || GetTickCount64() >= deadline)
+            else if (hr != XAPU_E_QUEUE_FULL || GetTickCount64() >= deadline)
                 failed = true;
             else std::this_thread::yield();
         }
     });
     for (unsigned i = 0; i < messages && !failed;) {
-        const auto hr = XApuDequeueResult(apu, &result, sizeof(result));
-        if (hr == S_OK && result == i) ++i;
-        else if (hr != S_FALSE || GetTickCount64() >= deadline) failed = true;
+        const auto hr = XApuDequeueResult(apu, &result);
+        if (hr == S_OK && result.id.sequence == i) ++i;
+        else if (hr != XAPU_E_PENDING_RESULTS || GetTickCount64() >= deadline) failed = true;
         else std::this_thread::yield();
     }
     worker.join();
-    CHECK(!failed && XApuGetResultCount(apu) == 0);
+    uint32_t idle_total = 1;
+    CHECK(!failed && XApuGetResultCount(apu, &idle_total) == 0 && idle_total == 3u * 16u + messages);
     CHECK(XApuDisconnect(apu) == S_OK && XApuDisconnect(peer) == S_OK);
-    CHECK(XApuEnqueueCommand(apu, &result, sizeof(result)) == E_HANDLE);
+    XApuCommandId after_close{};
+    uint32_t closed_total = 0xFFFFFFFFu;
+    CHECK(XApuEnqueueCommand(apu, &after_close, &closed_total) == E_HANDLE && closed_total == 0xFFFFFFFFu);
 
     // XDSP is not modelled. Connecting succeeds with a placeholder client handle (a title asserts
     // when it fails), and activating a stream on it is refused with E_NOTIMPL. The call uses the

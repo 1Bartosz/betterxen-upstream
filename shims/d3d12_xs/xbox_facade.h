@@ -230,6 +230,10 @@ bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUA
 void bx_xbox_bound_memory_reset(IUnknown* host_list);
 void bx_xbox_refresh_bound_memory(ID3D12CommandList* const* host_lists, UINT count);
 UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type);
+/* Command-allocator memory (pipelines.cpp, #806): which allocator a host list records with, and
+   the release of an allocator's (or a list's own) memory. */
+void bx_xbox_list_note_allocator(const void* host_list, const void* host_allocator);
+void bx_xbox_command_memory_forget(const void* host);
 void bx_xbox_descriptor_heap_forget(IUnknown* host);
 /* Records title-visible memory (from XMemAlloc) for a host resource; freed when it is released. */
 bool bx_xbox_title_memory_attach(ID3D12Resource* host, uint64_t title_va, uint64_t size, ULONGLONG attributes);
@@ -239,7 +243,8 @@ struct BxTextureUploads {
     ID3D12GraphicsCommandList* list;
     ID3D12Fence* fence;
     UINT64 value;
-    bool recorded;   // set when a copy was recorded on `list`
+    bool recorded;               // set when a copy was recorded on `list`
+    ID3D12CommandQueue* queue;   // the submitting queue: texture memory is mapped on it first
 };
 /* The resource a view of `host` should read so that it sees the texture's contents in title memory
    (placed_x.cpp, #745): for a texture placed in title memory, a copy of its host texture filled
@@ -248,6 +253,9 @@ struct BxTextureUploads {
    backed-off interval); `host` itself for everything else, without `uploads`, and until a copy
    has been recorded (failures are logged). */
 ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads* uploads);
+/* Before a title's GPU copy or resolve writes `host` (a host resource): a texture whose memory is
+   mapped at first use (placed_x.cpp, #782) gets it now, so the write is kept. */
+void bx_xbox_texture_memory_for_write(ID3D12Resource* host);
 
 /* Logs a host call that failed (`host_call_failed`), so a refusal is never silent. */
 void bx_xbox_log_host_failure(const char* iface, const char* method, HRESULT hr);
@@ -321,6 +329,8 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset_x(void* self, ID3D12CommandAllocato
 void STDMETHODCALLTYPE bx_xbox_list_sync_x(void* self, UINT sync_flags, UINT control_flags, D3D12_GPU_VIRTUAL_ADDRESS base,
                                            SIZE_T size);
 void STDMETHODCALLTYPE bx_xbox_allocator_set_callback_x(void* self, void* callback, UINT64 context);
+void* STDMETHODCALLTYPE bx_xbox_list_allocate_from_command_allocator_x(void* self, UINT size, UINT alignment);
+HRESULT STDMETHODCALLTYPE bx_xbox_allocator_reset(void* self);
 void STDMETHODCALLTYPE bx_xbox_list_draw_instanced(void* self, UINT vertices, UINT instances, UINT first_vertex,
                                                    UINT first_instance);
 void STDMETHODCALLTYPE bx_xbox_list_draw_indexed_instanced(void* self, UINT indices, UINT instances, UINT first_index,
@@ -473,6 +483,9 @@ void bx_xbox_placed_note_submission();
 /* Command-list slots whose structures carry interface pointers, unwrapped before the host call.
    The Xbox ResourceBarrier also returns the actions it took; 0 is returned. */
 UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, const D3D12_RESOURCE_BARRIER* barriers);
+void STDMETHODCALLTYPE bx_xbox_list_copy_resource(void* self, ID3D12Resource* dst, ID3D12Resource* src);
+void STDMETHODCALLTYPE bx_xbox_list_resolve_subresource(void* self, ID3D12Resource* dst, UINT dst_sub, ID3D12Resource* src,
+                                                        UINT src_sub, DXGI_FORMAT format);
 void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
                                                         UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
                                                         const D3D12_BOX* box);

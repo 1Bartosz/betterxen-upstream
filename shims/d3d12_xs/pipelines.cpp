@@ -481,6 +481,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator*
     bx_console_descriptors_reset(list);
     bx_xbox_bound_memory_reset(list);
     bx_xbox_rect_list_reset(list, host);
+    bx_xbox_list_note_allocator(list, bx_xbox_unwrap_as(allocator));
     return list->Reset(bx_xbox_unwrap_as(allocator), host);
 }
 
@@ -666,6 +667,129 @@ void STDMETHODCALLTYPE bx_xbox_list_sync_x(void* self, UINT, UINT, D3D12_GPU_VIR
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->ResourceBarrier(1, &barrier);
+}
+
+} // extern "C"
+
+/*
+ * Memory from a command allocator (#806). AllocateFromCommandAllocatorX (GDK d3d12_xs.h,
+ * ID3D12GraphicsCommandList8) returns memory "with the same lifetime as the associated command
+ * list" whose address "is a valid GPU pointer and may be cast to D3D12_GPU_VIRTUAL_ADDRESS"; null
+ * only when memory is unavailable. The target build's ray-tracing BVH builder (the GDK's XDXR
+ * builder) takes its upload buffer from it and throws when it gets null, which ended the process.
+ *
+ * Here the memory is plain CPU memory, carved from chunks owned by the list's command allocator.
+ * Its address reaches the GPU the way any title memory does: a root buffer in plain title memory
+ * gets a host buffer filled at submission (descriptor_heaps.cpp). A command allocator may only be
+ * reset once the GPU has finished its lists, so its chunks are reused then, and freed with it. A
+ * list whose allocator this layer did not see keeps a pool of its own until it is released.
+ */
+namespace {
+
+struct AllocatorChunk {
+    uint8_t* base;
+    size_t size;
+    size_t used;
+};
+std::mutex g_allocator_memory_lock;
+std::unordered_map<const void*, std::vector<AllocatorChunk>> g_allocator_memory;   // allocator (or list) -> chunks
+std::unordered_map<const void*, const void*> g_list_allocator;                    // host list -> host allocator
+constexpr size_t kAllocatorChunkBytes = 1u << 20;
+std::atomic<uint64_t> g_allocator_bytes{0};
+
+void free_chunks_locked(const void* owner) {
+    auto it = g_allocator_memory.find(owner);
+    if (it == g_allocator_memory.end()) return;
+    for (const AllocatorChunk& c : it->second) {
+        g_allocator_bytes -= c.size;
+        VirtualFree(c.base, 0, MEM_RELEASE);
+    }
+    g_allocator_memory.erase(it);
+}
+
+} // namespace
+
+void bx_xbox_list_note_allocator(const void* host_list, const void* host_allocator) {
+    if (!host_list || !host_allocator) return;
+    std::lock_guard<std::mutex> guard(g_allocator_memory_lock);
+    g_list_allocator[host_list] = host_allocator;
+}
+
+void bx_xbox_command_memory_forget(const void* host) {
+    std::lock_guard<std::mutex> guard(g_allocator_memory_lock);
+    free_chunks_locked(host);
+    g_list_allocator.erase(host);
+}
+
+extern "C" {
+
+void* STDMETHODCALLTYPE bx_xbox_list_allocate_from_command_allocator_x(void* self, UINT size, UINT alignment) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "AllocateFromCommandAllocatorX");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    const size_t align = alignment ? alignment : 16;
+    if ((align & (align - 1)) != 0 || align > kAllocatorChunkBytes) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 4) {
+            char detail[128];
+            std::snprintf(detail, sizeof(detail), "alignment %u is not a power of two up to 1 MiB; null returned", alignment);
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "allocate_from_allocator", detail);
+        }
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> guard(g_allocator_memory_lock);
+    auto owner_it = g_list_allocator.find(list);
+    const void* owner = owner_it != g_list_allocator.end() ? owner_it->second : list;
+    if (owner == list) {
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true)) {
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "allocate_from_allocator",
+                        "a list whose command allocator was not seen: its memory is kept until the list is released");
+        }
+    }
+    std::vector<AllocatorChunk>& chunks = g_allocator_memory[owner];
+    for (AllocatorChunk& c : chunks) {
+        const size_t at = (reinterpret_cast<uintptr_t>(c.base) + c.used + align - 1) / align * align - reinterpret_cast<uintptr_t>(c.base);
+        if (at + size <= c.size) {
+            c.used = at + size;
+            return c.base + at;
+        }
+    }
+    const size_t bytes = size + align > kAllocatorChunkBytes ? (size + align + 0xFFFF) & ~static_cast<size_t>(0xFFFF)
+                                                             : kAllocatorChunkBytes;
+    auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!base) {
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "allocate_from_allocator", "VirtualAlloc failed; null returned");
+        return nullptr;
+    }
+    const uint64_t total = g_allocator_bytes.fetch_add(bytes) + bytes;
+    const size_t at = (reinterpret_cast<uintptr_t>(base) + align - 1) / align * align - reinterpret_cast<uintptr_t>(base);
+    chunks.push_back(AllocatorChunk{base, bytes, at + size});
+    static std::atomic<uint64_t> made{0};
+    const uint64_t n = ++made;
+    if ((n & (n - 1)) == 0) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "chunk of %zu bytes for a command allocator; chunks=%llu live_bytes=%llu", bytes,
+                      static_cast<unsigned long long>(n), static_cast<unsigned long long>(total));
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "allocate_from_allocator", detail);
+    }
+    return base + at;
+}
+
+HRESULT STDMETHODCALLTYPE bx_xbox_allocator_reset(void* self) {
+    BX_D3D_TRACE("XboxCommandAllocator", "Reset");
+    auto* allocator = bx_xbox_host<ID3D12CommandAllocator>(self);
+    const HRESULT hr = allocator->Reset();
+    if (FAILED(hr)) {
+        bx_xbox_log_host_failure("XboxCommandAllocator", "Reset", hr);
+        return hr;
+    }
+    // The GPU has finished every list recorded with this allocator: its memory can be handed out again.
+    std::lock_guard<std::mutex> guard(g_allocator_memory_lock);
+    auto it = g_allocator_memory.find(allocator);
+    if (it != g_allocator_memory.end()) {
+        for (AllocatorChunk& c : it->second) c.used = 0;
+    }
+    return hr;
 }
 
 void STDMETHODCALLTYPE bx_xbox_allocator_set_callback_x(void*, void* callback, UINT64) {

@@ -964,12 +964,6 @@ static HRESULT STDMETHODCALLTYPE x_CommandAllocator_6(void* self, const WCHAR * 
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxCommandAllocator", "SetName", hr);
     return hr;
 }
-static HRESULT STDMETHODCALLTYPE x_CommandAllocator_8(void* self) {
-    BX_D3D_TRACE("XboxCommandAllocator", "Reset");
-    HRESULT hr = bx_xbox_host<ID3D12CommandAllocator>(self)->Reset();
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxCommandAllocator", "Reset", hr);
-    return hr;
-}
 
 const void* const kCommandAllocatorTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_query_interface),
@@ -980,7 +974,7 @@ const void* const kCommandAllocatorTable[] = {
     reinterpret_cast<const void*>(&x_CommandAllocator_5),
     reinterpret_cast<const void*>(&x_CommandAllocator_6),
     reinterpret_cast<const void*>(&bx_xbox_get_device),
-    reinterpret_cast<const void*>(&x_CommandAllocator_8),
+    reinterpret_cast<const void*>(&bx_xbox_allocator_reset),
     reinterpret_cast<const void*>(&bx_xbox_allocator_set_callback_x),
 };
 
@@ -991,7 +985,7 @@ const IID kCommandAllocatorIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12CommandAllocator: 10 slots (5 forwarded, 5 shared, 0 stubs); hosted on ID3D12CommandAllocator. */
+/* ID3D12CommandAllocator: 10 slots (4 forwarded, 6 shared, 0 stubs); hosted on ID3D12CommandAllocator. */
 const IID kHostCommandAllocator = __uuidof(ID3D12CommandAllocator);
 
 static HRESULT STDMETHODCALLTYPE x_QueryHeap_3(void* self, REFGUID a0, UINT * a1, void * a2) {
@@ -1268,17 +1262,9 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_15(void* self, ID3D12Resourc
     BX_D3D_TRACE("XboxGraphicsCommandList", "CopyBufferRegion");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyBufferRegion(bx_xbox_unwrap_as<ID3D12Resource>(a0), a1, bx_xbox_unwrap_as<ID3D12Resource>(a2), a3, a4);
 }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_17(void* self, ID3D12Resource * a0, ID3D12Resource * a1) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "CopyResource");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyResource(bx_xbox_unwrap_as<ID3D12Resource>(a0), bx_xbox_unwrap_as<ID3D12Resource>(a1));
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_18(void* self, ID3D12Resource * a0, const D3D12_TILED_RESOURCE_COORDINATE * a1, const D3D12_TILE_REGION_SIZE * a2, ID3D12Resource * a3, UINT64 a4, D3D12_TILE_COPY_FLAGS a5) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "CopyTiles");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyTiles(bx_xbox_unwrap_as<ID3D12Resource>(a0), a1, a2, bx_xbox_unwrap_as<ID3D12Resource>(a3), a4, a5);
-}
-static void STDMETHODCALLTYPE x_GraphicsCommandList_19(void* self, ID3D12Resource * a0, UINT a1, ID3D12Resource * a2, UINT a3, DXGI_FORMAT a4) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "ResolveSubresource");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->ResolveSubresource(bx_xbox_unwrap_as<ID3D12Resource>(a0), a1, bx_xbox_unwrap_as<ID3D12Resource>(a2), a3, a4);
 }
 static void STDMETHODCALLTYPE x_GraphicsCommandList_21(void* self, UINT a0, const D3D12_VIEWPORT * a1) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "RSSetViewports");
@@ -1573,8 +1559,6 @@ static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_145(void*) { BX_VTABLE_STU
 /* Xbox-only method */
 static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_147(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 147u, "OMSetFrontAndBackStencilRef"); return 0; }
 /* Xbox-only method */
-static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_148(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 148u, "AllocateFromCommandAllocatorX"); return 0; }
-/* Xbox-only method */
 static HRESULT STDMETHODCALLTYPE x_GraphicsCommandList_149(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 149u, "RehydrateRaytracingAccelerationStructureBatchedX"); return E_NOTIMPL; }
 
 const void* const kGraphicsCommandListTable[] = {
@@ -1595,9 +1579,9 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_list_dispatch),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_15),
     reinterpret_cast<const void*>(&bx_xbox_list_copy_texture_region),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_17),
+    reinterpret_cast<const void*>(&bx_xbox_list_copy_resource),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_18),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_19),
+    reinterpret_cast<const void*>(&bx_xbox_list_resolve_subresource),
     reinterpret_cast<const void*>(&bx_xbox_list_ia_set_primitive_topology),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_21),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_22),
@@ -1726,7 +1710,7 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&x_GraphicsCommandList_145),
     reinterpret_cast<const void*>(&bx_xbox_list_barrier),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_147),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_148),
+    reinterpret_cast<const void*>(&bx_xbox_list_allocate_from_command_allocator_x),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_149),
 };
 
@@ -1745,7 +1729,7 @@ const IID kGraphicsCommandListIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12GraphicsCommandList8: 150 slots (55 forwarded, 38 shared, 57 stubs); hosted on ID3D12GraphicsCommandList7. */
+/* ID3D12GraphicsCommandList8: 150 slots (53 forwarded, 41 shared, 56 stubs); hosted on ID3D12GraphicsCommandList7. */
 const IID kHostGraphicsCommandList = __uuidof(ID3D12GraphicsCommandList7);
 
 } // namespace

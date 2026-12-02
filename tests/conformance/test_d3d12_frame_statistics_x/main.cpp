@@ -141,6 +141,33 @@ int main() {
     CHECK(hr == S_OK && token != 0, "WaitFrameEventX(ORIGIN) hr=0x%08lx token=%llu", static_cast<unsigned long>(hr),
           static_cast<unsigned long long>(token));
 
+    // pSignaledObjectIndex (WaitFrameEventX reference; values from d3d12_xs.h): PRIMARY
+    // (0xFFFFFFFE) when the frame event satisfied the wait, NONE (0xFFFFFFFF) on a timeout,
+    // otherwise the index of the first signalled ancillary object (#772).
+    {
+        struct WaitList {
+            UINT Count;
+            HANDLE* pObjects;
+            UINT* pSignaledObjectIndex;
+        };
+        HANDLE ancillary = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        UINT index = 0x1234;
+        WaitList list{1, &ancillary, &index};
+        hr = wait(dev, kOrigin, 2000, &list, 0, nullptr);
+        CHECK(hr == S_OK && index == 0xFFFFFFFEu, "frame event satisfied the wait: hr=0x%08lx index=0x%x",
+              static_cast<unsigned long>(hr), index);
+        index = 0x1234;
+        hr = wait(dev, kOrigin, 0, &list, 0, nullptr);
+        CHECK(hr == S_FALSE && index == 0xFFFFFFFFu, "timed-out wait: hr=0x%08lx index=0x%x",
+              static_cast<unsigned long>(hr), index);
+        SetEvent(ancillary);
+        index = 0x1234;
+        hr = wait(dev, kOrigin, 0, &list, 0, nullptr);
+        CHECK(hr == S_OK && (index == 0u || index == 0xFFFFFFFEu), "ancillary object 0 signalled: hr=0x%08lx index=0x%x",
+              static_cast<unsigned long>(hr), index);
+        CloseHandle(ancillary);
+    }
+
     count = 4;
     hr = stats(dev, token, kTypeFrameEvent, &count, out);
     CHECK(hr == S_OK && count == 1, "FRAME_EVENT: hr=0x%08lx count=%u", static_cast<unsigned long>(hr), count);

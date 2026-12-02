@@ -13,3 +13,5 @@
 The package as a whole is under the proprietary *Microsoft DirectStorage SDK* licence terms (`LICENSE.txt`), whose distributable list (`distributable_files.txt`) names only `dstorage.dll` and `dstoragecore.dll`. BetterXen uses neither DLL and copies nothing else from the package.
 
 The Xbox console interfaces (`IDStorageFactoryX` and others, `dstorage_xs.h`) are not included: their IIDs have no licence-compatible public source. See the discussion on #483.
+
+`xcrdapi.cpp` declares its own copies of the Xbox console interfaces, which follow the authorized GDK header `dstorage_xs.h` (#769). That header itself is not vendored.

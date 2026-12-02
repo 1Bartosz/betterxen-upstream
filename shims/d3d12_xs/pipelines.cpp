@@ -196,13 +196,16 @@ bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = f
     return true;
 }
 
+/* `placeholder`: return the null pipeline whatever BX_NULL_RENDER says (refused compute pipelines,
+   see create_compute). */
 HRESULT refused(ID3D12Device* device, HRESULT hr, const char* kind, REFIID riid, void** ppv,
-                std::shared_ptr<BxConsolePipeline> console = nullptr) {
+                std::shared_ptr<BxConsolePipeline> console = nullptr, bool placeholder = false) {
     char detail[128];
     std::snprintf(detail, sizeof(detail), "%s pipeline refused hr=0x%08lx%s", kind, static_cast<unsigned long>(hr),
-                  console ? "; kept for translation at first draw" : null_render_enabled() ? "; null pipeline returned" : "");
+                  console ? "; kept for translation at first draw"
+                          : null_render_enabled() || placeholder ? "; null pipeline returned" : "");
     bx_log_emit(BX_LOG_WARN, "d3d12_xs", "pipeline_refused", detail);
-    if ((!null_render_enabled() && !console) || !ppv) return hr;
+    if ((!null_render_enabled() && !console && !placeholder) || !ppv) return hr;
     auto* null_pso = new (std::nothrow) NullPipelineState(device);
     if (!null_pso) return E_OUTOFMEMORY;
     null_pso->console = std::move(console);
@@ -231,6 +234,15 @@ void log_extended(const char* kind, UINT count) {
     bx_log_emit(BX_LOG_WARN, "d3d12_xs", "pipeline_extended_desc", detail);
 }
 
+/*
+ * A compute pipeline the host cannot make (console compute shaders are not translated yet, #746)
+ * comes back as the null pipeline, logged, not as a failure: on the console the call does not fail,
+ * and the target build keeps the shader program it was making for the pipeline even when it does,
+ * with no pipeline in it; its next dispatch through that program reads inside the missing pipeline
+ * and the title exits (#722). Dispatches with the null pipeline are skipped and logged
+ * (null_render_skip), as every dispatch of untranslated compute is today. Serialized and derived
+ * pipelines still fail (refused_always_fail), so a title creates them from shaders instead.
+ */
 HRESULT create_compute(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
     if (!desc || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
@@ -240,7 +252,7 @@ HRESULT create_compute(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc
     admitted.pRootSignature = bx_xbox_unwrap_as(desc->pRootSignature);
     HRESULT hr = gate.admit("compute", "CS", desc->CS, admitted.CS);
     if (SUCCEEDED(hr)) hr = device->CreateComputePipelineState(&admitted, riid, ppv);
-    if (FAILED(hr)) return refused(device, hr, "compute", riid, ppv);
+    if (FAILED(hr)) return refused(device, hr, "compute", riid, ppv, nullptr, true);
     return bx_xbox_wrap_result(hr, riid, ppv);
 }
 

@@ -445,7 +445,42 @@ uint64_t title_span(const D3D12_RESOURCE_DESC& desc) {
 }
 
 // Implicit shadows the title has replaced, released once enough submissions have passed.
-void retire_implicit(const std::vector<ID3D12Resource*>& hosts);
+void retire_implicit(const std::vector<Shadow>& gone);
+// True when a retired implicit shadow of `title_va` has the shape of `desc`. g_lock held.
+bool retired_same_locked(uint64_t title_va, const D3D12_RESOURCE_DESC& desc);
+
+/*
+ * Counters of the work done for placed memory, logged together as one "placed_shadow_stats" event:
+ * at the 1st, 2nd, 4th, ... counted occurrence up to 65,536, then every 65,536.
+ *  created: implicit shadows made (a host resource and, for a buffer, a full copy of title memory);
+ *    created_same_va: of those, made at the address of a shadow they replaced (another shape there);
+ *    created_revivable: of those, a retired shadow of the same address and shape was still held;
+ *  reused: views that found a live shadow of the same address and shape;
+ *  retired / released: implicit shadows replaced, and released kReleaseAfter submissions later;
+ *  uploads_made: texture-contents upload buffers created; xg_computers: XG texture computers created.
+ */
+std::atomic<uint64_t> g_stat_events{0}, g_stat_created{0}, g_stat_created_same_va{0}, g_stat_created_revivable{0},
+    g_stat_reused{0}, g_stat_uploads_made{0};
+std::atomic<uint64_t> g_implicit_retired_total{0};
+std::atomic<uint64_t> g_implicit_released_total{0};
+
+void note_shadow_stats() {
+    const uint64_t n = ++g_stat_events;
+    if (n <= 65536 ? (n & (n - 1)) != 0 : (n % 65536) != 0) return;
+    char detail[320];
+    std::snprintf(detail, sizeof(detail),
+                  "events=%llu created=%llu created_same_va=%llu created_revivable=%llu reused=%llu retired=%llu released=%llu "
+                  "uploads_made=%llu xg_computers=%llu",
+                  static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_stat_created.load()),
+                  static_cast<unsigned long long>(g_stat_created_same_va.load()),
+                  static_cast<unsigned long long>(g_stat_created_revivable.load()),
+                  static_cast<unsigned long long>(g_stat_reused.load()),
+                  static_cast<unsigned long long>(g_implicit_retired_total.load()),
+                  static_cast<unsigned long long>(g_implicit_released_total.load()),
+                  static_cast<unsigned long long>(g_stat_uploads_made.load()),
+                  static_cast<unsigned long long>(bx_gdk_xg_computers_created()));
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "placed_shadow_stats", detail);
+}
 
 /*
  * A view of placed memory with no resource object: reuse the shadow made for the same address
@@ -457,7 +492,8 @@ void retire_implicit(const std::vector<ID3D12Resource*>& hosts);
  */
 ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURCE_DESC& desc) {
     const uint64_t span = title_span(desc);
-    std::vector<ID3D12Resource*> replaced;
+    std::vector<Shadow> replaced;
+    bool same_va = false, revivable = false;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         ID3D12Resource* same = nullptr;
@@ -471,17 +507,27 @@ ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D
             if (s.implicit && title_va < s.title_va + s.span && s.title_va < title_va + span) overlapping.push_back(s.host);
             return false;
         });
-        if (same) return same;
+        if (same) {
+            ++g_stat_reused;
+            note_shadow_stats();
+            return same;
+        }
         for (const void* h : overlapping) {
             const size_t i = find_host_locked(h);
             if (i == SIZE_MAX) continue;
-            replaced.push_back(g_shadows[i].host);
+            same_va = same_va || g_shadows[i].title_va == title_va;
+            replaced.push_back(g_shadows[i]);
             remove_at_locked(i);
         }
+        revivable = retired_same_locked(title_va, desc);
     }
     if (!replaced.empty()) retire_implicit(replaced);
     ID3D12Resource* resource = nullptr;
     if (FAILED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", &resource))) return nullptr;
+    ++g_stat_created;
+    if (same_va) ++g_stat_created_same_va;
+    if (revivable) ++g_stat_created_revivable;
+    note_shadow_stats();
     std::lock_guard<std::mutex> guard(g_lock);
     const size_t i = find_host_locked(resource);
     if (i != SIZE_MAX) {
@@ -611,7 +657,11 @@ HRESULT make_upload(ID3D12Device* device, TextureUpload& t) {
     HRESULT hr = t.upload_bytes ? device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
                                                                  nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.upload))
                                 : E_INVALIDARG;
-    if (SUCCEEDED(hr) && t.upload) hr = t.upload->Map(0, nullptr, reinterpret_cast<void**>(&t.mapped));
+    if (SUCCEEDED(hr) && t.upload) {
+        ++g_stat_uploads_made;
+        note_shadow_stats();
+        hr = t.upload->Map(0, nullptr, reinterpret_cast<void**>(&t.mapped));
+    }
     if (FAILED(hr) || !t.mapped) {
         if (t.upload) t.upload->Release();
         t.upload = nullptr;
@@ -692,20 +742,27 @@ void sweep_retired_locked() {
  */
 constexpr uint64_t kReleaseAfter = 64;   // queue submissions
 struct RetiredShadow {
-    ID3D12Resource* host;
+    Shadow shadow;
     uint64_t submission;
 };
-std::mutex g_implicit_lock;
-std::vector<RetiredShadow> g_implicit_retired;   // under g_implicit_lock
+std::mutex g_implicit_lock;   // taken after g_lock when both are held
+std::multimap<uint64_t, RetiredShadow> g_implicit_retired;   // title_va -> retired shadow; under g_implicit_lock
 std::atomic<uint64_t> g_submissions{0};
-std::atomic<uint64_t> g_implicit_retired_total{0};
-std::atomic<uint64_t> g_implicit_released_total{0};
 
-void retire_implicit(const std::vector<ID3D12Resource*>& hosts) {
+bool retired_same_locked(uint64_t title_va, const D3D12_RESOURCE_DESC& desc) {
+    std::lock_guard<std::mutex> guard(g_implicit_lock);
+    auto range = g_implicit_retired.equal_range(title_va);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (same_shape(it->second.shadow.desc, desc)) return true;
+    }
+    return false;
+}
+
+void retire_implicit(const std::vector<Shadow>& gone) {
     {
         std::lock_guard<std::mutex> guard(g_texture_lock);
-        for (ID3D12Resource* host : hosts) {
-            auto upload = g_texture_uploads.find(host);
+        for (const Shadow& s : gone) {
+            auto upload = g_texture_uploads.find(s.host);
             if (upload != g_texture_uploads.end()) {
                 retire_locked(upload->second);
                 g_texture_uploads.erase(upload);
@@ -713,9 +770,11 @@ void retire_implicit(const std::vector<ID3D12Resource*>& hosts) {
         }
     }
     const uint64_t now = g_submissions.load();
-    std::lock_guard<std::mutex> guard(g_implicit_lock);
-    for (ID3D12Resource* host : hosts) g_implicit_retired.push_back({host, now});
-    g_implicit_retired_total += hosts.size();
+    {
+        std::lock_guard<std::mutex> guard(g_implicit_lock);
+        for (const Shadow& s : gone) g_implicit_retired.emplace(s.title_va, RetiredShadow{s, now});
+    }
+    g_implicit_retired_total += gone.size();
 }
 
 void sweep_implicit() {
@@ -724,13 +783,12 @@ void sweep_implicit() {
     size_t pending = 0;
     {
         std::lock_guard<std::mutex> guard(g_implicit_lock);
-        for (size_t i = 0; i < g_implicit_retired.size();) {
-            if (g_implicit_retired[i].submission + kReleaseAfter <= now) {
-                release.push_back(g_implicit_retired[i].host);
-                g_implicit_retired[i] = g_implicit_retired.back();
-                g_implicit_retired.pop_back();
+        for (auto it = g_implicit_retired.begin(); it != g_implicit_retired.end();) {
+            if (it->second.submission + kReleaseAfter <= now) {
+                release.push_back(it->second.shadow.host);
+                it = g_implicit_retired.erase(it);
             } else {
-                ++i;
+                ++it;
             }
         }
         pending = g_implicit_retired.size();
@@ -743,6 +801,7 @@ void sweep_implicit() {
     }
     const uint64_t before = g_implicit_released_total.fetch_add(release.size());
     const uint64_t after = before + release.size();
+    note_shadow_stats();
     // Logged at the first release and whenever the total passes a power of two.
     auto bits = [](uint64_t v) {
         int n = 0;

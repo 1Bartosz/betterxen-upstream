@@ -57,6 +57,8 @@ HMODULE microsoft_xg() {
     return module;
 }
 
+std::atomic<uint64_t> g_computers_created{0};
+
 CreateTextureComputerFn create_computer() {
     static const CreateTextureComputerFn fn = [] {
         HMODULE xg = microsoft_xg();
@@ -69,6 +71,8 @@ CreateTextureComputerFn create_computer() {
 } // namespace
 
 bool bx_gdk_xg_available() { return create_computer() != nullptr; }
+
+uint64_t bx_gdk_xg_computers_created() { return g_computers_created.load(); }
 
 bool bx_is_console_texture_layout(const D3D12_RESOURCE_DESC& desc) {
     return desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Dimension != D3D12_RESOURCE_DIMENSION_UNKNOWN &&
@@ -85,6 +89,7 @@ bool bx_gdk_xg_layout_size(const D3D12_RESOURCE_DESC& desc, uint64_t* size, uint
     if (!create || !(bx_is_console_texture_layout(desc) || bx_is_console_default_texture(desc))) return false;
     XgComputer* computer = nullptr;
     const HRESULT hr = create(&desc, &computer);
+    if (SUCCEEDED(hr) && computer) ++g_computers_created;
     if (FAILED(hr) || !computer) {
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1) < 8) {
@@ -149,6 +154,7 @@ HRESULT bx_gdk_xg_detile(const D3D12_RESOURCE_DESC& desc, const void* tiled, uin
     }
     XgComputer* computer = nullptr;
     HRESULT hr = create(&desc, &computer);
+    if (SUCCEEDED(hr) && computer) ++g_computers_created;
     if (FAILED(hr) || !computer) return FAILED(hr) ? hr : E_FAIL;
     for (UINT sub = 0; sub < count && SUCCEEDED(hr); ++sub) {
         const UINT pitch = footprints[sub].Footprint.RowPitch;

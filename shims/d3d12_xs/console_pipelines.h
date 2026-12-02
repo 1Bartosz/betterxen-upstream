@@ -8,7 +8,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
+
+/* HLSL to DXIL with the GDK's PC dxcompiler.dll (entry `main`, vs_6_0 or ps_6_0), through the same
+   disk cache as translated shaders. False with the reason in `why` when there is no compiler or it
+   refuses the source. */
+bool bx_console_compile_hlsl(const char* source, bool pixel, std::vector<uint8_t>& out, std::string& why);
 
 /* True when BX_CONSOLE_SHADERS=1 (opt-in while the draw path is being completed). */
 bool bx_console_shaders_enabled();
@@ -54,11 +60,20 @@ bool bx_console_pipeline_info(BxConsolePipeline* pipeline, ID3D12Device** device
 /* console_descriptors.cpp: descriptors the title copies itself. `title_handle` is the title's
    descriptor handle (an address in its descriptor memory). */
 void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc);
+/* As bx_console_mark_cbv, for a constant view whose host fallback lies in `owner`, a resource the
+   shim may release early (bx_console_forget_resource). */
+void bx_console_mark_cbv_of(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc,
+                            ID3D12Resource* owner);
 void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc);
+/* The shim is releasing `resource` (placed_x.cpp, implicit shadows): views marked with it stop
+   referencing it. A marker of such a view resolves to a null view from then on. */
+void bx_console_forget_resource(ID3D12Resource* resource);
 /* Direct3D copied `count` descriptors between title handles: the title-side bytes follow. */
 void bx_console_copy_title(uint64_t dest, uint64_t src, UINT count);
 void bx_console_note_table(ID3D12GraphicsCommandList* list, UINT param, uint64_t title_handle);
 void bx_console_record_draw(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline);
 void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list);
-/* Before the host executes `host_lists`: writes the views their translated draws read. */
-void bx_console_submit(ID3D12CommandList* const* host_lists, UINT count);
+/* Before `queue` executes `host_lists`: writes the views their translated draws read. Texture
+   contents copied for those views are uploaded by a list of the shim's own, executed on `queue`
+   first. */
+void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host_lists, UINT count);

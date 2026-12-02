@@ -311,12 +311,15 @@ void test_64kb_s_128bpp() {
     c->Release();
 }
 
-// A requested mode this layer does not implement: created, laid out and reported as LINEAR.
-bool linear_fallback(const XgResourceDesc& d) {
+// A requested swizzle mode is reported as that mode, and the resource is a multiple of 64 KiB.
+// The numbers come from the mode the caller asked for and from the tile size, not from a library dump.
+bool reports_swizzle(const XgResourceDesc& d, uint32_t mode) {
     Computer* c = nullptr;
     if (g_create(&d, &c) != S_OK || !c) return false;
     XgResourceLayout L{};
-    const bool ok = c->GetResourceLayout(&L) == S_OK && L.Plane[0].MipLayout[0].SwizzleMode == 0;
+    const bool ok = c->GetResourceLayout(&L) == S_OK && L.Plane[0].MipLayout[0].SwizzleMode == mode &&
+                    c->GetResourceSizeBytes() % 65536 == 0 && c->GetResourceBaseAlignmentBytes() >= 65536 &&
+                    c->GetResourceSizeBytes() >= 65536;
     c->Release();
     return ok;
 }
@@ -324,11 +327,11 @@ bool linear_fallback(const XgResourceDesc& d) {
 void test_refusals_and_suggest(SuggestFn suggest) {
     Computer* c = nullptr;
     auto d = tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, 1, kLayout64KbS);
-    check(linear_fallback(d), "64KB_S beyond one tile falls back to a reported LINEAR layout");
+    check(reports_swizzle(d, 9), "64KB_S beyond one tile stays swizzle mode 9 and a 64 KiB multiple");
     d = tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 2, kLayout64KbS);
-    check(linear_fallback(d), "64KB_S with two mips falls back to a reported LINEAR layout");
+    check(reports_swizzle(d, 9), "64KB_S with two mips stays swizzle mode 9");
     d = tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, kLayout64KbD);
-    check(linear_fallback(d), "64KB_D falls back to a reported LINEAR layout (logged)");
+    check(reports_swizzle(d, 10), "64KB_D is reported as swizzle mode 10");
     d = tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 2);   // 64 KB, undefined swizzle: XG chooses
     check(g_create(&d, &c) == S_OK && c, "undefined-swizzle request accepted");
     if (c) {
@@ -340,7 +343,9 @@ void test_refusals_and_suggest(SuggestFn suggest) {
     }
     check(g_create(nullptr, &c) == E_INVALIDARG && g_create(&d, nullptr) == E_INVALIDARG, "null arguments");
     uint32_t layout = 0;
-    check(suggest && suggest(&d, 0, &layout) == S_OK && layout == kLayoutLinear, "suggested layout is linear");
+    // The GDK's XG suggests SW_4KB_S (0x105) for 2D colour textures (measured, #790).
+    check(suggest && suggest(&d, 0, &layout) == S_OK && layout == 0x105u,
+          "a 2D colour texture is suggested as 4KB_S, as the GDK's XG suggests");
 }
 
 }  // namespace
@@ -462,7 +467,7 @@ int main() {
         return 1;
     }
     std::printf("PASS: test_xg_xbox (%d checks: linear mips, depth/stencil planes, BC1, buffer, tiling, limits, SW_64KB_S vs D3D12 "
-                "standard swizzle, linear fallbacks)\n",
+                "standard swizzle, requested swizzle modes)\n",
                 g_checks);
     return 0;
 }

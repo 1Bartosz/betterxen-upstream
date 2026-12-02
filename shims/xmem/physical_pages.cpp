@@ -2,7 +2,10 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <limits>
+#include <map>
+#include <vector>
 #include <new>
 
 #include "bx_log.h"
@@ -38,18 +41,26 @@ ULONG64 page_offset(const Page* page) {
     return static_cast<ULONG64>(page - page->block->entries) * small_page;
 }
 
-// A run of `pages` consecutive pages of one block (offsets page..page+pages-1), mapped as one view
-// at `address`. A title maps its page pool in long runs; one view per run keeps the number of
-// placeholder splits and MapViewOfFile3 calls (each a Wine server round trip) proportional to the
-// runs, not the pages. Unmapping part of a run unmaps the view and maps the remaining sub-runs again.
+// `pages` consecutive pages of one block (offsets page..page+pages-1), mapped as one view at
+// `address`. Every view holds one 64 KB page (#729): a view cannot be split, so remapping some
+// pages of a multi-page view would unmap the others for a moment, while the console's page-table
+// update is atomic.
+//
+// In a reservation a view is recorded first and mapped when the slot is first touched (#754): each
+// MapViewOfFile3 is a Wine server round trip whose cost grows with the number of views in the
+// process, and a title maps far more pages than it touches (the target build: 135,040 pages
+// mapped, fewer than 20,480 touched in two minutes). Until then the slot is still a placeholder, so a touch faults, and
+// xmem's vectored exception handler maps the slot and resumes the instruction (lazy_fault).
 struct View {
     Page* page;
     SIZE_T pages;
     BYTE* address;
-    View* next;
+    View* next;   // chains views being built, before publish() files them in `views`
     // Mapped into an XMEM_MAPPABLE reservation: unmapping restores the placeholder so the
     // range stays reserved and can be mapped again.
     bool preserve;
+    bool mapped = true;      // false: recorded only, the slot is still a placeholder
+    DWORD protect = PAGE_READWRITE;
 };
 
 uintptr_t view_begin(const View* view) { return reinterpret_cast<uintptr_t>(view->address); }
@@ -65,11 +76,18 @@ struct Reservation {
     SIZE_T page;
     DWORD protect;
     Reservation* next;
+    // Slots already split out of the reservation's placeholder into one of their own (#754).
+    std::vector<bool> split{};
 };
 
 SRWLOCK memory_lock = SRWLOCK_INIT;
 PageBlock* blocks = nullptr;
-View* views = nullptr;
+// Every mapped view by its address. Views never overlap, so the view holding an address is the
+// last one starting at or below it. With one view per page a title has about 100,000 of them,
+// and d3d12_xs looks a pool page up for every page it maps (CopyPageMappingsBatchX), so lookups
+// must not walk them all (#729).
+using ViewMap = std::map<uintptr_t, View*>;
+ViewMap views;
 Reservation* reservations = nullptr;
 // Page tags are physical page numbers, which count 4 KiB frames: a 64 KiB page's number is a
 // multiple of 16. Titles rely on that: the target build keeps a page as the 21-bit `number >> 4`
@@ -97,8 +115,8 @@ struct Lock {
     ~Lock() { ReleaseSRWLockExclusive(&memory_lock); }
 };
 
-// Replacing part of a mapped view can leave a temporary gap across that view
-// while its remaining runs are restored. DirectStorage holds remap_lock shared
+// Remapping a page unmaps it before the new page is mapped in its slot, a short
+// gap in that slot only (other pages keep their own views). DirectStorage holds remap_lock shared
 // while accessing title memory. Mapping and freeing take it exclusively during
 // replacement. Acquire it before memory_lock to keep the lock order consistent.
 SRWLOCK remap_lock = SRWLOCK_INIT;
@@ -174,14 +192,15 @@ bool valid_span(PVOID base, SIZE_T count, SIZE_T size) {
         && count <= (std::numeric_limits<uintptr_t>::max() - address) / size;
 }
 
-bool remove_view(View** link) {
-    View* view = *link;
-    const bool unmapped = view->preserve
-        ? placeholder_api().unmap && placeholder_api().unmap(GetCurrentProcess(), view->address,
-                                                             MEM_PRESERVE_PLACEHOLDER)
-        : UnmapViewOfFile(view->address) != 0;
+// Unmaps and forgets the view at `at`; `at` then names the next view.
+bool remove_view(ViewMap::iterator& at) {
+    View* view = at->second;
+    // A view only recorded, never touched, has nothing mapped: forgetting it is all (#754).
+    const bool unmapped = !view->mapped ||
+        (view->preserve ? placeholder_api().unmap(GetCurrentProcess(), view->address, MEM_PRESERVE_PLACEHOLDER) != 0
+                        : UnmapViewOfFile(view->address) != 0);
     if (!unmapped) return false;
-    *link = view->next;
+    at = views.erase(at);
     delete view;
     return true;
 }
@@ -198,22 +217,21 @@ PVOID unmap_span(BYTE* base, SIZE_T count, SIZE_T size) {
     const auto end = begin + count * size;
 
     SIZE_T matched = 0;
-    for (const View* view = views; view; view = view->next) {
-        if (view_begin(view) >= begin && view_end(view) <= end && view->page->block->size == size) {
-            matched += view->pages;
-        }
+    for (auto at = views.lower_bound(begin); at != views.end() && at->first < end; ++at) {
+        const View* view = at->second;
+        if (view_end(view) <= end && view->page->block->size == size) matched += view->pages;
     }
     if (matched != count) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
 
-    for (View** link = &views; *link;) {
-        View* view = *link;
-        if (view_begin(view) >= begin && view_end(view) <= end && view->page->block->size == size) {
-            if (!remove_view(link)) return nullptr;
+    for (auto at = views.lower_bound(begin); at != views.end() && at->first < end;) {
+        const View* view = at->second;
+        if (view_end(view) <= end && view->page->block->size == size) {
+            if (!remove_view(at)) return nullptr;
         } else {
-            link = &view->next;
+            ++at;
         }
     }
     return base;
@@ -246,141 +264,204 @@ bool build_views(const ULONG_PTR* tags, SIZE_T count, bool preserve, View** out)
 void publish(View* pending) {
     while (pending) {
         View* next = pending->next;
-        pending->next = views;
-        views = pending;
+        pending->next = nullptr;
+        views.emplace(view_begin(pending), pending);
         pending = next;
     }
 }
 
-// Maps the run [first, first + pages) at `address` inside a reservation. The range may cover one
-// placeholder or several (left by earlier mappings); each placeholder piece inside it is split out
-// where it extends past the range and replaced with one view, so a range inside one placeholder
-// becomes one view. Returns the unlinked chain of views (through `next`) and its tail in *tail,
-// or nullptr with the error set and nothing mapped.
-View* map_run(Page* first, SIZE_T pages, BYTE* address, DWORD protect, View** tail = nullptr) {
-    const PlaceholderApi& api = placeholder_api();
+void install_lazy_fault();
+
+// Splits the slot at `at` out of the reservation's placeholder into a placeholder of its own,
+// once, when the slot is first recorded: the first touch then only has to map it (map_view).
+void split_slot(Reservation* reservation, uintptr_t at) {
+    const SIZE_T index = (at - reservation->begin) / small_page;
+    if (reservation->split.empty()) reservation->split.resize((reservation->end - reservation->begin) / small_page);
+    if (reservation->split[index]) return;
+    VirtualFree(reinterpret_cast<void*>(at), small_page, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+    reservation->split[index] = true;
+}
+
+// Records the run [first, first + pages) at `address` inside a reservation: one view per 64 KB
+// page (#729), so a later remap of some of these pages never touches the others, each in its own
+// placeholder until its first touch maps it (#754). Returns the unlinked chain of views (through
+// `next`) and its tail in *tail, or nullptr with the error set and nothing recorded.
+View* map_run(Reservation* reservation, Page* first, SIZE_T pages, BYTE* address, DWORD protect,
+              View** tail = nullptr) {
     const uintptr_t begin = reinterpret_cast<uintptr_t>(address);
-    const uintptr_t end = begin + pages * small_page;
+    install_lazy_fault();
     View* head = nullptr;
     View** link = &head;
     View* last = nullptr;
-    for (uintptr_t at = begin; at < end;) {
-        MEMORY_BASIC_INFORMATION region{};
-        uintptr_t piece_end = end;
-        if (VirtualQuery(reinterpret_cast<void*>(at), &region, sizeof(region)) && region.State == MEM_RESERVE) {
-            const uintptr_t region_end = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
-            if (region_end < piece_end) piece_end = region_end;
-        }
-        const SIZE_T piece_pages = (piece_end - at) / small_page;
-        Page* piece_first = first + (at - begin) / small_page;
-        auto* view = new (std::nothrow) View{piece_first, piece_pages, reinterpret_cast<BYTE*>(at), nullptr, true};
-        if (!view) SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-        if (view) VirtualFree(reinterpret_cast<void*>(at), piece_end - at, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-        if (!view || !api.replace(first->block->section, GetCurrentProcess(), reinterpret_cast<void*>(at),
-                                  page_offset(piece_first), piece_end - at, MEM_REPLACE_PLACEHOLDER, protect,
-                                  nullptr, 0)) {
-            const DWORD error = GetLastError();
-            delete view;
-            while (head) {
-                View* next = head->next;
-                api.unmap(GetCurrentProcess(), head->address, MEM_PRESERVE_PLACEHOLDER);
-                delete head;
-                head = next;
-            }
-            SetLastError(error);
+    // One view per page, recorded only: the slot stays a placeholder until its first touch
+    // (map_view, from lazy_fault). Nothing is asked of the host here.
+    for (SIZE_T i = 0; i < pages; ++i) {
+        auto* view = new (std::nothrow) View{first + i, 1, reinterpret_cast<BYTE*>(begin + i * small_page), nullptr, true};
+        if (!view) {
+            destroy_views(head);
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
+        view->mapped = false;
+        view->protect = protect;
+        split_slot(reservation, begin + i * small_page);
         *link = view;
         link = &view->next;
         last = view;
-        at = piece_end;
     }
     if (tail) *tail = last;
     return head;
 }
 
-// The protection of the reservation holding `view` (the view was mapped with it).
-DWORD view_protect(const View* view) {
-    const Reservation* r = find_reservation(view_begin(view), view_end(view));
-    return r ? r->protect : PAGE_READWRITE;
+bool allows(DWORD protect, ULONG_PTR access) {
+    const DWORD p = protect & 0xFF;
+    if (p == PAGE_NOACCESS || (protect & PAGE_GUARD)) return false;
+    if (access == 1) return p == PAGE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_READWRITE ||
+                            p == PAGE_EXECUTE_WRITECOPY;
+    if (access == 8) return p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE ||
+                            p == PAGE_EXECUTE_WRITECOPY;
+    return true;
 }
 
-// Unmaps the pages of *link for which removed(page, page_address) is true. A view losing every
-// page is removed; one losing some (only in a reservation) is unmapped and its remaining sub-runs
-// are mapped again in its place. On return *link is the first view after the ones handled.
+void log_slot_failure(const char* what, const void* address, DWORD error) {
+    static LONG logged = 0;
+    if (InterlockedIncrement(&logged) > 32) return;
+    char detail[256];
+    std::snprintf(detail, sizeof(detail), "%s at %p failed error=%lu", what, address, static_cast<unsigned long>(error));
+    bx_log_emit(BX_LOG_WARN, "xmem", "lazy_map_failed", detail);
+}
+
+// Commits a view of a page section (SEC_RESERVE, see XMemAllocatePhysicalPages) with `protect`,
+// once it is mapped.
+bool commit_view(void* address, DWORD protect) {
+    return VirtualAlloc(address, small_page, MEM_COMMIT, protect & 0xFF) != nullptr;
+}
+
+// Maps a recorded view's slot: replaces its placeholder with a view of the page's section, then
+// commits it. Until the commit the slot is inaccessible, so a thread touching it meanwhile faults
+// and waits for this mapping (lazy_fault) instead of seeing anything else. Called with
+// memory_lock held.
+bool map_view(View* view) {
+    if (view->mapped) return true;
+    if (!placeholder_api().replace(view->page->block->section, GetCurrentProcess(), view->address,
+                                   page_offset(view->page), small_page, MEM_REPLACE_PLACEHOLDER, view->protect,
+                                   nullptr, 0)) {
+        log_slot_failure("mapping the page", view->address, GetLastError());
+        return false;
+    }
+    if (!commit_view(view->address, view->protect)) {
+        const DWORD error = GetLastError();
+        log_slot_failure("committing the page", view->address, error);
+        placeholder_api().unmap(GetCurrentProcess(), view->address, MEM_PRESERVE_PLACEHOLDER);
+        SetLastError(error);
+        return false;
+    }
+    view->mapped = true;
+    return true;
+}
+
+// The view holding `address`, or nullptr. Called with memory_lock held.
+View* view_at(uintptr_t address) {
+    auto at = views.upper_bound(address);
+    if (at == views.begin()) return nullptr;
+    View* view = std::prev(at)->second;
+    return address < view_end(view) ? view : nullptr;
+}
+
+LONG lazy_mapped = 0;   // slots mapped on first touch, logged every 4096
+
+// First touch of a recorded slot: map it and run the instruction again. Any instruction in the
+// process takes this path, the title's or a shim's. A system call writing into the slot does not
+// fault but fails, so those writers map the slot first: ReadFile through import_hooks.cpp, and
+// XCRDAPI's own reads (read_bytes).
+// A slot another thread mapped meanwhile is retried too, when its protection allows the access;
+// every other fault is left to the next handler.
+LONG CALLBACK lazy_fault(PEXCEPTION_POINTERS ep) {
+    const EXCEPTION_RECORD& rec = *ep->ExceptionRecord;
+    if (rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec.NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t address = rec.ExceptionInformation[1];
+    const ULONG_PTR access = rec.ExceptionInformation[0];
+    const DWORD saved_error = GetLastError();
+    LONG verdict = EXCEPTION_CONTINUE_SEARCH;
+    LONG touched = 0;
+    size_t recorded = 0;
+    {
+        Lock lock;
+        recorded = views.size();
+        View* view = view_at(address);
+        if (view && view->preserve && allows(view->protect, access)) {
+            if (view->mapped) {
+                MEMORY_BASIC_INFORMATION region{};
+                if (VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof(region)) &&
+                    region.State == MEM_COMMIT && allows(region.Protect, access)) {
+                    verdict = EXCEPTION_CONTINUE_EXECUTION;
+                }
+            } else if (map_view(view)) {
+                verdict = EXCEPTION_CONTINUE_EXECUTION;
+                touched = InterlockedIncrement(&lazy_mapped);
+            }
+        }
+    }
+    if (touched % 4096 == 0 && touched) {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "%ld slots mapped on first touch (%zu recorded)", touched, recorded);
+        bx_log_emit(BX_LOG_INFO, "xmem", "lazy_map", detail);
+    }
+    SetLastError(saved_error);
+    return verdict;
+}
+
+// Installed on the first recorded mapping, after the runtime's own handlers, so it runs first.
+void install_lazy_fault() {
+    static const PVOID handle = [] {
+        bx_xmem::hook_file_reads();
+        return AddVectoredExceptionHandler(1, lazy_fault);
+    }();
+    (void)handle;
+}
+
+// Unmaps the pages of the view at `at` for which removed(page, page_address) is true. Every view
+// holds one page (#729), so a view is removed whole or kept; a view is never split and mapped
+// back, which would take pages out that the caller did not remove. On return `at` names the next
+// view.
 template <class Removed>
-bool drop_pages(View**& link, Removed removed) {
-    View* view = *link;
+bool drop_pages(ViewMap::iterator& at, Removed removed) {
+    View* view = at->second;
     SIZE_T gone = 0;
     for (SIZE_T i = 0; i < view->pages; ++i) gone += removed(view->page + i, view_begin(view) + i * small_page);
     if (gone == 0) {
-        link = &view->next;
+        ++at;
         return true;
     }
-    if (gone == view->pages) return remove_view(link);
-    if (!view->preserve) {   // a span mapped without a reservation is unmapped as a whole
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return false;
-    }
-    const DWORD protect = view_protect(view);
-    Page* first = view->page;
-    const SIZE_T pages = view->pages;
-    BYTE* address = view->address;
-    if (!remove_view(link)) return false;
-    for (SIZE_T i = 0; i < pages;) {
-        if (removed(first + i, reinterpret_cast<uintptr_t>(address) + i * small_page)) {
-            ++i;
-            continue;
-        }
-        SIZE_T j = i + 1;
-        while (j < pages && !removed(first + j, reinterpret_cast<uintptr_t>(address) + j * small_page)) ++j;
-        View* kept_tail = nullptr;
-        View* kept = map_run(first + i, j - i, address + i * small_page, protect, &kept_tail);
-        if (!kept) {
-            char detail[128];
-            std::snprintf(detail, sizeof(detail), "remapping %llu kept pages after a partial unmap failed error=%lu",
-                          static_cast<unsigned long long>(j - i), static_cast<unsigned long>(GetLastError()));
-            bx_log_emit(BX_LOG_ERROR, "xmem", "physical_remap_failed", detail);
-            return false;
-        }
-        kept_tail->next = *link;
-        *link = kept;
-        link = &kept_tail->next;
-        i = j;
-    }
-    return true;
+    if (gone == view->pages) return remove_view(at);
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return false;
 }
 
 // Unmaps every mapped page in [begin, end). Views in a reservation keep its placeholder.
 bool unmap_range(uintptr_t begin, uintptr_t end) {
-    for (View** link = &views; *link;) {
-        View* view = *link;
-        if (view_end(view) <= begin || view_begin(view) >= end) {
-            link = &view->next;
-            continue;
+    auto at = views.upper_bound(begin);
+    if (at != views.begin() && view_end(std::prev(at)->second) > begin) --at;
+    while (at != views.end() && at->first < end) {
+        if (!drop_pages(at, [&](const Page*, uintptr_t page_at) { return page_at >= begin && page_at < end; })) {
+            return false;
         }
-        if (!drop_pages(link, [&](const Page*, uintptr_t at) { return at >= begin && at < end; })) return false;
     }
     return true;
 }
 
 // Maps `count` pages (any order, duplicates allowed) at consecutive slots from `address`, one view
-// per run of consecutive pages of one block. On failure nothing stays mapped and the error is set.
-bool map_pages(Page* const* pages, SIZE_T count, BYTE* address, DWORD protect) {
+// per page. On failure nothing stays mapped and the error is set.
+bool map_pages(Reservation* reservation, Page* const* pages, SIZE_T count, BYTE* address, DWORD protect) {
     View* done = nullptr;
     for (SIZE_T i = 0; i < count;) {
         SIZE_T j = i + 1;
         while (j < count && follows(pages[j - 1], pages[j])) ++j;
         View* view_tail = nullptr;
-        View* view = map_run(pages[i], j - i, address + i * small_page, protect, &view_tail);
+        View* view = map_run(reservation, pages[i], j - i, address + i * small_page, protect, &view_tail);
         if (!view) {
             const DWORD error = GetLastError();
-            while (done) {
-                View* next = done->next;
-                placeholder_api().unmap(GetCurrentProcess(), done->address, MEM_PRESERVE_PLACEHOLDER);
-                delete done;
-                done = next;
-            }
+            destroy_views(done);   // recorded only: nothing was mapped
             SetLastError(error);
             return false;
         }
@@ -424,7 +505,7 @@ PVOID map_reserved(Reservation* reservation, BYTE* base, SIZE_T count, const ULO
         return nullptr;
     }
     if (pages) {
-        const bool mapped = map_pages(pages, count, base, reservation->protect);
+        const bool mapped = map_pages(reservation, pages, count, base, reservation->protect);
         const DWORD error = GetLastError();
         delete[] pages;
         if (!mapped) {
@@ -470,6 +551,13 @@ PVOID map_unreserved(SIZE_T count, const ULONG_PTR* tags) {
             break;
         }
         view->address = cursor;
+        if (!commit_view(cursor, PAGE_READWRITE)) {
+            const DWORD error = GetLastError();
+            UnmapViewOfFile(cursor);
+            if (split) VirtualFree(cursor + small_page, 0, MEM_RELEASE);
+            SetLastError(error);
+            break;
+        }
     }
 
     if (view) {
@@ -496,6 +584,19 @@ bool have_placeholder_api() {
 } // namespace
 
 namespace bx_xmem {
+
+// Maps every recorded, untouched slot in [begin, begin + size), so a system call can write there
+// (import_hooks.cpp). Returns how many slots it mapped.
+size_t map_untouched(uintptr_t begin, size_t size) {
+    if (!size) return 0;
+    size_t mapped = 0;
+    Lock lock;
+    for (uintptr_t at = begin & ~(uintptr_t{small_page} - 1); at < begin + size; at += small_page) {
+        View* view = view_at(at);
+        if (view && view->preserve && !view->mapped && map_view(view)) ++mapped;
+    }
+    return mapped;
+}
 
 PVOID reserve_placeholder(PVOID address, SIZE_T size, uintptr_t highest) {
     const PlaceholderApi& api = placeholder_api();
@@ -579,7 +680,7 @@ PVOID reserve_mappable(PVOID address, SIZE_T size, SIZE_T page, DWORD protect, b
             link = &(*link)->next;
         }
     }
-    *reservation = {b, b + (end - begin), page, protect, reservations};
+    *reservation = {b, b + (end - begin), page, protect, reservations, {}};
     reservations = reservation;
     return base;
 }
@@ -648,7 +749,13 @@ extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+    // SEC_RESERVE: a view of the section is mapped inaccessible and committed afterwards
+    // (commit_view). Mapped over a placeholder, a committed (SEC_COMMIT) section's view is first
+    // made accessible as the placeholder's zeroed memory and only then replaced with the section,
+    // and a thread touching the slot in between reads zeros, or writes into memory that is then
+    // discarded (#754, test_xmem_lazy_map). A reserved section's view goes straight over the
+    // inaccessible placeholder; committing it afterwards changes only its protection.
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
                                               static_cast<DWORD>(total_bytes >> 32),
                                               static_cast<DWORD>(total_bytes & 0xFFFFFFFFu), nullptr);
     if (!section) {
@@ -715,8 +822,8 @@ extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_ar
         return FALSE;
     }
 
-    for (View** link = &views; *link;) {
-        if (!drop_pages(link, [](const Page* page, uintptr_t) { return page->releasing; })) {
+    for (auto at = views.begin(); at != views.end();) {
+        if (!drop_pages(at, [](const Page* page, uintptr_t) { return page->releasing; })) {
             const DWORD error = GetLastError();
             for (SIZE_T i = 0; i < count; ++i) find_page(page_array[i])->releasing = false;
             SetLastError(error);
@@ -832,7 +939,7 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
         auto* slot = static_cast<BYTE*>(addresses[i]);
         const auto begin = reinterpret_cast<uintptr_t>(slot);
         const ULONG_PTR tag = page_array ? page_array[i] : 0;
-        const Reservation* reservation = find_reservation(begin, begin + small_page);
+        Reservation* reservation = find_reservation(begin, begin + small_page);
         ULONG_PTR j = i + 1;
         while (j < count && reinterpret_cast<uintptr_t>(addresses[j]) == begin + (j - i) * small_page &&
                find_reservation(begin, begin + (j - i + 1) * small_page) == reservation &&
@@ -843,7 +950,7 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
         }
         if (!unmap_range(begin, begin + (j - i) * small_page)) return FALSE;
         if (tag) {
-            View* view = map_run(find_page(tag), j - i, slot, reservation->protect);
+            View* view = map_run(reservation, find_page(tag), j - i, slot, reservation->protect);
             if (!view) return FALSE;
             publish(view);
         }
@@ -864,12 +971,19 @@ extern "C" int bx_xmem_query_region(uint64_t va, bx_xmem_region_info_t* out_info
     if (!out_info) return 0;
 
     Lock lock;
-    for (const View* view = views; view; view = view->next) {
-        if (va >= view_begin(view) && va < view_end(view)) {
+    auto at = views.upper_bound(va);
+    if (at != views.begin()) {
+        const View* view = std::prev(at)->second;
+        if (va < view_end(view)) {
             // Reported per 64 KB page, as when every page had its own view.
             const SIZE_T index = (va - view_begin(view)) / small_page;
             const uintptr_t base = view_begin(view) + index * small_page;
             const SIZE_T size = view->page->block->size;
+            if (!view->mapped) {
+                // Recorded, mapped on first touch: reported as the mapping it stands for.
+                *out_info = {base, size, size, view->protect, MEM_MAPPED, page_tag(view->page + index)};
+                return 1;
+            }
             MEMORY_BASIC_INFORMATION region{};
             if (!VirtualQuery(reinterpret_cast<void*>(base), &region, sizeof(region))
                 || region.AllocationBase != view->address || region.Type != MEM_MAPPED) {

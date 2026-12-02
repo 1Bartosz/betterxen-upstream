@@ -24,14 +24,16 @@
  * known here): a title that reads its descriptors back, rather than only copying them, would
  * see it. Entries without a marker are left as the host heap has them and are logged.
  *
- * Limits, logged when met: a registered texture is kept referenced for the life of the process;
- * a table changed between a draw and the submission of its list is read at submission.
+ * Limits, logged when met: a registered texture is kept referenced until the shim releases it
+ * (placed_x.cpp releases implicit shadows the title has replaced; their markers then resolve to null
+ * views); a table changed between a draw and the submission of its list is read at submission.
  */
 #include "console_pipelines.h"
 
 #include "xbox_facade.h"
 
 #include "bx_log.h"
+#include "title_memory.h"
 
 #include <array>
 #include <atomic>
@@ -76,15 +78,21 @@ struct View {
 
 std::mutex g_view_lock;
 std::vector<View> g_views(1);   // id 0 is never used
+std::vector<std::string> g_view_keys(1);
 std::unordered_map<std::string, uint32_t> g_view_ids;
+std::unordered_map<const ID3D12Resource*, std::vector<uint32_t>> g_views_of;   // resource -> ids of its views
 
-uint32_t intern(const std::string& key, const View& view) {
+/* `owner`: the resource the view depends on, when the shim may release it early; an SRV's own
+   resource otherwise. */
+uint32_t intern(const std::string& key, const View& view, ID3D12Resource* owner = nullptr) {
     std::lock_guard<std::mutex> guard(g_view_lock);
     auto it = g_view_ids.find(key);
     if (it != g_view_ids.end()) return it->second;
     const uint32_t id = static_cast<uint32_t>(g_views.size());
     g_views.push_back(view);
+    g_view_keys.push_back(key);
     if (view.resource) view.resource->AddRef();
+    if (const ID3D12Resource* index = owner ? owner : view.resource) g_views_of[index].push_back(id);
     g_view_ids.emplace(key, id);
     return id;
 }
@@ -96,10 +104,7 @@ void write_marker(uint64_t title_handle, uint32_t id) {
 }
 
 bool readable(uint64_t address, uint64_t size) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (!address || !VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info))) return false;
-    if (info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
-    return address + size <= reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
+    return bx_title_memory_present(address, size);
 }
 
 /* The constant data at `title_va`, copied to an upload ring at a 256-byte-aligned offset. The
@@ -152,7 +157,7 @@ std::atomic<uint64_t> g_resolved{0};
 std::atomic<uint64_t> g_unmarked{0};
 
 /* Writes the host view for one table entry a translated draw reads. */
-void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uint64_t entry) {
+void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uint64_t entry, BxTextureUploads* uploads) {
     uint32_t words[8] = {};
     std::memcpy(words, reinterpret_cast<const void*>(entry), sizeof(words));
     View view;
@@ -161,20 +166,28 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
         std::lock_guard<std::mutex> guard(g_view_lock);
         ok = words[1] != 0 && words[1] < g_views.size();
         if (ok) view = g_views[words[1]];
+        // Held for this resolve: bx_console_forget_resource may drop the registry's reference.
+        if (ok && view.resource) view.resource->AddRef();
     }
     const D3D12_CPU_DESCRIPTOR_HANDLE host = bx_xbox_host_cpu_handle({static_cast<SIZE_T>(entry)});
     uint64_t total = 0;
+    // A view whose resource the shim has released (an implicit shadow the title replaced) resolves
+    // to a null view: never to memory that is gone.
+    const bool released = ok && view.texture && !view.resource;
     if (ok && !use.texture && !view.texture) {
         D3D12_CONSTANT_BUFFER_VIEW_DESC copy{};
-        // Fresh bytes from title memory when it can be read; otherwise the view as created.
+        // Fresh bytes from title memory when it can be read; otherwise the view as created, or a
+        // null view when the buffer behind it has been released.
         if (constant_copy(device, view.title_va, view.cbv.SizeInBytes, &copy)) {
             device->CreateConstantBufferView(&copy, host);
         } else {
-            device->CreateConstantBufferView(&view.cbv, host);
+            device->CreateConstantBufferView(view.cbv.BufferLocation ? &view.cbv : nullptr, host);
         }
         ++g_resolved;
-    } else if (ok && use.texture && view.texture) {
-        device->CreateShaderResourceView(view.resource, view.has_srv_desc ? &view.srv : nullptr, host);
+    } else if (ok && use.texture && view.texture && !(released && !view.has_srv_desc)) {
+        // A texture placed in title memory is read through a copy of its contents (#745).
+        ID3D12Resource* contents = released ? nullptr : bx_xbox_texture_contents(view.resource, uploads);
+        device->CreateShaderResourceView(contents, view.has_srv_desc ? &view.srv : nullptr, host);
         ++g_resolved;
     } else if (sampled(g_unmarked, &total)) {
         log(BX_LOG_WARN, "console_descriptor",
@@ -184,11 +197,13 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
             ok ? "a view of the other kind" : "no view this layer created", words[0], words[1], words[2], words[3],
             static_cast<unsigned long long>(total), static_cast<unsigned long long>(g_resolved.load()));
     }
+    if (ok && view.resource) view.resource->Release();
 }
 
 } // namespace
 
-void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc) {
+void bx_console_mark_cbv_of(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc,
+                            ID3D12Resource* owner) {
     if (!bx_console_shaders_enabled() || !title_handle) return;
     View view;
     view.cbv = host_desc;
@@ -196,7 +211,34 @@ void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_C
     char key[80];
     std::snprintf(key, sizeof(key), "c%llx:%llx:%u", static_cast<unsigned long long>(title_va),
                   static_cast<unsigned long long>(host_desc.BufferLocation), host_desc.SizeInBytes);
-    write_marker(title_handle, intern(key, view));
+    write_marker(title_handle, intern(key, view, owner));
+}
+
+void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc) {
+    bx_console_mark_cbv_of(title_handle, title_va, host_desc, nullptr);
+}
+
+void bx_console_forget_resource(ID3D12Resource* resource) {
+    if (!resource) return;
+    std::vector<ID3D12Resource*> references;
+    {
+        std::lock_guard<std::mutex> guard(g_view_lock);
+        auto it = g_views_of.find(resource);
+        if (it == g_views_of.end()) return;
+        for (const uint32_t id : it->second) {
+            View& v = g_views[id];
+            if (v.resource == resource) {
+                references.push_back(resource);
+                v.resource = nullptr;
+            }
+            if (!v.texture) v.cbv.BufferLocation = 0;   // the fallback lay in the released buffer
+            // A new view made later with the same description gets a new id.
+            auto key = g_view_ids.find(g_view_keys[id]);
+            if (key != g_view_ids.end() && key->second == id) g_view_ids.erase(key);
+        }
+        g_views_of.erase(it);
+    }
+    for (ID3D12Resource* r : references) r->Release();
 }
 
 void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc) {
@@ -242,7 +284,61 @@ void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list) {
     g_tables.erase(list);
 }
 
-void bx_console_submit(ID3D12CommandList* const* host_lists, UINT count) {
+namespace {
+
+/* Per queue: a list of the shim's own that uploads texture contents (placed_x.cpp) ahead of the
+   title's lists, its allocators in turn, and a fence for both (#745). */
+struct UploadContext {
+    static constexpr UINT kTurns = 4;
+    std::mutex lock;
+    ID3D12CommandAllocator* allocators[kTurns] = {};
+    UINT64 allocator_values[kTurns] = {};
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = nullptr;
+    UINT64 next = 1;
+    UINT turn = 0;
+    bool failed = false;
+};
+std::mutex g_upload_lock;
+std::unordered_map<const void*, std::unique_ptr<UploadContext>> g_uploads;
+
+UploadContext* upload_context(ID3D12CommandQueue* queue) {
+    UploadContext* ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_upload_lock);
+        auto& slot = g_uploads[queue];
+        if (!slot) slot = std::make_unique<UploadContext>();
+        ctx = slot.get();
+    }
+    std::lock_guard<std::mutex> guard(ctx->lock);
+    if (ctx->list || ctx->failed) return ctx->failed ? nullptr : ctx;
+    ID3D12Device* device = nullptr;
+    HRESULT hr = queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device));
+    const D3D12_COMMAND_LIST_TYPE type = queue->GetDesc().Type;
+    for (UINT i = 0; SUCCEEDED(hr) && i < UploadContext::kTurns; ++i) {
+        hr = device->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&ctx->allocators[i]));
+    }
+    if (SUCCEEDED(hr)) {
+        hr = device->CreateCommandList(0, type, ctx->allocators[0], nullptr, __uuidof(ID3D12GraphicsCommandList),
+                                       reinterpret_cast<void**>(&ctx->list));
+    }
+    if (SUCCEEDED(hr)) hr = ctx->list->Close();
+    if (SUCCEEDED(hr)) hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&ctx->fence));
+    if (device) device->Release();
+    ctx->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (FAILED(hr) || !ctx->event) {
+        ctx->failed = true;
+        log(BX_LOG_WARN, "texture_upload", "no upload list for this queue (hr=0x%08lx); texture contents are not uploaded on it",
+            static_cast<unsigned long>(FAILED(hr) ? hr : E_OUTOFMEMORY));
+        return nullptr;
+    }
+    return ctx;
+}
+
+} // namespace
+
+void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host_lists, UINT count) {
     if (!bx_console_shaders_enabled()) return;
     std::vector<Draw> draws;
     {
@@ -250,6 +346,22 @@ void bx_console_submit(ID3D12CommandList* const* host_lists, UINT count) {
         for (UINT i = 0; i < count; ++i) {
             auto it = g_draws.find(host_lists[i]);
             if (it != g_draws.end()) draws.insert(draws.end(), it->second.begin(), it->second.end());
+        }
+    }
+    if (draws.empty()) return;
+    UploadContext* ctx = queue ? upload_context(queue) : nullptr;
+    std::unique_lock<std::mutex> held;
+    BxTextureUploads uploads{nullptr, nullptr, 0, false};
+    UINT turn = 0;
+    if (ctx) {
+        held = std::unique_lock<std::mutex>(ctx->lock);
+        turn = ctx->turn % UploadContext::kTurns;
+        if (ctx->fence->GetCompletedValue() < ctx->allocator_values[turn]) {
+            ctx->fence->SetEventOnCompletion(ctx->allocator_values[turn], ctx->event);
+            WaitForSingleObject(ctx->event, 2000);
+        }
+        if (SUCCEEDED(ctx->allocators[turn]->Reset()) && SUCCEEDED(ctx->list->Reset(ctx->allocators[turn], nullptr))) {
+            uploads = BxTextureUploads{ctx->list, ctx->fence, ctx->next, false};
         }
     }
     std::unordered_set<uint64_t> done;   // entries written for this submission
@@ -264,7 +376,18 @@ void bx_console_submit(ID3D12CommandList* const* host_lists, UINT count) {
             const uint64_t entry = draw.tables[uses[u].param] + static_cast<uint64_t>(kDescriptorSize) * uses[u].entry;
             if (!bx_xbox_title_descriptors(entry, 1)) continue;
             if (!done.insert(entry * 2 + (uses[u].texture ? 1 : 0)).second) continue;
-            resolve(device, key, uses[u], entry);
+            resolve(device, key, uses[u], entry, uploads.list ? &uploads : nullptr);
+        }
+    }
+    if (uploads.list) {
+        ctx->list->Close();
+        if (uploads.recorded) {
+            ID3D12CommandList* lists[] = {ctx->list};
+            queue->ExecuteCommandLists(1, lists);
+            queue->Signal(ctx->fence, uploads.value);
+            ctx->allocator_values[turn] = uploads.value;
+            ++ctx->next;
+            ++ctx->turn;
         }
     }
 }

@@ -233,6 +233,21 @@ UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type);
 void bx_xbox_descriptor_heap_forget(IUnknown* host);
 /* Records title-visible memory (from XMemAlloc) for a host resource; freed when it is released. */
 bool bx_xbox_title_memory_attach(ID3D12Resource* host, uint64_t title_va, uint64_t size, ULONGLONG attributes);
+/* Texture uploads of one submission (console_descriptors.cpp): an open list the shim executes on
+   the queue ahead of the title's lists, and the fence value signaled after it. */
+struct BxTextureUploads {
+    ID3D12GraphicsCommandList* list;
+    ID3D12Fence* fence;
+    UINT64 value;
+    bool recorded;   // set when a copy was recorded on `list`
+};
+/* The resource a view of `host` should read so that it sees the texture's contents in title memory
+   (placed_x.cpp, #745): for a texture placed in title memory, a copy of its host texture filled
+   from that memory (linear, or untiled through the GDK's XG) by a GPU copy recorded on
+   `uploads->list`, and filled again when a sampled hash of that memory changes (checked at a
+   backed-off interval); `host` itself for everything else, without `uploads`, and until a copy
+   has been recorded (failures are logged). */
+ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads* uploads);
 
 /* Logs a host call that failed (`host_call_failed`), so a refusal is never silent. */
 void bx_xbox_log_host_failure(const char* iface, const char* method, HRESULT hr);
@@ -449,6 +464,9 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Reso
                                                            D3D12_CPU_DESCRIPTOR_HANDLE dest);
 /* Drops the shadow record of a destroyed resource. */
 void bx_xbox_placed_forget(IUnknown* host);
+/* gpu_writes.cpp, at each ExecuteCommandLists: counts submissions and releases implicit shadows
+   retired long enough ago (placed_x.cpp). */
+void bx_xbox_placed_note_submission();
 
 /* Command-list slots whose structures carry interface pointers, unwrapped before the host call.
    The Xbox ResourceBarrier also returns the actions it took; 0 is returned. */

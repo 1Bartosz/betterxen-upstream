@@ -375,6 +375,46 @@ fn image_samples_on_3d_textures() {
     assert_eq!(t.layout, "FETCH 1\nUSE TEX 1\nUSE TEX 2\n");
 }
 
+/// Image instructions in the NSA (non-sequential address) encoding. MIMG with NSA set lists the
+/// address VGPRs after the first one byte each in extra words, so the addresses need not be
+/// consecutive registers (RDNA 2 ISA, MIMG NSA). A 3D sample reads s, t, r from v4, v9, v6; a 2D
+/// sample and a gather read s, t from v4, v7 and v5, v7, not from v[4:5] or v[5:6]. Encodings from
+/// llvm-mc (gfx1030).
+#[test]
+fn image_instructions_read_nsa_addresses() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    // s_load_dwordx8 s[20:27], s[8:9], 0x20; s_load_dwordx8 s[28:35], s[8:9], 0x40;
+    // image_sample_lz v[0:2], [v4, v9, v6], s[28:35], s[36:39] dmask:0x7 dim:SQ_RSRC_IMG_3D;
+    // image_sample v3, [v4, v7], s[20:27], s[36:39] dmask:0x1 dim:SQ_RSRC_IMG_2D;
+    // image_gather4_lz v[8:11], [v5, v7], s[20:27], s[36:39] dmask:0x1 dim:SQ_RSRC_IMG_2D;
+    // exp mrt0, v0, v1, v2, v3 done; s_endpgm
+    let ps = decode(&words(
+        "f40c0504 fa000020 f40c0704 fa000040 f09c0712 01270004 00000609 f080010a 01250304 00000007 \
+         f11c010a 01250805 00000007 f800080f 03020100 bf810000",
+    ))
+    .unwrap();
+    assert_eq!(
+        ps[3].to_string(),
+        "image_sample v3, [v4, v7], s[20:27], s[36:39] dmask:0x1 dim:SQ_RSRC_IMG_2D"
+    );
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    assert!(
+        h.contains(
+            "{ float4 r = tex2.SampleLevel(smp0, float3(asfloat(v4), asfloat(v9), asfloat(v6)), 0);"
+        ),
+        "{h}"
+    );
+    assert!(
+        h.contains("{ float4 r = tex1.Sample(smp0, float2(asfloat(v4), asfloat(v7)));"),
+        "{h}"
+    );
+    assert!(
+        h.contains("{ float4 r = tex1.GatherRed(smp0, float2(asfloat(v5), asfloat(v7)));"),
+        "{h}"
+    );
+}
+
 /// Sample forms still outside the model are refused, not translated as 2D: a cube map, and 16-bit
 /// (a16) addresses. Encodings from llvm-mc (gfx1030).
 #[test]
@@ -747,27 +787,38 @@ fn vconst_overwrite_clears_constant_offset() {
     );
 }
 
-/// Typed buffer loads (buffer_load_format_*) and off-address buffer loads (#718).
+/// Off-address buffer loads (#718), and typed buffer loads (buffer_load_format_*), which are
+/// refused: their data format is in the buffer descriptor, not known at translation.
 /// Encodings from llvm-mc (gfx1030).
 #[test]
-fn typed_and_off_buffer_loads() {
+fn typed_buffer_loads_refused_off_loads_translated() {
     let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    // buffer_load_dword v1, off, s[4:7], 0 offset:8
     let ps = decode(&words(
-        "f4080404 fa000020 e0000010 80040000 e0300008 80040100 e0042000 80040204 f800080f 03020100 bf810000",
+        "f4080404 fa000020 e0300008 80040100 f800080f 03020100 bf810000",
     ))
     .unwrap();
     let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
     let h = &t.ps_hlsl;
-    assert!(h.contains("t0_0 = cb1[1].x;"), "{h}");
-    assert!(h.contains("t1_0 = cb1_word(((8u) >> 2));"), "{h}");
-    assert!(h.contains("t2_0 = cb1[v4].x;"), "{h}");
-    assert!(h.contains("t2_1 = cb1[v4].y;"), "{h}");
+    assert!(h.contains("cb1_word(((8u) >> 2))"), "{h}");
+    // buffer_load_format_x and buffer_load_format_xy (idxen)
+    for load in ["e0000010 80040000", "e0042000 80040204"] {
+        let ps = decode(&words(&format!(
+            "f4080404 fa000020 {load} f800080f 03020100 bf810000"
+        )))
+        .unwrap();
+        let err = translate_pair(&vs, &ps).unwrap_err();
+        assert!(
+            err.to_string().contains("buffer descriptor"),
+            "expected the typed-load refusal, got: {err}"
+        );
+    }
 }
 
-/// 16-bit interpolation (v_interp_p1ll_f16, v_interp_p1lv_f16, v_interp_p2_f16) (#718).
-/// Encodings from llvm-mc (gfx1030).
+/// 16-bit interpolation (v_interp_p2_f16) is refused until the result's register half and the
+/// packed attribute layout are sourced (#718 review). Encodings from llvm-mc (gfx1030).
 #[test]
-fn f16_interpolation() {
+fn f16_interpolation_refused() {
     let vs = decode(&words(
         "7e080280 f80000cf 04040404 f8000e0f 00000504 bf810000",
     ))
@@ -776,8 +827,9 @@ fn f16_interpolation() {
         "d7420002 02020000 d75a0002 040a0200 d7430003 040a0100 d75a8003 040e0300 f8000c03 00000002 bf810000",
     ))
     .unwrap();
-    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
-    let h = &t.ps_hlsl;
-    assert!(h.contains("v2 = f32tof16(attr0.x);"), "{h}");
-    assert!(h.contains("v3 = f32tof16(saturate(attr0.y));"), "{h}");
+    let err = translate_pair(&vs, &ps).unwrap_err();
+    assert!(
+        err.to_string().contains("16-bit interpolation"),
+        "expected the 16-bit interpolation refusal, got: {err}"
+    );
 }

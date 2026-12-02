@@ -24,6 +24,12 @@ PVOID reserve_mappable(PVOID address, SIZE_T size, SIZE_T page, DWORD protect, b
 // MEM_PRESERVE_PLACEHOLDER). It is not recorded.
 PVOID reserve_placeholder(PVOID address, SIZE_T size, uintptr_t highest);
 
+// Pages of an XMEM_MAPPABLE reservation are mapped on first touch (#754). A system call writing
+// into one that was never touched fails instead of faulting, so file reads are routed through
+// a wrapper that maps the destination's untouched pages first (import_hooks.cpp).
+size_t map_untouched(uintptr_t begin, size_t size);
+void hook_file_reads();
+
 } // namespace bx_xmem
 
 #endif // BETTERXEN_SHIMS_XMEM_ACCOUNTING_H

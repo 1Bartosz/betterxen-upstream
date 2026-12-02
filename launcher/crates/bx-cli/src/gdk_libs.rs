@@ -1,4 +1,4 @@
-//! The GDK's own texture libraries, staged for runs of the target build (ADR 0010).
+//! Runtime texture and shader-compiler libraries staged for runs of the target build (ADR 0010).
 //!
 //! Console textures use tiled layouts and BCPack compression. BetterXen does not reimplement
 //! either: a run of the target build loads Microsoft's PC builds of the GDK's XG library
@@ -12,10 +12,11 @@
 //! `BCPackDecompress`. Conformance tests keep BetterXen's own shim: the GDK's are staged only
 //! for the configured target build, or with `--gdk-libraries`.
 //!
-//! The same staging brings the GDK's PC shader compiler (#720): `dxcompiler.dll` and, when
-//! present, the `dxil.dll` beside it. `d3d12_xs` compiles the HLSL of translated console shaders
-//! with it. They are x86-64 PE32+ files with exactly those names that export
-//! `DxcCreateInstance`; the console compilers in the GDK have other names.
+//! `d3d12_xs` compiles the HLSL of translated console shaders with `dxcompiler.dll` (#720, #757).
+//! `dxcompiler.dll` is taken first from the configured BetterXen-built open-source DXC folder
+//! (`--dxc-dir` / `BX_DXC_DIR`), falling back to the GDK's PC `dxcompiler.dll` only if no
+//! open-source build is configured. It is recognised as an x86-64 PE32+ file named
+//! `dxcompiler.dll` that exports `DxcCreateInstance`; `dxil.dll` is not needed.
 
 use std::fs;
 use std::io;
@@ -27,10 +28,8 @@ use bx_probe::probe_pe32_plus;
 pub struct GdkLibraries {
     pub xg: Option<PathBuf>,
     pub bcpack: Option<PathBuf>,
-    /// The PC `dxcompiler.dll`.
+    /// The PC `dxcompiler.dll` (open-source DXC first, GDK fallback).
     pub dxc: Option<PathBuf>,
-    /// The `dxil.dll` in the same folder as `dxc`, when there is one.
-    pub dxil: Option<PathBuf>,
 }
 
 fn contains(bytes: &[u8], needle: &[u8]) -> bool {
@@ -55,9 +54,41 @@ pub fn is_bcpack(bytes: &[u8]) -> bool {
     probe_pe32_plus(bytes).is_ok() && contains(bytes, b"BCPackDecompress\0")
 }
 
-/// Whether `bytes` are a PC DXC library (`dxcompiler.dll` or `dxil.dll`).
+/// Whether `bytes` are a PC `dxcompiler.dll` (x86-64 PE32+ exporting `DxcCreateInstance`).
 pub fn is_dxc(bytes: &[u8]) -> bool {
     probe_pe32_plus(bytes).is_ok() && contains(bytes, b"DxcCreateInstance\0")
+}
+
+/// Finds `dxcompiler.dll` under `dir` (bounded depth), recognised by name and `DxcCreateInstance`.
+pub fn find_dxc(dir: &Path) -> Option<PathBuf> {
+    let mut dxc = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if depth < 14 {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name != "dxcompiler.dll" {
+                continue;
+            }
+            if fs::read(&path).is_ok_and(|bytes| is_dxc(&bytes)) {
+                dxc.push(path);
+            }
+        }
+    }
+    dxc.sort();
+    dxc.into_iter().next()
 }
 
 /// Finds the libraries under `root` (bounded depth). When the GDK holds several builds,
@@ -101,23 +132,26 @@ pub fn find(root: &Path) -> GdkLibraries {
     xg.sort();
     bcpack.sort();
     dxc.sort();
-    let dxc = dxc.into_iter().next();
-    let dxil = dxc
-        .as_ref()
-        .and_then(|d| d.parent())
-        .map(|dir| dir.join("dxil.dll"))
-        .filter(|p| fs::read(p).is_ok_and(|bytes| is_dxc(&bytes)));
     GdkLibraries {
         xg: xg.into_iter().next(),
         bcpack: bcpack.into_iter().next(),
-        dxc,
-        dxil,
+        dxc: dxc.into_iter().next(),
     }
 }
 
-/// Builds `out` as a copy of the shim folder's files with the GDK's libraries added: its
-/// `xg_xs.dll` replaces BetterXen's shim, and `BCPack.dll` sits beside it. Returns the path of
-/// the staged `BCPack.dll`, when there is one.
+/// Resolves runtime libraries, preferring BetterXen-built open-source `dxcompiler.dll` under
+/// `dxc_dir` and falling back to the GDK's `dxcompiler.dll` under `gdk_root` only if needed.
+pub fn resolve(dxc_dir: Option<&Path>, gdk_root: Option<&Path>) -> GdkLibraries {
+    let mut libs = gdk_root.map(find).unwrap_or_default();
+    if let Some(dxc) = dxc_dir.and_then(find_dxc) {
+        libs.dxc = Some(dxc);
+    }
+    libs
+}
+
+/// Builds `out` as a copy of the shim folder's files with the runtime libraries added: the
+/// GDK's `xg_xs.dll` replaces BetterXen's shim, `dxcompiler.dll` is staged beside it, and
+/// `BCPack.dll` sits beside it. Returns the path of the staged `BCPack.dll`, when there is one.
 pub fn merge_shims(shims: &Path, libs: &GdkLibraries, out: &Path) -> io::Result<Option<PathBuf>> {
     fs::create_dir_all(out)?;
     for entry in fs::read_dir(shims)? {
@@ -131,9 +165,6 @@ pub fn merge_shims(shims: &Path, libs: &GdkLibraries, out: &Path) -> io::Result<
     }
     if let Some(dxc) = &libs.dxc {
         fs::copy(dxc, out.join("dxcompiler.dll"))?;
-    }
-    if let Some(dxil) = &libs.dxil {
-        fs::copy(dxil, out.join("dxil.dll"))?;
     }
     match &libs.bcpack {
         Some(bcpack) => {
@@ -197,15 +228,12 @@ mod tests {
         .unwrap();
         fs::write(gdk.join("c/xg_xs.dll"), pe(b"XGCreateTextureComputer\0")).unwrap(); // not the PC library
         fs::write(gdk.join("c/BCPack.dll"), pe(b"BCPackDecompress\0")).unwrap();
-        // The PC compiler and the dxil.dll beside it; a console compiler has another name, and
-        // a dxil.dll elsewhere is not taken.
+        // The PC compiler; a console compiler has another name, and dxil.dll is not needed.
         fs::write(gdk.join("a/dxcompiler.dll"), pe(b"DxcCreateInstance\0")).unwrap();
         fs::write(gdk.join("a/dxil.dll"), pe(b"DxcCreateInstance\0dxil")).unwrap();
         fs::write(gdk.join("c/dxcompiler_xs.dll"), pe(b"DxcCreateInstance\0")).unwrap();
-        fs::write(gdk.join("c/dxil.dll"), pe(b"DxcCreateInstance\0other")).unwrap();
         let libs = find(&gdk);
         assert_eq!(libs.dxc, Some(gdk.join("a/dxcompiler.dll")));
-        assert_eq!(libs.dxil, Some(gdk.join("a/dxil.dll")));
         assert_eq!(libs.xg, Some(gdk.join("a/b/xg_xs.dll")));
         assert_eq!(libs.bcpack, Some(gdk.join("c/BCPack.dll")));
 
@@ -226,11 +254,53 @@ mod tests {
             fs::read(out.join("dxcompiler.dll")).unwrap(),
             fs::read(gdk.join("a/dxcompiler.dll")).unwrap()
         );
-        assert_eq!(
-            fs::read(out.join("dxil.dll")).unwrap(),
-            fs::read(gdk.join("a/dxil.dll")).unwrap()
-        );
+        assert!(!out.join("dxil.dll").exists());
         assert!(!out.join("dxcompiler_xs.dll").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_source_dxc_takes_precedence_over_gdk_fallback() {
+        let root = std::env::temp_dir().join(format!("bx-dxc-prec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let gdk = root.join("gdk");
+        let dxc_dir = root.join("open-source-dxc");
+        let empty_dir = root.join("empty");
+        fs::create_dir_all(&gdk).unwrap();
+        fs::create_dir_all(&dxc_dir).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+
+        fs::write(
+            gdk.join("xg_xs.dll"),
+            pe(b"XGCreateTextureComputer\0XGComputeTexture2DLayout\0"),
+        )
+        .unwrap();
+        fs::write(gdk.join("dxcompiler.dll"), pe(b"DxcCreateInstance\0gdk")).unwrap();
+        fs::write(
+            dxc_dir.join("dxcompiler.dll"),
+            pe(b"DxcCreateInstance\0oss"),
+        )
+        .unwrap();
+        // A file without DxcCreateInstance is ignored.
+        fs::write(empty_dir.join("dxcompiler.dll"), pe(b"NotDxc\0")).unwrap();
+
+        // Open-source DXC wins over GDK fallback.
+        let libs = resolve(Some(&dxc_dir), Some(&gdk));
+        assert_eq!(libs.dxc, Some(dxc_dir.join("dxcompiler.dll")));
+        assert_eq!(libs.xg, Some(gdk.join("xg_xs.dll")));
+
+        // Without dxc_dir (or with an invalid one), GDK dxcompiler.dll is used as fallback.
+        let fallback = resolve(None, Some(&gdk));
+        assert_eq!(fallback.dxc, Some(gdk.join("dxcompiler.dll")));
+        let invalid_dxc = resolve(Some(&empty_dir), Some(&gdk));
+        assert_eq!(invalid_dxc.dxc, Some(gdk.join("dxcompiler.dll")));
+
+        // Open-source DXC works even without a GDK.
+        let oss_only = resolve(Some(&dxc_dir), None);
+        assert_eq!(oss_only.dxc, Some(dxc_dir.join("dxcompiler.dll")));
+        assert_eq!(oss_only.xg, None);
+        assert_eq!(oss_only.bcpack, None);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

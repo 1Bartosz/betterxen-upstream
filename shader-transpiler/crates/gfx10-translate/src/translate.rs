@@ -856,10 +856,9 @@ impl Translator {
             // means saturating integer arithmetic and abs has no meaning: those, and op_sel
             // (16-bit halves), are refused.
             let float_op = inst.name.contains("_f32");
-            let result_mods = inst.format == Format::Vop3
-                && inst.name != "v_interp_p2_f16"
-                && (inst.mods.clamp || inst.mods.omod != 0);
-            if inst.format == Format::Vop3 && inst.name != "v_interp_p2_f16" {
+            let result_mods =
+                inst.format == Format::Vop3 && (inst.mods.clamp || inst.mods.omod != 0);
+            if inst.format == Format::Vop3 {
                 let m = &inst.mods;
                 if m.op_sel != 0 || (!float_op && (m.clamp || m.omod != 0 || m.abs != 0)) {
                     return refuse(format!("modifier in '{inst}'"));
@@ -1697,10 +1696,16 @@ impl Translator {
             "buffer_load_dwordx2" => self.fetch(inst, "R32G32_UINT", false)?,
             "buffer_load_dwordx3" => self.fetch(inst, "R32G32B32_UINT", false)?,
             "buffer_load_dwordx4" => self.fetch(inst, "R32G32B32A32_UINT", false)?,
-            "buffer_load_format_x" => self.fetch(inst, "R32_FLOAT", true)?,
-            "buffer_load_format_xy" => self.fetch(inst, "R32G32_FLOAT", true)?,
-            "buffer_load_format_xyz" => self.fetch(inst, "R32G32B32_FLOAT", true)?,
-            "buffer_load_format_xyzw" => self.fetch(inst, "R32G32B32A32_FLOAT", true)?,
+            // Typed loads take their data format from the buffer descriptor, which is not known
+            // when translating; reading them as 32-bit floats would be wrong for any other format.
+            "buffer_load_format_x"
+            | "buffer_load_format_xy"
+            | "buffer_load_format_xyz"
+            | "buffer_load_format_xyzw" => {
+                return refuse(format!(
+                    "'{inst}': the data format is in the buffer descriptor, not known at translation"
+                ));
+            }
             "tbuffer_load_format_x"
             | "tbuffer_load_format_xy"
             | "tbuffer_load_format_xyz"
@@ -1771,27 +1776,12 @@ impl Translator {
                 ));
             }
             "v_interp_p1_f32_e32" | "v_interp_p1ll_f16" | "v_interp_p1lv_f16" => {}
+            // 16-bit interpolation: whether the result replaces the whole register or one half,
+            // and how packed 16-bit attributes are laid out, have no source here yet.
             "v_interp_p2_f16" => {
-                if inst.mods.abs != 0
-                    || inst.mods.neg != 0
-                    || inst.mods.omod != 0
-                    || inst.mods.op_sel != 0
-                {
-                    return refuse(format!("'{inst}'"));
-                }
-                let Operand::Attr { n, chan } = ops[2] else {
-                    return refuse(format!("'{inst}'"));
-                };
-                self.attrs.insert(u32::from(n));
-                let c = if inst.mods.high { chan | 1 } else { chan };
-                let comp = ["x", "y", "z", "w"][usize::from(c)];
-                let val = if inst.mods.clamp {
-                    format!("saturate(attr{n}.{comp})")
-                } else {
-                    format!("attr{n}.{comp}")
-                };
-                let d = self.dst(&ops[0])?;
-                self.emit(format!("{d} = f32tof16({val});"));
+                return refuse(format!(
+                    "'{inst}': 16-bit interpolation is not translated yet"
+                ));
             }
             // The value of the first active lane, as a scalar.
             "v_readfirstlane_b32" => {
@@ -1898,20 +1888,26 @@ impl Translator {
         Ok(())
     }
 
-    fn float_vec(&mut self, start: u16, len: u16) -> String {
-        for r in start..start + len {
-            self.used_v.insert(r);
+    /// The VGPR at address position `pos` of an image instruction (contiguous, or listed by the
+    /// NSA encoding), marked as read.
+    fn areg(&mut self, inst: &Inst, pos: u16) -> Result<u16, Unsupported> {
+        let r = inst
+            .address(usize::from(pos))
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        self.used_v.insert(r);
+        Ok(r)
+    }
+
+    /// `len` float address components from position `pos` (see `areg`).
+    fn float_addr(&mut self, inst: &Inst, pos: u16, len: u16) -> Result<String, Unsupported> {
+        let mut regs = Vec::new();
+        for k in 0..len {
+            regs.push(format!("asfloat(v{})", self.areg(inst, pos + k)?));
         }
-        match len {
-            1 => format!("asfloat(v{start})"),
-            2 => format!("float2(asfloat(v{start}), asfloat(v{}))", start + 1),
-            3 => format!(
-                "float3(asfloat(v{start}), asfloat(v{}), asfloat(v{}))",
-                start + 1,
-                start + 2
-            ),
-            _ => unreachable!(),
-        }
+        Ok(match len {
+            1 => regs.remove(0),
+            n => format!("float{n}({})", regs.join(", ")),
+        })
     }
 
     fn image_offset(&self, inst: &Inst, reg: u16, dim: u8) -> Result<String, Unsupported> {
@@ -1945,9 +1941,6 @@ impl Translator {
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        let (c, _) = inst.ops[1]
-            .vgpr()
-            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
         let comps: Vec<&str> = (0..4)
             .filter(|i| inst.mods.dmask & (1 << i) != 0)
             .map(|i| ["x", "y", "z", "w"][i])
@@ -1978,16 +1971,17 @@ impl Translator {
         let has_lz = parts.contains(&"lz");
         let has_cl = parts.contains(&"cl");
 
-        let mut idx = c;
+        let mut idx: u16 = 0;
         let offset = if has_o {
-            let o = self.image_offset(inst, idx, inst.mods.dim)?;
+            let r = self.areg(inst, idx)?;
+            let o = self.image_offset(inst, r, inst.mods.dim)?;
             idx += 1;
             Some(o)
         } else {
             None
         };
         let bias = if has_b {
-            let b = self.float_vec(idx, 1);
+            let b = self.float_addr(inst, idx, 1)?;
             idx += 1;
             Some(b)
         } else {
@@ -1999,8 +1993,8 @@ impl Translator {
                 2 => 3,
                 _ => 2,
             };
-            let ddx = self.float_vec(idx, grad_axes);
-            let ddy = self.float_vec(idx + grad_axes, grad_axes);
+            let ddx = self.float_addr(inst, idx, grad_axes)?;
+            let ddy = self.float_addr(inst, idx + grad_axes, grad_axes)?;
             idx += 2 * grad_axes;
             Some((ddx, ddy))
         } else {
@@ -2011,17 +2005,17 @@ impl Translator {
             1 | 4 => 2,
             _ => 3,
         };
-        let coords = self.float_vec(idx, coord_regs);
+        let coords = self.float_addr(inst, idx, coord_regs)?;
         idx += coord_regs;
         let lod = if has_l {
-            let l = self.float_vec(idx, 1);
+            let l = self.float_addr(inst, idx, 1)?;
             idx += 1;
             Some(l)
         } else {
             None
         };
         let clamp = if has_cl {
-            let cl = self.float_vec(idx, 1);
+            let cl = self.float_addr(inst, idx, 1)?;
             Some(cl)
         } else {
             None
@@ -2114,9 +2108,6 @@ impl Translator {
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        let (c, _) = inst.ops[1]
-            .vgpr()
-            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
         let comps: Vec<&str> = (0..4)
             .filter(|i| inst.mods.dmask & (1 << i) != 0)
             .map(|i| ["x", "y", "z", "w"][i])
@@ -2129,22 +2120,21 @@ impl Translator {
             1 | 4 => 2,
             _ => 3,
         };
-        for r in c..c + n_coords {
-            self.used_v.insert(r);
+        let mut a = Vec::new();
+        for k in 0..n_coords {
+            a.push(self.areg(inst, k)?);
         }
         let mip = if inst.name == "image_load_mip" {
-            self.used_v.insert(c + n_coords);
-            format!("asint(v{})", c + n_coords)
+            format!("asint(v{})", self.areg(inst, n_coords)?)
         } else {
             "0".to_string()
         };
         let coords = match inst.mods.dim {
-            0 => format!("int2(asint(v{c}), {mip})"),
-            1 | 4 => format!("int3(asint(v{c}), asint(v{}), {mip})", c + 1),
+            0 => format!("int2(asint(v{}), {mip})", a[0]),
+            1 | 4 => format!("int3(asint(v{}), asint(v{}), {mip})", a[0], a[1]),
             _ => format!(
-                "int4(asint(v{c}), asint(v{}), asint(v{}), {mip})",
-                c + 1,
-                c + 2
+                "int4(asint(v{}), asint(v{}), asint(v{}), {mip})",
+                a[0], a[1], a[2]
             ),
         };
         self.emit(format!("{{ float4 r = tex{tex}.Load({coords});"));
@@ -2162,9 +2152,6 @@ impl Translator {
     fn image_gather(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         let tex = self.image_texture(inst, &[1, 5])?;
         let (d, count) = inst.ops[0]
-            .vgpr()
-            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        let (c, _) = inst.ops[1]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
         let parts: Vec<&str> = inst
@@ -2197,16 +2184,17 @@ impl Translator {
                 "comparison sampler not in root signature: '{inst}'"
             ));
         }
-        let mut idx = c;
+        let mut idx: u16 = 0;
         let offset = if has_o {
-            let o = self.image_offset(inst, idx, inst.mods.dim)?;
+            let r = self.areg(inst, idx)?;
+            let o = self.image_offset(inst, r, inst.mods.dim)?;
             idx += 1;
             Some(o)
         } else {
             None
         };
         let coord_regs = if inst.mods.dim == 5 { 3 } else { 2 };
-        let coords = self.float_vec(idx, coord_regs);
+        let coords = self.float_addr(inst, idx, coord_regs)?;
 
         let mut args = vec!["smp0".to_string(), coords];
         if let Some(o) = offset {

@@ -13,6 +13,7 @@
 #include <atomic>
 
 #include "bx_log.h"
+#include "bx_xmem_internal.h"
 
 namespace {
 using namespace bx::storage;
@@ -247,6 +248,32 @@ private:
     Fn leave_ = nullptr;
 };
 
+// xmem maps a page of an XMEM_MAPPABLE reservation on its first touch (#754): an instruction that
+// touches it faults into xmem's handler, which maps it. ReadFile writes from the host side and
+// does not fault, it fails. So before ReadFile writes into title memory, every 64 KB page of the
+// destination that xmem tracks but that is not committed yet is touched with a read here. Call
+// it with the remap guard held, so no page is remapped between the touch and the read.
+void touch_title_pages(void* destination, DWORD size) {
+    using QueryFn = int (*)(uint64_t, bx_xmem_region_info_t*);
+    static const QueryFn query = [] {
+        const HMODULE xmem = GetModuleHandleW(L"xmem.dll");
+        return xmem ? reinterpret_cast<QueryFn>(reinterpret_cast<void*>(GetProcAddress(xmem, "bx_xmem_query_region")))
+                    : nullptr;
+    }();
+    if (!query || !destination || !size) return;
+    constexpr uintptr_t page = 64 * 1024;
+    const auto begin = reinterpret_cast<uintptr_t>(destination);
+    for (uintptr_t at = begin & ~(page - 1); at < begin + size; at += page) {
+        const uintptr_t probe = at < begin ? begin : at;
+        MEMORY_BASIC_INFORMATION region{};
+        if (VirtualQuery(reinterpret_cast<void*>(probe), &region, sizeof(region)) && region.State == MEM_COMMIT) {
+            continue;
+        }
+        bx_xmem_region_info_t info{};
+        if (query(probe, &info)) (void)*reinterpret_cast<volatile const uint8_t*>(probe);
+    }
+}
+
 HRESULT read_bytes(HANDLE file, UINT64 offset, void* destination, const void* source, DWORD size,
                    bool title_destination = false) {
     if (!size) return S_OK;
@@ -267,6 +294,7 @@ HRESULT read_bytes(HANDLE file, UINT64 offset, void* destination, const void* so
     DWORD bytes = 0;
     HRESULT result = S_OK;
     RemapGuard remap_guard(title_destination);
+    if (title_destination) touch_title_pages(destination, size);
     if (!ReadFile(file, destination, size, &bytes, &operation)) {
         const DWORD error = GetLastError();
         if (error != ERROR_IO_PENDING) {

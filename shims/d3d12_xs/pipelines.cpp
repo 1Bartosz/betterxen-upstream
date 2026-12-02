@@ -25,6 +25,7 @@
 #include "proxy.h"
 #include "shader_gate.h"
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -243,6 +244,42 @@ void log_extended(const char* kind, UINT count) {
  * (null_render_skip), as every dispatch of untranslated compute is today. Serialized and derived
  * pipelines still fail (refused_always_fail), so a title creates them from shaders instead.
  */
+/*
+ * [numthreads] of compute pipelines, for DispatchX with USE_THREAD_DIMENSIONS (thread counts, not
+ * group counts). A DXIL container's PSV0 part carries it: a uint32 size, then PSVRuntimeInfo, whose
+ * version 2 adds NumThreadsX/Y/Z at byte 36 (after the 36 bytes of PSVRuntimeInfo1; public DXC
+ * DxilPipelineStateValidation.h, MIT; noted for console containers on #755).
+ */
+std::mutex g_threads_lock;
+std::unordered_map<const void*, std::array<UINT, 3>> g_pipeline_threads;   // host compute pipeline -> numthreads
+std::unordered_map<const void*, const void*> g_list_pipeline;               // host list -> bound host pipeline
+
+bool psv0_numthreads(const void* bytes, size_t len, std::array<UINT, 3>* out) {
+    const auto* b = static_cast<const uint8_t*>(bytes);
+    auto u32 = [&](size_t at) {
+        uint32_t v = 0;
+        std::memcpy(&v, b + at, 4);
+        return v;
+    };
+    if (!b || len < 32 || std::memcmp(b, "DXBC", 4) != 0) return false;
+    const uint32_t count = u32(28);
+    if (count > 64 || 32 + 4ull * count > len) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t at = u32(32 + 4 * i);
+        if (at + 8ull > len || std::memcmp(b + at, "PSV0", 4) != 0) continue;
+        const uint32_t size = u32(at + 4);
+        if (at + 8ull + size > len || size < 4) return false;
+        const uint32_t info = u32(at + 8);
+        if (info < 48 || 4ull + 48 > size) return false;
+        const size_t base = at + 12;
+        (*out)[0] = u32(base + 36);
+        (*out)[1] = u32(base + 40);
+        (*out)[2] = u32(base + 44);
+        return (*out)[0] && (*out)[1] && (*out)[2];
+    }
+    return false;
+}
+
 HRESULT create_compute(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
     if (!desc || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
@@ -253,6 +290,11 @@ HRESULT create_compute(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc
     HRESULT hr = gate.admit("compute", "CS", desc->CS, admitted.CS);
     if (SUCCEEDED(hr)) hr = device->CreateComputePipelineState(&admitted, riid, ppv);
     if (FAILED(hr)) return refused(device, hr, "compute", riid, ppv, nullptr, true);
+    std::array<UINT, 3> threads{};
+    if (*ppv && psv0_numthreads(desc->CS.pShaderBytecode, desc->CS.BytecodeLength, &threads)) {
+        std::lock_guard<std::mutex> guard(g_threads_lock);
+        g_pipeline_threads[*ppv] = threads;
+    }
     return bx_xbox_wrap_result(hr, riid, ppv);
 }
 
@@ -349,11 +391,19 @@ bool bx_xbox_pipeline_is_null(ID3D12PipelineState* title) {
 }
 
 void bx_xbox_pipeline_forget(IUnknown* host) {
+    {
+        std::lock_guard<std::mutex> threads(g_threads_lock);
+        g_pipeline_threads.erase(host);
+    }
     std::lock_guard<std::mutex> guard(g_lock);
     erase(g_nulls, g_null_count, static_cast<NullPipelineState*>(static_cast<void*>(host)));
 }
 
 void bx_xbox_list_forget(IUnknown* host) {
+    {
+        std::lock_guard<std::mutex> threads(g_threads_lock);
+        g_list_pipeline.erase(host);
+    }
     bx_xbox_rect_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     bx_console_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     bx_console_descriptors_reset(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
@@ -413,6 +463,10 @@ void STDMETHODCALLTYPE bx_xbox_list_set_pipeline_state(void* self, ID3D12Pipelin
     ID3D12PipelineState* host = host_pipeline(pso, &is_null, &console);
     set_list_null(list, is_null, std::move(console));
     bx_xbox_rect_note_pipeline(list, host);
+    {
+        std::lock_guard<std::mutex> guard(g_threads_lock);
+        g_list_pipeline[list] = is_null ? nullptr : host;
+    }
     if (!is_null) list->SetPipelineState(host);
 }
 
@@ -456,6 +510,61 @@ void STDMETHODCALLTYPE bx_xbox_list_dispatch(void* self, UINT x, UINT y, UINT z)
     BX_D3D_TRACE("XboxGraphicsCommandList", "Dispatch");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     if (!list_skips(list, "Dispatch")) list->Dispatch(x, y, z);
+}
+
+/* DispatchX (GDK d3d12_xs.h): Dispatch plus D3D12XBOX_DISPATCH_FLAGS. Most flags steer the
+   console's wave launch (start at 0,0,0, ordered append, out-of-order waves, vector L1), which the
+   host does not have, so the dispatch is the PC one. USE_THREAD_DIMENSIONS (0x20) makes the counts
+   thread counts; turning them into group counts needs the bound shader's [numthreads], which this
+   layer does not know, so such a dispatch is skipped and logged rather than run with the wrong size. */
+void STDMETHODCALLTYPE bx_xbox_list_dispatch_x(void* self, UINT x, UINT y, UINT z, UINT flags) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "DispatchX");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    if (list_skips(list, "DispatchX")) return;
+    constexpr UINT kUseThreadDimensions = 0x20;
+    if (flags & kUseThreadDimensions) {
+        // Thread counts: groups = ceil(threads / [numthreads]) of the bound pipeline.
+        std::array<UINT, 3> n{};
+        bool known = false;
+        {
+            std::lock_guard<std::mutex> guard(g_threads_lock);
+            auto bound = g_list_pipeline.find(list);
+            if (bound != g_list_pipeline.end() && bound->second) {
+                auto t = g_pipeline_threads.find(bound->second);
+                if (t != g_pipeline_threads.end()) {
+                    n = t->second;
+                    known = true;
+                }
+            }
+        }
+        if (!known) {
+            BX_STUB_LOG("d3d12_xs.dll", "DispatchX(thread dimensions, [numthreads] unknown)");
+            return;
+        }
+        x = (x + n[0] - 1) / n[0];
+        y = (y + n[1] - 1) / n[1];
+        z = (z + n[2] - 1) / n[2];
+        // A partial last group runs whole: its extra threads are not masked (the shader's own bounds
+        // checks, if any, apply).
+    }
+    constexpr UINT kKnown = 0x04 | 0x08 | 0x10 | kUseThreadDimensions | 0x40 | 0x80;
+    if (flags & ~kKnown) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "DispatchX flags 0x%x include bits this layer does not know; dispatched as Dispatch", flags);
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "dispatch_x", detail);
+        }
+    }
+    list->Dispatch(x, y, z);
+}
+
+/* CopyResourceX (GDK d3d12_xs.h): CopyResource plus D3D12XBOX_COPY_FLAGS, which steer the console's
+   compression metadata only, as for CopyTextureRegionX. */
+void STDMETHODCALLTYPE bx_xbox_list_copy_resource_x(void* self, ID3D12Resource* dst, ID3D12Resource* src, UINT /*flags*/) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "CopyResourceX");
+    bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyResource(bx_xbox_unwrap_as<ID3D12Resource>(dst),
+                                                                bx_xbox_unwrap_as<ID3D12Resource>(src));
 }
 
 void STDMETHODCALLTYPE bx_xbox_list_execute_indirect(void* self, ID3D12CommandSignature* signature, UINT max_commands,

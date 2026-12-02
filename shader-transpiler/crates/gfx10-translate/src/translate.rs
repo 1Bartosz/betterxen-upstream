@@ -44,6 +44,7 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, Unsupported> {
 pub enum Stage {
     Vertex,
     Pixel,
+    Compute,
 }
 
 /// Where a scalar register's value came from.
@@ -108,6 +109,11 @@ impl RootLayout {
             RootKind::Constants => p.values,
             RootKind::Cbv | RootKind::Srv | RootKind::Uav => 2,
         }
+    }
+
+    /// Total packed 32-bit root values across all parameters.
+    pub fn total_dwords(&self) -> u32 {
+        self.parameters.iter().map(Self::size).sum()
     }
 
     /// The parameter root value `d` belongs to, and which of its values it is.
@@ -228,6 +234,7 @@ pub const SOP2_UINT: &[(&str, &str)] = &[
     ("s_add_u32", "({a} + {b})"),
     ("s_sub_u32", "({a} - {b})"),
     ("s_lshr_b32", "({a} >> ({b} & 31u))"),
+    ("s_ashr_i32", "(uint)((int){a} >> ({b} & 31u))"),
     ("s_min_u32", "min({a}, {b})"),
     ("s_max_u32", "max({a}, {b})"),
     // Signed forms: the same bits for add and subtract; signed compare for min and max.
@@ -266,6 +273,7 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
     ("v_and_or_b32", "(({a} & {b}) | {c})"),
     ("v_or3_b32", "({a} | {b} | {c})"),
     ("v_xor3_b32", "({a} ^ {b} ^ {c})"),
+    ("v_xad_u32", "(({a} ^ {b}) + {c})"),
     ("v_add3_u32", "({a} + {b} + {c})"),
     ("v_bfi_b32", "(({a} & {b}) | (~{a} & {c}))"),
     (
@@ -339,6 +347,11 @@ fn needs_structure(name: &str) -> bool {
         || name.starts_with("v_cndmask")
         || name.starts_with("s_cselect")
         || name.contains("saveexec")
+        || name.contains("wrexec")
+        || name == "s_bfm_b64"
+        || name == "s_bitreplicate_b64_b32"
+        || name == "s_flbit_i32_b64"
+        || name == "s_ff1_i32_b64"
         || name.starts_with("s_andn2")
         || name.starts_with("s_orn2")
         || name.starts_with("s_not_b")
@@ -360,7 +373,7 @@ fn branch_target(inst: &Inst) -> Option<usize> {
 /// Instructions that act per lane and so run only where `exec` is set. Compares and the
 /// structured instructions handle exec themselves; exports and scalar instructions are not lane
 /// instructions.
-fn is_lane_instruction(inst: &Inst) -> bool {
+fn is_lane_instruction(inst: &Inst, stage: Stage) -> bool {
     let lane_format = matches!(
         inst.format,
         Format::Vop1
@@ -371,8 +384,28 @@ fn is_lane_instruction(inst: &Inst) -> bool {
             | Format::Mubuf
             | Format::Mtbuf
             | Format::Mimg
+            | Format::Ds
+            | Format::Global
     );
-    lane_format && !inst.name.starts_with("v_cmp") && !inst.name.starts_with("v_readfirstlane")
+    if !lane_format
+        || inst.name.starts_with("v_cmp")
+        || inst.name.starts_with("v_readfirstlane")
+        || inst.name.starts_with("v_readlane")
+    {
+        return false;
+    }
+    if stage == Stage::Compute {
+        // Compute wave64 cross-lane and LDS-write instructions emit a threadgroup barrier in
+        // uniform control flow and predicate their own register/memory writes with `exec`.
+        if inst.name.starts_with("v_permlane")
+            || matches!(inst.ext, Some(Extension::Dpp(_)))
+            || (inst.format == Format::Ds
+                && (inst.name.contains("write") || inst.name.contains("store")))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// A compare condition (GFX10 VOPC names) on expressions `a`, `b`.
@@ -558,8 +591,7 @@ fn dpp16_kind(ctrl: u16) -> Option<DppKind> {
 /// Lane index expression, and a condition that is false when a row shift would read outside
 /// the lane's row of 16. The index stays inside the wave even when the condition is false, so
 /// both sides of a later select are defined.
-fn dpp16_index(kind: &DppKind) -> (String, Option<String>) {
-    let lane = LANE;
+fn dpp16_index_for(kind: &DppKind, lane: &str) -> (String, Option<String>) {
     match *kind {
         DppKind::Quad(perm) => (
             format!("({lane} & ~3u) + ((0x{perm:x}u >> (({lane} & 3u) << 1)) & 3u)"),
@@ -584,6 +616,10 @@ fn dpp16_index(kind: &DppKind) -> (String, Option<String>) {
         DppKind::RowShare(n) => (format!("({lane} & ~15u) + {n}u"), None),
         DppKind::RowXmask(n) => (format!("{lane} ^ {n}u"), None),
     }
+}
+
+fn dpp16_index(kind: &DppKind) -> (String, Option<String>) {
+    dpp16_index_for(kind, LANE)
 }
 
 /// Conditions that fail when a DPP source is not a real read: a row shift left its row of 16,
@@ -666,6 +702,32 @@ pub struct Translator {
     root_constants: BTreeSet<usize>,
     /// The vertex shader indexes a root buffer with v0 as it is on entry: the vertex index.
     reads_vertex_id: bool,
+    /// Compute `[numthreads(x, y, z)]`.
+    numthreads: [u32; 3],
+    /// SGPRs written so far (used to detect reads of entry `SV_GroupID` before overwrite).
+    written_s: BTreeSet<u16>,
+    /// Which `SV_GroupID` components (`x, y, z`) a compute shader read on entry.
+    reads_gid: [bool; 3],
+    /// Which `SV_GroupThreadID` components (`x, y, z`) a compute shader read on entry.
+    reads_gtid: [bool; 3],
+    /// Compute shader needs `SV_GroupIndex` (`bx_gi`).
+    uses_gi: bool,
+    /// Shader uses `v_cmp_class_f16`.
+    uses_class_f16: bool,
+    /// Compute shader uses 64-lane wave emulation (`groupshared` scratchpad).
+    uses_wave64: bool,
+    /// Compute shader uses LDS (`groupshared uint bx_lds[...]`).
+    uses_lds: bool,
+    /// (root parameter, table entry) of UAV buffers (`RWByteAddressBuffer`) bound via tables.
+    pub uav_buffers: BTreeSet<(u32, u32)>,
+    /// (root parameter, table entry) of UAV textures (`RWTexture*`) bound via tables.
+    pub uav_textures: BTreeSet<(u32, u32)>,
+    /// Image dimension of each table UAV texture (MIMG `dim`).
+    uav_texture_dims: BTreeMap<(u32, u32), u8>,
+    /// Pending uniform prelude for the current compute DPP64 instruction (emitted before the write).
+    dpp64_prelude: Vec<String>,
+    /// Pending write condition for the current compute DPP64 instruction.
+    dpp64_conds: Vec<String>,
 }
 
 impl Translator {
@@ -698,6 +760,65 @@ impl Translator {
             root_buffers: BTreeSet::new(),
             root_constants: BTreeSet::new(),
             reads_vertex_id: false,
+            numthreads: [64, 1, 1],
+            written_s: BTreeSet::new(),
+            reads_gid: [false; 3],
+            reads_gtid: [false; 3],
+            uses_gi: false,
+            uses_class_f16: false,
+            uses_wave64: false,
+            uses_lds: false,
+            uav_buffers: BTreeSet::new(),
+            uav_textures: BTreeSet::new(),
+            uav_texture_dims: BTreeMap::new(),
+            dpp64_prelude: Vec::new(),
+            dpp64_conds: Vec::new(),
+        }
+    }
+
+    /// A compute translator with `[numthreads]` and an optional root signature layout.
+    pub fn with_compute(numthreads: [u32; 3], root: Option<RootLayout>) -> Self {
+        let mut t = Self::new(Stage::Compute);
+        t.numthreads = numthreads;
+        t.root = root;
+        t
+    }
+
+    fn group_threads(&self) -> u32 {
+        self.numthreads[0]
+            .saturating_mul(self.numthreads[1])
+            .saturating_mul(self.numthreads[2])
+            .max(1)
+    }
+
+    fn first_root_sgpr(&self) -> u16 {
+        if self.stage == Stage::Compute {
+            4
+        } else {
+            FIRST_TABLE_SGPR
+        }
+    }
+
+    /// The first SGPR holding `SV_GroupID.x` in a compute shader (`s(4 + root_dwords)`, or `s4`
+    /// in the memory-based ABI).
+    fn group_id_base(&self) -> Option<u16> {
+        if self.stage != Stage::Compute {
+            return None;
+        }
+        match &self.root {
+            Some(layout) if layout.memory_based => Some(4),
+            Some(layout) => Some(4 + layout.total_dwords() as u16),
+            None => None,
+        }
+    }
+
+    fn wave_any(&mut self, expr: &str) -> String {
+        if self.stage == Stage::Compute {
+            self.uses_wave64 = true;
+            self.uses_gi = true;
+            format!("bx_any64({expr}, bx_gi)")
+        } else {
+            format!("WaveActiveAnyTrue({expr})")
         }
     }
 
@@ -710,6 +831,12 @@ impl Translator {
         let e = match *op {
             Operand::Sgpr { n, count: 1 } => {
                 self.used_s.insert(n);
+                if let Some(base) = self.group_id_base()
+                    && !self.written_s.contains(&n)
+                    && (base..base + 3).contains(&n)
+                {
+                    self.reads_gid[usize::from(n - base)] = true;
+                }
                 format!("s{n}")
             }
             Operand::Vgpr { n, count: 1 } => {
@@ -727,6 +854,9 @@ impl Translator {
                     && !self.written_v.contains(&0)
                 {
                     self.reads_vertex_id = true;
+                }
+                if self.stage == Stage::Compute && n < 3 && !self.written_v.contains(&n) {
+                    self.reads_gtid[usize::from(n)] = true;
                 }
                 format!("v{n}")
             }
@@ -833,6 +963,7 @@ impl Translator {
         match *op {
             Operand::Sgpr { n, count: 1 } => {
                 self.used_s.insert(n);
+                self.written_s.insert(n);
                 self.masks.remove(&n); // now holds data, not a mask
                 Ok(format!("s{n}"))
             }
@@ -858,14 +989,13 @@ impl Translator {
     }
 
     /// The root value a provenance stands for: one read from root data in memory, or, in the
-    /// register form, user-data register s(8 + d) as it is on entry.
+    /// register form, user-data register s(first_root + d) as it is on entry.
     fn root_value(&self, p: &Prov) -> Option<u32> {
         let layout = self.root.as_ref()?;
+        let base = self.first_root_sgpr();
         match *p {
             Prov::Root(d) => Some(d),
-            Prov::Sgpr(r) if !layout.memory_based && r >= FIRST_TABLE_SGPR => {
-                Some(u32::from(r - FIRST_TABLE_SGPR))
-            }
+            Prov::Sgpr(r) if !layout.memory_based && r >= base => Some(u32::from(r - base)),
             _ => None,
         }
     }
@@ -1057,10 +1187,10 @@ impl Translator {
                     let taken = match inst.name {
                         "s_cbranch_scc0" => "!scc".to_string(),
                         "s_cbranch_scc1" => "scc".to_string(),
-                        "s_cbranch_vccz" => "!WaveActiveAnyTrue(vcc)".to_string(),
-                        "s_cbranch_vccnz" => "WaveActiveAnyTrue(vcc)".to_string(),
-                        "s_cbranch_execz" => "!WaveActiveAnyTrue(exec)".to_string(),
-                        "s_cbranch_execnz" => "WaveActiveAnyTrue(exec)".to_string(),
+                        "s_cbranch_vccz" => format!("!{}", self.wave_any("vcc")),
+                        "s_cbranch_vccnz" => self.wave_any("vcc"),
+                        "s_cbranch_execz" => format!("!{}", self.wave_any("exec")),
+                        "s_cbranch_execnz" => self.wave_any("exec"),
                         _ => return refuse(format!("instruction '{inst}'")),
                     };
                     self.lines
@@ -1070,7 +1200,7 @@ impl Translator {
                 _ => {
                     let before = self.lines.len();
                     self.one(inst)?;
-                    if is_lane_instruction(inst) && self.lines.len() > before {
+                    if is_lane_instruction(inst, self.stage) && self.lines.len() > before {
                         let inner: Vec<String> = self.lines.drain(before..).collect();
                         self.predicate(inst, inner);
                     }
@@ -1088,17 +1218,47 @@ impl Translator {
         let mut out = body;
         out.push("    uint blk = 0u;".into());
         out.push(format!("    blk = {}u;", blocks.first().map_or(0, |b| b.0)));
-        out.push("    [loop] while (blk != 0xffffffffu) {".into());
-        for (k, (id, lines)) in blocks.iter().enumerate() {
-            out.push(format!(
-                "        {}if (blk == {id}u) {{",
-                if k == 0 { "" } else { "else " }
-            ));
-            out.extend(lines.iter().map(|l| format!("        {l}")));
-            out.push("        }".into());
+        let multi_wave = self.stage == Stage::Compute
+            && (self.uses_wave64 || self.uses_lds)
+            && self.group_threads() > 64;
+        if multi_wave {
+            self.uses_gi = true;
+            out.push("    [loop] while (true) {".into());
+            out.push("        uint bx_cur = bx_group_min(blk, bx_gi);".into());
+            out.push("        if (bx_cur == 0xffffffffu) { break; }".into());
+            out.push("        bool bx_run = (blk == bx_cur);".into());
+            out.push("        bool bx_saved_exec = exec;".into());
+            out.push("        if (!bx_run) { exec = false; }".into());
+            for (k, (id, lines)) in blocks.iter().enumerate() {
+                out.push(format!(
+                    "        {}if (bx_cur == {id}u) {{",
+                    if k == 0 { "" } else { "else " }
+                ));
+                for l in lines {
+                    if l.trim_start().starts_with("blk = ") {
+                        out.push(format!("        if (bx_run) {{ {} }}", l.trim()));
+                    } else {
+                        out.push(format!("        {l}"));
+                    }
+                }
+                out.push("        }".into());
+            }
+            out.push("        else { if (bx_run) { blk = 0xffffffffu; } }".into());
+            out.push("        if (!bx_run) { exec = bx_saved_exec; }".into());
+            out.push("    }".into());
+        } else {
+            out.push("    [loop] while (blk != 0xffffffffu) {".into());
+            for (k, (id, lines)) in blocks.iter().enumerate() {
+                out.push(format!(
+                    "        {}if (blk == {id}u) {{",
+                    if k == 0 { "" } else { "else " }
+                ));
+                out.extend(lines.iter().map(|l| format!("        {l}")));
+                out.push("        }".into());
+            }
+            out.push("        else { blk = 0xffffffffu; }".into());
+            out.push("    }".into());
         }
-        out.push("        else { blk = 0xffffffffu; }".into());
-        out.push("    }".into());
         self.lines = out;
         Ok(())
     }
@@ -1126,10 +1286,17 @@ impl Translator {
                 inst.format == Format::Vop3 && (inst.mods.clamp || inst.mods.omod != 0);
             if inst.format == Format::Vop3 {
                 let m = &inst.mods;
-                if m.op_sel != 0 || (!float_op && (m.clamp || m.omod != 0 || m.abs != 0)) {
+                // v_permlane16 / v_permlanex16 use op_sel bits 0..1 for fi and bc.
+                let permlane = matches!(inst.name, "v_permlane16_b32" | "v_permlanex16_b32");
+                if (!permlane && m.op_sel != 0)
+                    || (permlane && (m.op_sel & !0x3) != 0)
+                    || (!float_op && (m.clamp || m.omod != 0 || m.abs != 0))
+                {
                     return refuse(format!("modifier in '{inst}'"));
                 }
             }
+            self.dpp64_prelude.clear();
+            self.dpp64_conds.clear();
             let before = self.lines.len();
             self.step(inst)?;
             if result_mods {
@@ -1145,7 +1312,10 @@ impl Translator {
     /// computed in uniform control flow and only their register writes are selected:
     /// `vN = exec ? <value> : vN;`. Other instructions go under `if (exec) { ... }`.
     fn predicate(&mut self, inst: &Inst, lines: Vec<String>) {
-        if inst.format == Format::Mimg {
+        if inst.format == Format::Mimg
+            && !inst.name.starts_with("image_store")
+            && !inst.name.starts_with("image_atomic")
+        {
             // Each emitted string may hold several lines (`{ float4 r = ...;\n  v4 = ...;\n}`).
             // Register writes become selects; braces and local declarations stay as they are.
             let mut ok = true;
@@ -1187,8 +1357,34 @@ impl Translator {
             Operand::Special("vcc" | "vcc_lo") => "vcc".into(),
             Operand::Special("exec" | "exec_lo") => "exec".into(),
             Operand::Sgpr { n, .. } if self.masks.contains(&n) => format!("m{n}"),
+            Operand::Sgpr { n, count } if self.stage == Stage::Compute && count == 2 => {
+                self.used_s.insert(n);
+                self.used_s.insert(n + 1);
+                self.uses_gi = true;
+                let n1 = n + 1;
+                format!(
+                    "(((bx_gi & 63u) < 32u ? ((s{n} >> (bx_gi & 31u)) & 1u) : ((s{n1} >> ((bx_gi & 63u) - 32u)) & 1u)) != 0u)"
+                )
+            }
             Operand::Int(0) => "false".into(),
             Operand::Int(-1) => "true".into(),
+            Operand::Int(v) if self.stage == Stage::Compute => {
+                self.uses_gi = true;
+                let v64 = i64::from(v) as u64;
+                let lo = v64 as u32;
+                let hi = (v64 >> 32) as u32;
+                if hi == 0 {
+                    format!("((bx_gi & 63u) < 32u && (((0x{lo:x}u >> (bx_gi & 31u)) & 1u) != 0u))")
+                } else {
+                    format!(
+                        "(((bx_gi & 63u) < 32u ? ((0x{lo:x}u >> (bx_gi & 31u)) & 1u) : ((0x{hi:x}u >> ((bx_gi & 63u) - 32u)) & 1u)) != 0u)"
+                    )
+                }
+            }
+            Operand::Literal(v) if self.stage == Stage::Compute => {
+                self.uses_gi = true;
+                format!("((bx_gi & 63u) < 32u && (((0x{v:x}u >> (bx_gi & 31u)) & 1u) != 0u))")
+            }
             _ => return refuse(format!("mask operand {op}")),
         })
     }
@@ -1238,6 +1434,11 @@ impl Translator {
                 let a = self.source(inst, 0, true)?;
                 let m = self.source(inst, 1, false)?;
                 format!("bx_class({a}, {m})")
+            } else if op == "class" && ty == "f16" {
+                self.uses_class_f16 = true;
+                let a = self.source(inst, 0, false)?;
+                let m = self.source(inst, 1, false)?;
+                format!("bx_class_f16({a}, {m})")
             } else {
                 let float = ty == "f32";
                 if !matches!(ty, "f32" | "u32" | "i32") {
@@ -1322,6 +1523,35 @@ impl Translator {
     fn mask_op(&mut self, inst: &Inst) -> Result<bool, Unsupported> {
         let name = inst.name;
         let ops = inst.ops.clone();
+        if name == "s_bfm_b64" {
+            let width = self.source(inst, 0, false)?;
+            let offset = self.source(inst, 1, false)?;
+            let lane = if self.stage == Stage::Compute {
+                self.uses_gi = true;
+                "(bx_gi & 63u)"
+            } else {
+                LANE
+            };
+            if let Some(d) = self.mask_dst(&ops[0])? {
+                self.emit(format!(
+                    "{d} = (({lane} >= ({offset} & 63u)) && ({lane} < (({offset} & 63u) + ({width} & 63u))));"
+                ));
+            }
+            return Ok(true);
+        }
+        if name == "s_bitreplicate_b64_b32" {
+            let src = self.source(inst, 0, false)?;
+            let lane = if self.stage == Stage::Compute {
+                self.uses_gi = true;
+                "(bx_gi & 63u)"
+            } else {
+                LANE
+            };
+            if let Some(d) = self.mask_dst(&ops[0])? {
+                self.emit(format!("{d} = ((({src}) >> ({lane} >> 1)) & 1u) != 0u;"));
+            }
+            return Ok(true);
+        }
         const MASK_BASES: &[&str] = &[
             "s_mov",
             "s_not",
@@ -1338,17 +1568,29 @@ impl Translator {
             "s_or_saveexec",
             "s_andn2_saveexec",
             "s_orn2_saveexec",
+            "s_andn2_wrexec",
+            "s_and_wrexec",
+            "s_or_wrexec",
+            "s_xor_wrexec",
         ];
         let base = name.trim_end_matches("_b64").trim_end_matches("_b32");
         // A mask operation has a known base and at least one mask operand (exec, vcc or an SGPR
         // that holds a mask); the same instructions on ordinary data keep their data rules.
-        if base == name || !MASK_BASES.contains(&base) || !ops[1..].iter().any(|o| self.is_mask(o))
-        {
+        let any_mask = base.ends_with("_saveexec")
+            || base.ends_with("_wrexec")
+            || ops
+                .get(1..)
+                .is_some_and(|rest| rest.iter().any(|o| self.is_mask(o)))
+            || matches!(
+                ops.first(),
+                Some(Operand::Special("exec" | "exec_lo" | "vcc" | "vcc_lo"))
+            );
+        if base == name || !MASK_BASES.contains(&base) || !any_mask {
             return Ok(false);
         }
         let needed = match base {
             "s_mov" | "s_not" | "s_wqm" => 2,
-            b if b.ends_with("_saveexec") => 2,
+            b if b.ends_with("_saveexec") || b.ends_with("_wrexec") => 2,
             _ => 3,
         };
         if ops.len() < needed {
@@ -1364,8 +1606,28 @@ impl Translator {
                 self.emit(format!(
                     "{d} = {m} || QuadReadAcrossX(uint({m})) != 0u || QuadReadAcrossY(uint({m})) != 0u || QuadReadAcrossDiagonal(uint({m})) != 0u;"
                 ));
-                self.emit(format!("scc = WaveActiveAnyTrue({d});"));
+                let any = self.wave_any(&d);
+                self.emit(format!("scc = {any};"));
             }
+            return Ok(true);
+        }
+        if let Some(kind) = base.strip_suffix("_wrexec") {
+            // RDNA2 ISA: EXEC = op(S0, EXEC); D = EXEC; SCC = (EXEC != 0).
+            let src = self.mask_src(&ops[1])?;
+            let new_exec = match kind {
+                "s_andn2" => format!("{src} && !exec"),
+                "s_and" => format!("{src} && exec"),
+                "s_or" => format!("{src} || exec"),
+                "s_xor" => format!("{src} != exec"),
+                _ => return refuse(format!("instruction '{inst}'")),
+            };
+            let d = self.mask_dst(&ops[0])?;
+            let any = self.wave_any("exec");
+            self.emit(format!("exec = {new_exec};"));
+            if let Some(d) = d {
+                self.emit(format!("{d} = exec;"));
+            }
+            self.emit(format!("scc = {any};"));
             return Ok(true);
         }
         let saveexec = base.strip_suffix("_saveexec");
@@ -1379,12 +1641,13 @@ impl Translator {
                 _ => return refuse(format!("instruction '{}'", inst)),
             };
             let d = self.mask_dst(&ops[0])?;
+            let any = self.wave_any("exec");
             self.emit("{ bool old_exec = exec;");
             self.emit(format!("  exec = {new_exec};"));
             if let Some(d) = d {
                 self.emit(format!("  {d} = old_exec;"));
             }
-            self.emit("  scc = WaveActiveAnyTrue(exec); }");
+            self.emit(format!("  scc = {any}; }}"));
             return Ok(true);
         }
         let expr = match base {
@@ -1411,11 +1674,15 @@ impl Translator {
             Some(d) => {
                 self.emit(format!("{d} = {expr};"));
                 if base != "s_mov" {
-                    self.emit(format!("scc = WaveActiveAnyTrue({d});"));
+                    let any = self.wave_any(&d);
+                    self.emit(format!("scc = {any};"));
                 }
             }
             // A null destination still sets SCC (whether any lane of the result is set).
-            None if base != "s_mov" => self.emit(format!("scc = WaveActiveAnyTrue({expr});")),
+            None if base != "s_mov" => {
+                let any = self.wave_any(&expr);
+                self.emit(format!("scc = {any};"));
+            }
             None => {}
         }
         Ok(true)
@@ -1520,6 +1787,49 @@ impl Translator {
     }
 
     fn apply_dpp_mask(&mut self, inst: &Inst, before: usize, word: u32) -> Result<(), Unsupported> {
+        if self.stage == Stage::Compute {
+            let line = match self.lines.get(before..) {
+                Some([line]) => line.clone(),
+                _ => return refuse(format!("DPP form of '{inst}' is not translated")),
+            };
+            let Some((lhs, rhs)) = assignment(&line) else {
+                return refuse(format!("DPP form of '{inst}' is not translated"));
+            };
+            let (lhs, rhs) = (lhs.to_string(), rhs.to_string());
+            let mut conds = std::mem::take(&mut self.dpp64_conds);
+            if self.structured {
+                conds.insert(0, "exec".to_string());
+            }
+            if matches!(dpp_marker(inst), DPP16_MARK) {
+                let d = Dpp16::parse(word);
+                if d.row_mask != 0xf || d.bank_mask != 0xf {
+                    conds.push(format!(
+                        "((0x{row:x}u >> ((bx_gi & 63u) >> 4)) & 1u) != 0u",
+                        row = d.row_mask
+                    ));
+                    conds.push(format!(
+                        "((0x{bank:x}u >> (((bx_gi & 63u) >> 2) & 3u)) & 1u) != 0u",
+                        bank = d.bank_mask
+                    ));
+                }
+            }
+            let prelude = std::mem::take(&mut self.dpp64_prelude);
+            self.lines.truncate(before);
+            self.emit("{");
+            for p in prelude {
+                self.emit(format!("  {p}"));
+            }
+            if conds.is_empty() {
+                self.emit(format!("  {lhs} = {rhs};"));
+            } else {
+                self.emit(format!(
+                    "  if ({}) {{ {lhs} = {rhs}; }}",
+                    conds.join(" && ")
+                ));
+            }
+            self.emit("}");
+            return Ok(());
+        }
         if !matches!(dpp_marker(inst), DPP16_MARK) {
             return Ok(());
         }
@@ -1568,6 +1878,52 @@ impl Translator {
 
     /// DPP read of `reg` (the raw src0 bits) for this instruction.
     fn dpp_source(&mut self, inst: &Inst, word: u32, reg: &str) -> Result<String, Unsupported> {
+        if self.stage == Stage::Compute {
+            self.uses_wave64 = true;
+            self.uses_gi = true;
+            let (index, in_range, fi, zero_if_invalid) = match dpp_marker(inst) {
+                DPP8_FI0 | DPP8_FI1 => {
+                    let d = Dpp8::parse(word, dpp_marker(inst) == DPP8_FI1);
+                    let index = format!(
+                        "((bx_gi & 63u) & ~7u) + ((0x{sel:x}u >> (((bx_gi & 63u) & 7u) * 3u)) & 7u)",
+                        sel = d.sel
+                    );
+                    (index, None, d.fi, true)
+                }
+                DPP16_MARK => {
+                    let d = Dpp16::parse(word);
+                    let kind = dpp16_kind(d.ctrl)
+                        .ok_or_else(|| Unsupported(format!("unmodeled DPP control in '{inst}'")))?;
+                    let (index, in_range) = dpp16_index_for(&kind, "(bx_gi & 63u)");
+                    (index, in_range, d.fi, d.bound_zero)
+                }
+                _ => return refuse(format!("unmodeled DPP form of '{inst}'")),
+            };
+            self.dpp64_prelude.push(format!("uint bx_dsl = {index};"));
+            self.dpp64_prelude
+                .push(format!("uint bx_dv = bx_readlane64({reg}, bx_dsl, bx_gi);"));
+            let mut valid = Vec::new();
+            if let Some(r) = in_range {
+                valid.push(r);
+            }
+            if self.structured && !fi {
+                self.dpp64_prelude
+                    .push("uint2 bx_deb = bx_ballot64(exec, bx_gi);".to_string());
+                valid.push(
+                    "(((bx_dsl < 32u ? (bx_deb.x >> bx_dsl) : (bx_deb.y >> (bx_dsl - 32u))) & 1u) != 0u)"
+                        .to_string(),
+                );
+            }
+            if !valid.is_empty() {
+                if zero_if_invalid {
+                    self.dpp64_prelude
+                        .push(format!("if (!({})) {{ bx_dv = 0u; }}", valid.join(" && ")));
+                } else {
+                    self.dpp64_conds.extend(valid);
+                }
+            }
+            return Ok("bx_dv".to_string());
+        }
         match dpp_marker(inst) {
             DPP8_FI0 | DPP8_FI1 => {
                 let d = Dpp8::parse(word, dpp_marker(inst) == DPP8_FI1);
@@ -1604,6 +1960,7 @@ impl Translator {
         if p == Prov::Sgpr(0) && self.stage == Stage::Vertex && !memory_based {
             return Ok(TableRef::VertexBuffers);
         }
+        let first = self.first_root_sgpr();
         if let Some(layout) = &self.root {
             // With a layout, the table is the parameter the pointer's root value belongs to.
             if let Some(d) = self.root_value(&p) {
@@ -1620,10 +1977,10 @@ impl Translator {
                 };
             }
         } else if let Prov::Sgpr(r) = p
-            && (FIRST_TABLE_SGPR..FIRST_TABLE_SGPR + TABLE_COUNT).contains(&r)
+            && (first..first + TABLE_COUNT).contains(&r)
         {
             // Without one, every root parameter is taken for a table.
-            return Ok(TableRef::Root(u32::from(r - FIRST_TABLE_SGPR)));
+            return Ok(TableRef::Root(u32::from(r - first)));
         }
         refuse(format!("descriptor load from '{base}' (provenance {p:?})"))
     }
@@ -1750,6 +2107,50 @@ impl Translator {
         Ok(())
     }
 
+    /// Byte address expression for a MUBUF instruction on a root buffer.
+    fn root_buffer_addr(
+        &mut self,
+        inst: &Inst,
+        param: usize,
+        stride: u32,
+        scalar_expr: Option<&String>,
+    ) -> Result<String, Unsupported> {
+        let scalar = scalar_expr.map_or_else(String::new, |s| format!(" + {s}"));
+        match (inst.mods.idxen, inst.mods.offen, &inst.ops[1]) {
+            (true, false, Operand::Vgpr { count: 1, .. }) => {
+                if stride == 0 {
+                    return refuse(format!(
+                        "'{inst}': the stride of root parameter {param}'s buffer is not known"
+                    ));
+                }
+                let idx = self.src(&inst.ops[1].clone(), false, false)?;
+                Ok(format!("{idx} * {stride}u{scalar} + {}u", inst.mods.offset))
+            }
+            (false, true, Operand::Vgpr { count: 1, .. }) => {
+                let off = self.src(&inst.ops[1].clone(), false, false)?;
+                Ok(format!("{off}{scalar} + {}u", inst.mods.offset))
+            }
+            (true, true, Operand::Vgpr { n, count: 2 }) => {
+                if stride == 0 {
+                    return refuse(format!(
+                        "'{inst}': the stride of root parameter {param}'s buffer is not known"
+                    ));
+                }
+                let idx = self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?;
+                let off = self.src(&Operand::Vgpr { n: n + 1, count: 1 }, false, false)?;
+                Ok(format!(
+                    "{idx} * {stride}u + {off}{scalar} + {}u",
+                    inst.mods.offset
+                ))
+            }
+            (false, false, Operand::Off) => Ok(match scalar_expr {
+                Some(s) => format!("{s} + {}u", inst.mods.offset),
+                None => format!("{}u", inst.mods.offset),
+            }),
+            _ => refuse(format!("'{inst}'")),
+        }
+    }
+
     fn fetch(&mut self, inst: &Inst, format: &'static str, float: bool) -> Result<(), Unsupported> {
         let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
         let scalar_expr = match inst.ops.get(3) {
@@ -1759,39 +2160,7 @@ impl Translator {
         if let Some((param, kind, stride)) = self.root_buffer(rsrc) {
             // A load from a root buffer. `idxen`: element `index` of `stride` bytes; `offen`: a
             // byte offset in a register; `off`: neither (scalar/immediate offset only).
-            let scalar = scalar_expr
-                .as_ref()
-                .map_or_else(String::new, |s| format!(" + {s}"));
-            let at = match (inst.mods.idxen, inst.mods.offen, &inst.ops[1]) {
-                (true, false, Operand::Vgpr { count: 1, .. }) => {
-                    if stride == 0 {
-                        return refuse(format!(
-                            "'{inst}': the stride of root parameter {param}'s buffer is not known"
-                        ));
-                    }
-                    let idx = self.src(&inst.ops[1].clone(), false, false)?;
-                    format!("{idx} * {stride}u{scalar} + {}u", inst.mods.offset)
-                }
-                (false, true, Operand::Vgpr { count: 1, .. }) => {
-                    let off = self.src(&inst.ops[1].clone(), false, false)?;
-                    format!("{off}{scalar} + {}u", inst.mods.offset)
-                }
-                (true, true, Operand::Vgpr { n, count: 2 }) => {
-                    if stride == 0 {
-                        return refuse(format!(
-                            "'{inst}': the stride of root parameter {param}'s buffer is not known"
-                        ));
-                    }
-                    let idx = self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?;
-                    let off = self.src(&Operand::Vgpr { n: n + 1, count: 1 }, false, false)?;
-                    format!("{idx} * {stride}u + {off}{scalar} + {}u", inst.mods.offset)
-                }
-                (false, false, Operand::Off) => match scalar_expr {
-                    Some(s) => format!("{s} + {}u", inst.mods.offset),
-                    None => format!("{}u", inst.mods.offset),
-                },
-                _ => return refuse(format!("'{inst}'")),
-            };
+            let at = self.root_buffer_addr(inst, param, stride, scalar_expr.as_ref())?;
             let (d, count) = inst.ops[0]
                 .vgpr()
                 .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
@@ -2038,25 +2407,53 @@ impl Translator {
                 let (d, _) = ops[0]
                     .sgpr()
                     .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+                self.masks.remove(&d);
+                self.written_s.insert(d);
+                self.written_s.insert(d + 1);
                 match ops[1] {
                     Operand::Sgpr { n, .. } => {
+                        let mut root_addr = false;
                         for i in 0..2 {
                             let p = self
                                 .sprov
                                 .get(&(n + i))
                                 .cloned()
                                 .unwrap_or(Prov::Sgpr(n + i));
+                            if self.root_value(&p).is_some() {
+                                root_addr = true;
+                            }
                             self.sprov.insert(d + i, p);
+                        }
+                        if self.stage == Stage::Compute && !root_addr {
+                            for i in 0..2 {
+                                self.used_s.insert(d + i);
+                                self.used_s.insert(n + i);
+                                self.emit(format!("s{} = s{};", d + i, n + i));
+                            }
                         }
                     }
                     Operand::Int(v) => {
                         let v = i64::from(v) as u64;
-                        self.sprov.insert(d, Prov::Imm(v as u32));
-                        self.sprov.insert(d + 1, Prov::Imm((v >> 32) as u32));
+                        let lo = v as u32;
+                        let hi = (v >> 32) as u32;
+                        self.sprov.insert(d, Prov::Imm(lo));
+                        self.sprov.insert(d + 1, Prov::Imm(hi));
+                        if self.stage == Stage::Compute {
+                            self.used_s.insert(d);
+                            self.used_s.insert(d + 1);
+                            self.emit(format!("s{d} = {lo}u;"));
+                            self.emit(format!("s{} = {hi}u;", d + 1));
+                        }
                     }
                     Operand::Literal(v) => {
                         self.sprov.insert(d, Prov::Imm(v));
                         self.sprov.insert(d + 1, Prov::Imm(0));
+                        if self.stage == Stage::Compute {
+                            self.used_s.insert(d);
+                            self.used_s.insert(d + 1);
+                            self.emit(format!("s{d} = 0x{v:x}u;"));
+                            self.emit(format!("s{} = 0u;", d + 1));
+                        }
                     }
                     _ => return refuse(format!("'{inst}'")),
                 }
@@ -2199,8 +2596,108 @@ impl Translator {
                     self.sprov.insert(n, Prov::Unknown);
                 }
                 let d = self.dst(&ops[0])?;
-                self.emit(format!("{d} = WaveReadLaneFirst({a});"));
+                if self.stage == Stage::Compute {
+                    self.uses_wave64 = true;
+                    self.uses_gi = true;
+                    if self.structured {
+                        self.emit(format!("{d} = bx_readfirstlane64({a}, exec, bx_gi);"));
+                    } else {
+                        self.emit(format!("{d} = bx_readlane64({a}, 0u, bx_gi);"));
+                    }
+                } else {
+                    self.emit(format!("{d} = WaveReadLaneFirst({a});"));
+                }
             }
+            "v_readlane_b32" => {
+                if self.stage != Stage::Compute {
+                    return refuse(format!("instruction '{inst}'"));
+                }
+                let a = self.source(inst, 0, false)?;
+                let lane = self.source(inst, 1, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.uses_wave64 = true;
+                self.uses_gi = true;
+                self.emit(format!("{d} = bx_readlane64({a}, {lane}, bx_gi);"));
+            }
+            "v_permlane16_b32" | "v_permlanex16_b32" => {
+                self.permlane16(inst, name == "v_permlanex16_b32")?;
+            }
+            "v_mbcnt_lo_u32_b32" => {
+                let a = self.source(inst, 0, false)?;
+                let b = self.source(inst, 1, false)?;
+                let d = self.dst(&ops[0])?;
+                let lane = if self.stage == Stage::Compute {
+                    self.uses_gi = true;
+                    "(bx_gi & 63u)"
+                } else {
+                    LANE
+                };
+                self.emit(format!(
+                    "{d} = ({b} + countbits({a} & (({lane} < 32u) ? ((1u << ({lane} & 31u)) - 1u) : 0xffffffffu)));"
+                ));
+            }
+            "v_mbcnt_hi_u32_b32" => {
+                let a = self.source(inst, 0, false)?;
+                let b = self.source(inst, 1, false)?;
+                let d = self.dst(&ops[0])?;
+                let lane = if self.stage == Stage::Compute {
+                    self.uses_gi = true;
+                    "(bx_gi & 63u)"
+                } else {
+                    LANE
+                };
+                self.emit(format!(
+                    "{d} = ({b} + countbits({a} & (({lane} >= 32u) ? ((1u << (({lane} - 32u) & 31u)) - 1u) : 0u)));"
+                ));
+            }
+            "v_lshrrev_b64" | "v_lshlrev_b64" | "v_ashrrev_i64" => {
+                self.v_shift64(inst)?;
+            }
+            "s_barrier" => {
+                if self.stage != Stage::Compute {
+                    return refuse(format!("instruction '{inst}'"));
+                }
+                self.emit("GroupMemoryBarrierWithGroupSync();");
+            }
+            "s_flbit_i32_b64" => {
+                self.s_bit_mask_scalar(inst, "flbit64")?;
+            }
+            "s_flbit_i32_b32" => {
+                let a = self.source(inst, 0, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!(
+                    "{d} = ({a} != 0u) ? (31u - firstbithigh({a})) : 0xffffffffu;"
+                ));
+            }
+            "s_ff1_i32_b64" => {
+                self.s_bit_mask_scalar(inst, "ff1_64")?;
+            }
+            "s_bcnt1_i32_b64" => {
+                self.s_bit_mask_scalar(inst, "bcnt1_64")?;
+            }
+            "s_bcnt1_i32_b32" => {
+                self.s_bcnt1_32(inst)?;
+            }
+            "buffer_store_dword" => self.buffer_store(inst, 1)?,
+            "buffer_store_dwordx2" => self.buffer_store(inst, 2)?,
+            "buffer_store_dwordx3" => self.buffer_store(inst, 3)?,
+            "buffer_store_dwordx4" => self.buffer_store(inst, 4)?,
+            _ if name.starts_with("buffer_atomic_") => self.buffer_atomic(inst)?,
+            "global_load_dword" => self.global_mem(inst, 1, false)?,
+            "global_load_dwordx2" => self.global_mem(inst, 2, false)?,
+            "global_load_dwordx3" => self.global_mem(inst, 3, false)?,
+            "global_load_dwordx4" => self.global_mem(inst, 4, false)?,
+            "global_store_dword" => self.global_mem(inst, 1, true)?,
+            "global_store_dwordx2" => self.global_mem(inst, 2, true)?,
+            "global_store_dwordx3" => self.global_mem(inst, 3, true)?,
+            "global_store_dwordx4" => self.global_mem(inst, 4, true)?,
+            _ if inst.format == Format::Ds => self.ds_op(inst)?,
             // Multiply-add. v_mac/v_mad (GFX10.1 forms the console compiler still emits) are
             // unfused and v_fma* fused; HLSL `mad` lets the compiler choose, as for v_fma_f32.
             "v_mac_f32_e32" | "v_mac_f32_e64" => {
@@ -2248,12 +2745,16 @@ impl Translator {
                     }
                 }
             }
-            "v_add_nc_u32_e32" => {
+            "v_add_nc_u32_e32" | "v_add_nc_u32_e64" => {
                 // Without a root layout, a VS is taken to use a plain add only to adjust the
                 // vertex index, which the input assembler does (the prototype's rule). A shader
                 // translated with a layout may compute buffer offsets with it. An SDWA or DPP
                 // add is a real operation either way.
-                if self.stage == Stage::Vertex && self.root.is_none() && inst.ext.is_none() {
+                if name == "v_add_nc_u32_e32"
+                    && self.stage == Stage::Vertex
+                    && self.root.is_none()
+                    && inst.ext.is_none()
+                {
                     return Ok(());
                 }
                 let d = self.dst(&ops[0])?;
@@ -2266,11 +2767,500 @@ impl Translator {
             }
             _ if name.starts_with("image_sample") => self.image_sample(inst)?,
             "image_load" | "image_load_mip" => self.image_load(inst)?,
+            "image_store" | "image_store_mip" => self.image_store(inst)?,
             _ if name.starts_with("image_gather4") => self.image_gather(inst)?,
             "exp" => self.export(inst)?,
             _ => return refuse(format!("instruction '{inst}'")),
         }
         Ok(())
+    }
+
+    fn permlane16(&mut self, inst: &Inst, x16: bool) -> Result<(), Unsupported> {
+        if self.stage != Stage::Compute {
+            return refuse(format!("instruction '{inst}'"));
+        }
+        let src0 = self.source(inst, 0, false)?;
+        let s0 = self.source(inst, 1, false)?;
+        let s1 = self.source(inst, 2, false)?;
+        let d = self.dst(&inst.ops[0])?;
+        let fi = (inst.mods.op_sel & 1) != 0;
+        let bc = (inst.mods.op_sel & 2) != 0;
+        self.uses_wave64 = true;
+        self.uses_gi = true;
+        let row_expr = if x16 {
+            "((bx_pl & ~15u) ^ 16u)"
+        } else {
+            "(bx_pl & ~15u)"
+        };
+        self.emit("{");
+        self.emit("  uint bx_pl = bx_gi & 63u;");
+        self.emit(format!(
+            "  uint bx_psel = ((((bx_pl & 8u) != 0u) ? ({s1}) : ({s0})) >> ((bx_pl & 7u) * 4u)) & 15u;"
+        ));
+        self.emit(format!("  uint bx_psrc = {row_expr} + bx_psel;"));
+        self.emit(format!(
+            "  uint bx_pv = bx_readlane64({src0}, bx_psrc, bx_gi);"
+        ));
+        let mut conds = Vec::new();
+        if self.structured {
+            conds.push("exec".to_string());
+        }
+        if self.structured && !fi {
+            self.emit("  uint2 bx_peb = bx_ballot64(exec, bx_gi);");
+            let active = "(((bx_psrc < 32u ? (bx_peb.x >> bx_psrc) : (bx_peb.y >> (bx_psrc - 32u))) & 1u) != 0u)";
+            if bc {
+                self.emit(format!("  if (!{active}) {{ bx_pv = 0u; }}"));
+            } else {
+                conds.push(active.to_string());
+            }
+        }
+        if conds.is_empty() {
+            self.emit(format!("  {d} = bx_pv;"));
+        } else {
+            self.emit(format!("  if ({}) {{ {d} = bx_pv; }}", conds.join(" && ")));
+        }
+        self.emit("}");
+        Ok(())
+    }
+
+    fn v_shift64(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        let (d, _) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let shift = self.source(inst, 0, false)?;
+        let (s_lo, s_hi) = match inst.ops[inst.first_src + 1] {
+            Operand::Sgpr { n, count: 2 } => {
+                let lo = self.src(&Operand::Sgpr { n, count: 1 }, false, false)?;
+                let hi = self.src(&Operand::Sgpr { n: n + 1, count: 1 }, false, false)?;
+                (lo, hi)
+            }
+            Operand::Vgpr { n, count: 2 } => {
+                let lo = self.src(&Operand::Vgpr { n, count: 1 }, false, false)?;
+                let hi = self.src(&Operand::Vgpr { n: n + 1, count: 1 }, false, false)?;
+                (lo, hi)
+            }
+            Operand::Int(v) => {
+                let v = i64::from(v) as u64;
+                (format!("{}u", v as u32), format!("{}u", (v >> 32) as u32))
+            }
+            Operand::Literal(v) => (format!("0x{v:x}u"), "0u".to_string()),
+            _ => return refuse(format!("'{inst}'")),
+        };
+        let d_lo = self.dst(&Operand::Vgpr { n: d, count: 1 })?;
+        let d_hi = self.dst(&Operand::Vgpr { n: d + 1, count: 1 })?;
+        self.emit("{");
+        self.emit(format!("  uint bx_sh = ({shift}) & 63u;"));
+        self.emit(format!("  uint bx_lo = {s_lo}; uint bx_hi = {s_hi};"));
+        match inst.name {
+            "v_lshrrev_b64" => {
+                self.emit("  uint bx_rlo = (bx_sh == 0u) ? bx_lo : (bx_sh < 32u ? ((bx_lo >> bx_sh) | (bx_hi << (32u - bx_sh))) : (bx_hi >> (bx_sh - 32u)));");
+                self.emit("  uint bx_rhi = (bx_sh < 32u) ? (bx_hi >> bx_sh) : 0u;");
+            }
+            "v_lshlrev_b64" => {
+                self.emit("  uint bx_rlo = (bx_sh < 32u) ? (bx_lo << bx_sh) : 0u;");
+                self.emit("  uint bx_rhi = (bx_sh == 0u) ? bx_hi : (bx_sh < 32u ? ((bx_hi << bx_sh) | (bx_lo >> (32u - bx_sh))) : (bx_lo << (bx_sh - 32u)));");
+            }
+            "v_ashrrev_i64" => {
+                self.emit("  uint bx_rlo = (bx_sh == 0u) ? bx_lo : (bx_sh < 32u ? ((bx_lo >> bx_sh) | (bx_hi << (32u - bx_sh))) : (uint)((int)bx_hi >> (bx_sh - 32u)));");
+                self.emit("  uint bx_rhi = (bx_sh < 32u) ? (uint)((int)bx_hi >> bx_sh) : (uint)((int)bx_hi >> 31);");
+            }
+            _ => return refuse(format!("'{inst}'")),
+        }
+        self.emit(format!("  {d_lo} = bx_rlo; {d_hi} = bx_rhi;"));
+        self.emit("}");
+        Ok(())
+    }
+
+    fn s_bit_mask_scalar(&mut self, inst: &Inst, op: &str) -> Result<(), Unsupported> {
+        if self.stage != Stage::Compute {
+            return refuse(format!("instruction '{inst}'"));
+        }
+        let m = self.mask_src(&inst.ops[1].clone())?;
+        if let Some((n, _)) = inst.ops[0].sgpr() {
+            self.sprov.insert(n, Prov::Unknown);
+        }
+        let d = self.dst(&inst.ops[0])?;
+        self.uses_wave64 = true;
+        self.uses_gi = true;
+        let body = match op {
+            "flbit64" => {
+                "(bx_b.y != 0u) ? (31u - firstbithigh(bx_b.y)) : ((bx_b.x != 0u) ? (63u - firstbithigh(bx_b.x)) : 0xffffffffu)"
+            }
+            "ff1_64" => {
+                "(bx_b.x != 0u) ? firstbitlow(bx_b.x) : ((bx_b.y != 0u) ? (32u + firstbitlow(bx_b.y)) : 0xffffffffu)"
+            }
+            "bcnt1_64" => "countbits(bx_b.x) + countbits(bx_b.y)",
+            _ => return refuse(format!("instruction '{inst}'")),
+        };
+        self.emit(format!(
+            "{{ uint2 bx_b = bx_ballot64({m}, bx_gi); {d} = {body}; }}"
+        ));
+        Ok(())
+    }
+
+    fn s_bcnt1_32(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if let Some((n, _)) = inst.ops[0].sgpr() {
+            self.sprov.insert(n, Prov::Unknown);
+        }
+        let d = self.dst(&inst.ops[0])?;
+        match inst.ops[1] {
+            Operand::Special(s @ ("vcc_lo" | "vcc_hi" | "exec_lo" | "exec_hi"))
+                if self.stage == Stage::Compute =>
+            {
+                let mask = if s.starts_with("vcc") { "vcc" } else { "exec" };
+                let half = if s.ends_with("_hi") { "y" } else { "x" };
+                self.uses_wave64 = true;
+                self.uses_gi = true;
+                self.emit(format!(
+                    "{{ uint2 bx_b = bx_ballot64({mask}, bx_gi); {d} = countbits(bx_b.{half}); }}"
+                ));
+                Ok(())
+            }
+            _ => {
+                let a = self.source(inst, 0, false)?;
+                self.emit(format!("{d} = countbits({a});"));
+                Ok(())
+            }
+        }
+    }
+
+    /// Resolve a buffer descriptor register (`s[rsrc:rsrc+3]`) as a writable UAV buffer:
+    /// either a root UAV (`rootbuf{param}`) or a table UAV (`uavbuf{suffix}`).
+    fn uav_buffer_target(
+        &mut self,
+        inst: &Inst,
+        rsrc: u16,
+        scalar_expr: Option<&String>,
+    ) -> Result<(String, String), Unsupported> {
+        if let Some((param, kind, stride)) = self.root_buffer(rsrc) {
+            if kind != RootKind::Uav {
+                return refuse(format!("'{inst}': write to non-UAV root parameter {param}"));
+            }
+            let at = self.root_buffer_addr(inst, param, stride, scalar_expr)?;
+            self.root_buffers.insert(param);
+            return Ok((format!("rootbuf{param}"), at));
+        }
+        if let Some(Prov::ConstantBuffer(table, entry)) = self.sprov.get(&rsrc).cloned() {
+            let at = self.root_buffer_addr(inst, table as usize, 0, scalar_expr)?;
+            self.uav_buffers.insert((table, entry));
+            return Ok((format!("uavbuf{}", res_suffix(table, entry)), at));
+        }
+        refuse(format!(
+            "'{inst}': buffer write through {:?}",
+            self.sprov.get(&rsrc)
+        ))
+    }
+
+    fn buffer_store(&mut self, inst: &Inst, count: u16) -> Result<(), Unsupported> {
+        let (v, _) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
+        let scalar_expr = match inst.ops.get(3) {
+            None | Some(Operand::Int(0)) => None,
+            Some(op) => Some(self.src(&op.clone(), false, false)?),
+        };
+        let (buf, at) = self.uav_buffer_target(inst, rsrc, scalar_expr.as_ref())?;
+        for i in 0..count {
+            let val = self.src(&Operand::Vgpr { n: v + i, count: 1 }, false, false)?;
+            self.emit(format!(
+                "{buf}.Store(({at}) + {}u, {val});",
+                4 * u32::from(i)
+            ));
+        }
+        Ok(())
+    }
+
+    fn buffer_atomic(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        let (v, _) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
+        let scalar_expr = match inst.ops.get(3) {
+            None | Some(Operand::Int(0)) => None,
+            Some(op) => Some(self.src(&op.clone(), false, false)?),
+        };
+        let (buf, at) = self.uav_buffer_target(inst, rsrc, scalar_expr.as_ref())?;
+        let val = self.src(&Operand::Vgpr { n: v, count: 1 }, false, false)?;
+        let ret = inst.mods.glc;
+        if ret {
+            self.write_v(v);
+        }
+        let op = inst.name.trim_start_matches("buffer_atomic_");
+        match op {
+            "add" | "sub" | "umin" | "umax" | "and" | "or" | "xor" | "swap" => {
+                let (method, arg) = match op {
+                    "add" => ("InterlockedAdd", val),
+                    "sub" => ("InterlockedAdd", format!("(0u - {val})")),
+                    "umin" => ("InterlockedMin", val),
+                    "umax" => ("InterlockedMax", val),
+                    "and" => ("InterlockedAnd", val),
+                    "or" => ("InterlockedOr", val),
+                    "xor" => ("InterlockedXor", val),
+                    "swap" => ("InterlockedExchange", val),
+                    _ => unreachable!(),
+                };
+                if ret {
+                    self.emit(format!(
+                        "{{ uint bx_orig = 0u; {buf}.{method}({at}, {arg}, bx_orig); v{v} = bx_orig; }}"
+                    ));
+                } else if op == "swap" {
+                    self.emit(format!(
+                        "{{ uint bx_orig = 0u; {buf}.{method}({at}, {arg}, bx_orig); }}"
+                    ));
+                } else {
+                    self.emit(format!("{buf}.{method}({at}, {arg});"));
+                }
+                Ok(())
+            }
+            "cmpswap" => {
+                let cmp = self.src(&Operand::Vgpr { n: v + 1, count: 1 }, false, false)?;
+                if ret {
+                    self.emit(format!(
+                        "{{ uint bx_orig = 0u; {buf}.InterlockedCompareExchange({at}, {cmp}, {val}, bx_orig); v{v} = bx_orig; }}"
+                    ));
+                } else {
+                    self.emit(format!(
+                        "{{ uint bx_orig = 0u; {buf}.InterlockedCompareExchange({at}, {cmp}, {val}, bx_orig); }}"
+                    ));
+                }
+                Ok(())
+            }
+            _ => refuse(format!("instruction '{inst}'")),
+        }
+    }
+
+    fn global_mem(&mut self, inst: &Inst, count: u16, store: bool) -> Result<(), Unsupported> {
+        // global_load_dword*: ops = [vdst, vaddr, saddr]
+        // global_store_dword*: ops = [vaddr, vdata, saddr]
+        let (vdata_op, vaddr_op, saddr_op) = if store {
+            (&inst.ops[1], &inst.ops[0], &inst.ops[2])
+        } else {
+            (&inst.ops[0], &inst.ops[1], &inst.ops[2])
+        };
+        let Some((sbase, _)) = saddr_op.sgpr() else {
+            return refuse(format!("instruction '{inst}'"));
+        };
+        let Some((param, kind, _)) = self.root_buffer(sbase) else {
+            return refuse(format!("instruction '{inst}'"));
+        };
+        if store && kind != RootKind::Uav {
+            return refuse(format!("'{inst}': write to non-UAV root parameter {param}"));
+        }
+        let vaddr = self.src(&vaddr_op.clone(), false, false)?;
+        let at = if inst.mods.offset != 0 {
+            format!("({vaddr} + {}u)", inst.mods.offset)
+        } else {
+            vaddr
+        };
+        let (v, _) = vdata_op
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        if store {
+            self.root_buffers.insert(param);
+            for i in 0..count {
+                let val = self.src(&Operand::Vgpr { n: v + i, count: 1 }, false, false)?;
+                self.emit(format!(
+                    "rootbuf{param}.Store({at} + {}u, {val});",
+                    4 * u32::from(i)
+                ));
+            }
+        } else {
+            let t = self.ntmp;
+            for i in 0..u32::from(count) {
+                let word = self.root_buffer_word(param, kind, &at, i);
+                self.emit(format!("t{t}_{i} = {word};"));
+            }
+            for i in 0..usize::from(count) {
+                let dst = self.dst(&Operand::Vgpr {
+                    n: v + i as u16,
+                    count: 1,
+                })?;
+                self.emit(format!("{dst} = t{t}_{i};"));
+            }
+            self.tmps.push((t, usize::from(count)));
+            self.ntmp += 1;
+        }
+        Ok(())
+    }
+
+    fn image_store(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if inst.mods.a16 || inst.mods.d16 || inst.mods.tfe {
+            return refuse(format!("'{inst}'"));
+        }
+        if !matches!(inst.mods.dim, 0 | 1 | 2 | 4 | 5) {
+            return refuse(format!("'{inst}'"));
+        }
+        let (rsrc, _) = inst.ops[2]
+            .sgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let (table, tex) = match self.sprov.get(&rsrc) {
+            Some(Prov::Texture(t, tex)) => (*t, *tex),
+            p => return refuse(format!("image_store through {p:?}")),
+        };
+        if let Some(&prev) = self.uav_texture_dims.get(&(table, tex))
+            && prev != inst.mods.dim
+        {
+            return refuse(format!(
+                "uavtex {} used with two dimensions",
+                res_suffix(table, tex)
+            ));
+        }
+        self.uav_textures.insert((table, tex));
+        self.uav_texture_dims.insert((table, tex), inst.mods.dim);
+        let name = res_suffix(table, tex);
+
+        let (vdata, _) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let dmask = inst.mods.dmask;
+        if dmask == 0 {
+            return refuse(format!("'{inst}'"));
+        }
+        let mut reg_i = 0u16;
+        let mut vals = Vec::with_capacity(4);
+        for bit in 0..4 {
+            if dmask & (1 << bit) != 0 {
+                let s = self.src(
+                    &Operand::Vgpr {
+                        n: vdata + reg_i,
+                        count: 1,
+                    },
+                    false,
+                    true,
+                )?;
+                vals.push(s);
+                reg_i += 1;
+            } else {
+                vals.push("0.0f".to_string());
+            }
+        }
+        let n_coords = match inst.mods.dim {
+            0 => 1,
+            1 | 4 => 2,
+            _ => 3,
+        };
+        let mut a = Vec::new();
+        for k in 0..n_coords {
+            a.push(self.areg(inst, k)?);
+        }
+        let coords = match inst.mods.dim {
+            0 => format!("v{}", a[0]),
+            1 | 4 => format!("uint2(v{}, v{})", a[0], a[1]),
+            _ => format!("uint3(v{}, v{}, v{})", a[0], a[1], a[2]),
+        };
+        self.emit(format!(
+            "uavtex{name}[{coords}] = float4({});",
+            vals.join(", ")
+        ));
+        Ok(())
+    }
+
+    fn ds_op(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if self.stage != Stage::Compute || inst.mods.gds {
+            return refuse(format!("instruction '{inst}'"));
+        }
+        self.uses_lds = true;
+        let off = inst.mods.offset;
+        match inst.name {
+            "ds_write_b32" | "ds_write_b64" | "ds_write_b128" => {
+                let count = match inst.name {
+                    "ds_write_b64" => 2u16,
+                    "ds_write_b128" => 4u16,
+                    _ => 1u16,
+                };
+                let addr = self.src(&inst.ops[0].clone(), false, false)?;
+                let (v, _) = inst.ops[1]
+                    .vgpr()
+                    .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+                let mut writes = Vec::new();
+                for i in 0..count {
+                    let val = self.src(&Operand::Vgpr { n: v + i, count: 1 }, false, false)?;
+                    writes.push(format!(
+                        "bx_lds[((({addr}) + {off}u) >> 2) + {i}u] = {val};"
+                    ));
+                }
+                if self.structured {
+                    self.emit(format!("if (exec) {{ {} }}", writes.join(" ")));
+                } else {
+                    self.emit(writes.join(" "));
+                }
+                // Wave64 hardware runs all 64 lanes in lockstep; on Wave32 hosts (Apple Silicon)
+                // synchronize the two 32-lane halves uniformly after every LDS write.
+                self.emit("GroupMemoryBarrierWithGroupSync();");
+                Ok(())
+            }
+            "ds_write2_b32" | "ds_write2st64_b32" => {
+                let stride = if inst.name.contains("st64") {
+                    64u32
+                } else {
+                    1u32
+                };
+                let off0 = (off & 0xff) * stride;
+                let off1 = ((off >> 8) & 0xff) * stride;
+                let addr = self.src(&inst.ops[0].clone(), false, false)?;
+                let d0 = self.src(&inst.ops[1].clone(), false, false)?;
+                let d1 = self.src(&inst.ops[2].clone(), false, false)?;
+                let body = format!(
+                    "bx_lds[(({addr}) >> 2) + {off0}u] = {d0}; bx_lds[(({addr}) >> 2) + {off1}u] = {d1};"
+                );
+                if self.structured {
+                    self.emit(format!("if (exec) {{ {body} }}"));
+                } else {
+                    self.emit(body);
+                }
+                self.emit("GroupMemoryBarrierWithGroupSync();");
+                Ok(())
+            }
+            "ds_read_b32" | "ds_read_b64" | "ds_read_b128" => {
+                let count = match inst.name {
+                    "ds_read_b64" => 2u16,
+                    "ds_read_b128" => 4u16,
+                    _ => 1u16,
+                };
+                let (d, _) = inst.ops[0]
+                    .vgpr()
+                    .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+                let addr = self.src(&inst.ops[1].clone(), false, false)?;
+                let t = self.ntmp;
+                for i in 0..count {
+                    self.emit(format!(
+                        "t{t}_{i} = bx_lds[((({addr}) + {off}u) >> 2) + {i}u];"
+                    ));
+                }
+                for i in 0..count {
+                    let dst = self.dst(&Operand::Vgpr { n: d + i, count: 1 })?;
+                    self.emit(format!("{dst} = t{t}_{i};"));
+                }
+                self.tmps.push((t, usize::from(count)));
+                self.ntmp += 1;
+                Ok(())
+            }
+            "ds_read2_b32" | "ds_read2st64_b32" => {
+                let stride = if inst.name.contains("st64") {
+                    64u32
+                } else {
+                    1u32
+                };
+                let off0 = (off & 0xff) * stride;
+                let off1 = ((off >> 8) & 0xff) * stride;
+                let (d, _) = inst.ops[0]
+                    .vgpr()
+                    .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+                let addr = self.src(&inst.ops[1].clone(), false, false)?;
+                let t = self.ntmp;
+                self.emit(format!("t{t}_0 = bx_lds[(({addr}) >> 2) + {off0}u];"));
+                self.emit(format!("t{t}_1 = bx_lds[(({addr}) >> 2) + {off1}u];"));
+                let d0 = self.dst(&Operand::Vgpr { n: d, count: 1 })?;
+                let d1 = self.dst(&Operand::Vgpr { n: d + 1, count: 1 })?;
+                self.emit(format!("{d0} = t{t}_0;"));
+                self.emit(format!("{d1} = t{t}_1;"));
+                self.tmps.push((t, 2));
+                self.ntmp += 1;
+                Ok(())
+            }
+            _ => refuse(format!("instruction '{inst}'")),
+        }
     }
 
     fn fma_mix(&mut self, inst: &Inst, hi: bool) -> Result<(), Unsupported> {
@@ -2706,11 +3696,12 @@ impl Translator {
         let Some(layout) = self.root.as_ref().filter(|l| !l.memory_based) else {
             return Vec::new();
         };
+        let first = self.first_root_sgpr();
         self.used_s
             .iter()
-            .filter(|&&n| n >= FIRST_TABLE_SGPR)
+            .filter(|&&n| n >= first)
             .filter_map(|&n| {
-                let (param, word) = layout.locate(u32::from(n - FIRST_TABLE_SGPR))?;
+                let (param, word) = layout.locate(u32::from(n - first))?;
                 (layout.parameters[param].kind == RootKind::Constants).then_some((n, param, word))
             })
             .collect()
@@ -2791,6 +3782,78 @@ impl Translator {
                 "{kind}<float4> tex{n} : register(t{entry}, space{space});"
             ));
         }
+        for &(table, entry) in &self.uav_buffers {
+            let n = res_suffix(table, entry);
+            let space = 100 + table;
+            out.push(format!(
+                "RWByteAddressBuffer uavbuf{n} : register(u{entry}, space{space});"
+            ));
+        }
+        for &(table, entry) in &self.uav_textures {
+            let n = res_suffix(table, entry);
+            let space = 100 + table;
+            let kind = match self.uav_texture_dims.get(&(table, entry)) {
+                Some(0) => "RWTexture1D",
+                Some(2) => "RWTexture3D",
+                Some(4) => "RWTexture1DArray",
+                Some(5) => "RWTexture2DArray",
+                _ => "RWTexture2D",
+            };
+            out.push(format!(
+                "{kind}<float4> uavtex{n} : register(u{entry}, space{space});"
+            ));
+        }
+        if self.uses_lds {
+            // 28 KiB LDS leaves headroom under Apple Silicon's 32 KiB threadgroup memory limit
+            // when paired with wave64 scratchpad memory.
+            out.push("groupshared uint bx_lds[7168];".into());
+        }
+        if self.uses_wave64 {
+            let threads = self.group_threads();
+            let waves = threads.div_ceil(64);
+            let mask_words = 2 * waves;
+            out.push(format!("groupshared uint bx_w64_data[{threads}];"));
+            out.push(format!("groupshared uint bx_w64_m[{mask_words}];"));
+            out.push(
+                "uint2 bx_ballot64(bool m, uint gi) { uint w = gi >> 6; uint l = gi & 63u; \
+if (l == 0u) { bx_w64_m[w * 2u] = 0u; bx_w64_m[w * 2u + 1u] = 0u; } \
+GroupMemoryBarrierWithGroupSync(); \
+if (m) InterlockedOr(bx_w64_m[w * 2u + (l >> 5)], 1u << (l & 31u)); \
+GroupMemoryBarrierWithGroupSync(); \
+return uint2(bx_w64_m[w * 2u], bx_w64_m[w * 2u + 1u]); }"
+                    .into(),
+            );
+            out.push(
+                "bool bx_any64(bool m, uint gi) { uint2 b = bx_ballot64(m, gi); return (b.x | b.y) != 0u; }"
+                    .into(),
+            );
+            out.push(format!(
+                "uint bx_readlane64(uint val, uint lane_idx, uint gi) {{ bx_w64_data[gi] = val; \
+GroupMemoryBarrierWithGroupSync(); \
+uint dst = (gi & ~63u) | (lane_idx & 63u); \
+uint r = (dst < {threads}u) ? bx_w64_data[dst] : 0u; \
+GroupMemoryBarrierWithGroupSync(); return r; }}"
+            ));
+            out.push(
+                "uint bx_readfirstlane64(uint val, bool active, uint gi) { uint2 b = bx_ballot64(active, gi); \
+uint fl = (b.x != 0u) ? firstbitlow(b.x) : ((b.y != 0u) ? (32u + firstbitlow(b.y)) : 0u); \
+return bx_readlane64(val, fl, gi); }"
+                    .into(),
+            );
+        }
+        if self.stage == Stage::Compute
+            && (self.uses_wave64 || self.uses_lds)
+            && self.structured
+            && self.group_threads() > 64
+        {
+            out.push("groupshared uint bx_blk_min;".into());
+            out.push(
+                "uint bx_group_min(uint v, uint gi) { if (gi == 0u) bx_blk_min = 0xffffffffu; \
+GroupMemoryBarrierWithGroupSync(); InterlockedMin(bx_blk_min, v); \
+GroupMemoryBarrierWithGroupSync(); return bx_blk_min; }"
+                    .into(),
+            );
+        }
         if self.uses_class {
             // v_cmp_class_f32: bit c of the mask tests class c of the value (0 signaling NaN,
             // 1 quiet NaN, 2 -inf, 3 -normal, 4 -denormal, 5 -0, 6 +0, 7 +denormal, 8 +normal,
@@ -2798,6 +3861,14 @@ impl Translator {
             out.push(
                 "bool bx_class(float x, uint m) { uint u = asuint(x); bool n = (u >> 31) != 0u; uint e = (u >> 23) & 0xffu; \
 uint f = u & 0x7fffffu; uint c = e == 0xffu ? (f != 0u ? ((f & 0x400000u) != 0u ? 1u : 0u) : (n ? 2u : 9u)) \
+: (e == 0u ? (f == 0u ? (n ? 5u : 6u) : (n ? 4u : 7u)) : (n ? 3u : 8u)); return ((m >> c) & 1u) != 0u; }"
+                    .into(),
+            );
+        }
+        if self.uses_class_f16 {
+            out.push(
+                "bool bx_class_f16(uint u, uint m) { uint h = u & 0xffffu; bool n = (h >> 15) != 0u; uint e = (h >> 10) & 0x1fu; \
+uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u : 0u) : (n ? 2u : 9u)) \
 : (e == 0u ? (f == 0u ? (n ? 5u : 6u) : (n ? 4u : 7u)) : (n ? 3u : 8u)); return ((m >> c) & 1u) != 0u; }"
                     .into(),
             );
@@ -2816,6 +3887,9 @@ uint f = u & 0x7fffffu; uint c = e == 0xffu ? (f != 0u ? ((f & 0x400000u) != 0u 
         for &n in &self.used_v {
             if n == 0 && self.reads_vertex_id {
                 decl.push("uint v0 = vertex_id;".to_string());
+            } else if self.stage == Stage::Compute && n < 3 && self.reads_gtid[usize::from(n)] {
+                let comp = ["x", "y", "z"][usize::from(n)];
+                decl.push(format!("uint v{n} = bx_gtid.{comp};"));
             } else if self.fetch_call && n >= 4 && self.fetch_attrs.contains(&((n - 4) / 4)) {
                 decl.push(format!(
                     "uint v{n} = asuint(a{}.{});",
@@ -2827,12 +3901,20 @@ uint f = u & 0x7fffffu; uint c = e == 0xffu ? (f != 0u ? ((f & 0x400000u) != 0u 
             }
         }
         let constants = self.register_constants();
-        decl.extend(self.used_s.iter().map(
-            |n| match constants.iter().find(|(reg, _, _)| reg == n) {
-                Some((_, param, word)) => format!("uint s{n} = rootc{param}_{word};"),
-                None => format!("uint s{n} = 0;"),
-            },
-        ));
+        let gid_base = self.group_id_base();
+        decl.extend(self.used_s.iter().map(|n| {
+            if let Some(base) = gid_base
+                && (*n >= base && *n < base + 3)
+                && self.reads_gid[usize::from(*n - base)]
+            {
+                let comp = ["x", "y", "z"][usize::from(*n - base)];
+                format!("uint s{n} = bx_gid.{comp};")
+            } else if let Some((_, param, word)) = constants.iter().find(|(reg, _, _)| reg == n) {
+                format!("uint s{n} = rootc{param}_{word};")
+            } else {
+                format!("uint s{n} = 0;")
+            }
+        }));
         for &(n, count) in &self.tmps {
             decl.extend((0..count).map(|i| format!("uint t{n}_{i} = 0;")));
         }
@@ -2995,6 +4077,78 @@ pub fn translate_pair_rooted(
         vs_hlsl,
         ps_hlsl,
         layout,
+    })
+}
+
+/// HLSL for a translated compute shader, and the host layout description the shim needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputeTranslation {
+    pub cs_hlsl: String,
+    /// `USE CB`, `USE TEX`, `USE UAVBUF`, `USE UAVTEX`, `USE ROOT` lines.
+    pub layout: String,
+    pub numthreads: [u32; 3],
+}
+
+pub fn build_cs(t: &Translator) -> Result<String, Unsupported> {
+    let [nx, ny, nz] = t.numthreads;
+    if nx == 0 || ny == 0 || nz == 0 {
+        return refuse("compute shader [numthreads] has a zero dimension");
+    }
+    let mut ins = Vec::new();
+    if t.reads_gid.iter().any(|&b| b) {
+        ins.push("uint3 bx_gid : SV_GroupID".to_string());
+    }
+    if t.reads_gtid.iter().any(|&b| b) {
+        ins.push("uint3 bx_gtid : SV_GroupThreadID".to_string());
+    }
+    if t.uses_gi {
+        ins.push("uint bx_gi : SV_GroupIndex".to_string());
+    }
+    let mut src = t.resources();
+    src.push(format!("[numthreads({nx}, {ny}, {nz})]"));
+    src.push(format!("void main({}) {{", ins.join(", ")));
+    src.extend(t.regs());
+    src.extend(t.lines.iter().cloned());
+    src.push("}".into());
+    Ok(src.join("\n") + "\n")
+}
+
+/// Translates decoded compute instructions, given `[numthreads]` and an optional root layout.
+pub fn translate_compute_rooted(
+    cs: &[Inst],
+    numthreads: [u32; 3],
+    root: Option<&RootLayout>,
+) -> Result<ComputeTranslation, Unsupported> {
+    let mut ct = Translator::with_compute(numthreads, root.cloned());
+    ct.run(cs)?;
+    let cs_hlsl = build_cs(&ct)?;
+    let use_line = |kind: &str, (table, entry): (u32, u32)| {
+        if table == 0 {
+            format!("USE {kind} {entry}\n")
+        } else {
+            format!("USE {kind} {table} {entry}\n")
+        }
+    };
+    let mut layout = String::new();
+    for &cb in &ct.cbs {
+        layout.push_str(&use_line("CB", cb));
+    }
+    for &tex in &ct.textures {
+        layout.push_str(&use_line("TEX", tex));
+    }
+    for &ub in &ct.uav_buffers {
+        layout.push_str(&use_line("UAVBUF", ub));
+    }
+    for &ut in &ct.uav_textures {
+        layout.push_str(&use_line("UAVTEX", ut));
+    }
+    for param in ct.root_uses() {
+        layout.push_str(&format!("USE ROOT {param}\n"));
+    }
+    Ok(ComputeTranslation {
+        cs_hlsl,
+        layout,
+        numthreads,
     })
 }
 

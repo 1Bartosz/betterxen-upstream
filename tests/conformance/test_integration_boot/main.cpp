@@ -43,6 +43,7 @@
 #include "bx_config.h"
 #include "bx_log.h"
 #include "bx_xmem_internal.h"
+#include "xapu_layout.h"
 
 #define BX_IMPORT __declspec(dllimport)
 
@@ -84,10 +85,11 @@ BX_IMPORT BOOL WINAPI ApuIsVirtualAddressValid(const void* va, uint32_t size);
 BX_IMPORT void* WINAPI ApuMapApuAddress(uint32_t apu_addr);
 BX_IMPORT uint32_t WINAPI ApuMapVirtualAddress(const void* va);
 
-/* xapu.dll */
-BX_IMPORT HRESULT WINAPI XApuConnect(void** out_conn);
-BX_IMPORT HRESULT WINAPI XApuDisconnect(void* conn);
-BX_IMPORT uint32_t WINAPI XApuGetResultCount(void* conn);
+/* xapu.dll, with the prototypes of the GDK header xapu.h (#777) */
+BX_IMPORT HRESULT WINAPI XApuConnect(XApuConnectInputParameters* params, XApuConnectOutputParameters* data,
+                                    XApu** handle);
+BX_IMPORT HRESULT WINAPI XApuDisconnect(XApu* handle);
+BX_IMPORT uint32_t WINAPI XApuGetResultCount(XApu* handle, uint32_t* totalResultCount);
 
 /* chad.dll, with the prototypes of the GDK header xdspaudio.h (#776) */
 BX_IMPORT HRESULT WINAPI XDspConnectWithMaximumStreamLimit(float* base_buffer, uint32_t base_buffer_length,
@@ -858,14 +860,35 @@ int main(int argc, char** argv) {
     stage_acphal_heap();
 
     begin_stage("xapu_connect");
-    void* apu_conn = nullptr;
-    HRESULT apu_hr = XApuConnect(&apu_conn);
-    uint32_t apu_results = (apu_hr == S_OK && apu_conn) ? XApuGetResultCount(apu_conn) : 0u;
-    if (apu_hr == S_OK && apu_conn && apu_results == 0u) {
-        checkpoint("xapu_connect", Status::Pass, "connected; fresh connection reports 0 queued results");
+    /* Connecting with the xapu.h argument list succeeds. The device is not modelled; the stage
+       still passes when the handle and baseData are written and a fresh queue reports 0 results. */
+    XApuConnectInputParameters apu_params{};
+    apu_params.processType = 1;
+    apu_params.maxStreamCount = 1;
+    apu_params.maxQueuedCommandsPerStream = 1;
+    apu_params.baseDataLength = 4096;
+    apu_params.maxFrameCountPerOutput = 0;
+    apu_params.options = 0;
+    XApuConnectOutputParameters apu_out{};
+    apu_out.baseData = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD));
+    apu_out.resultReadyEvent = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0xDEAD));
+    XApu* apu_conn = nullptr;
+    HRESULT apu_hr = XApuConnect(&apu_params, &apu_out, &apu_conn);
+    uint32_t apu_total = 0xFFFFFFFFu;
+    uint32_t apu_results = (apu_hr == S_OK && apu_conn) ? XApuGetResultCount(apu_conn, &apu_total) : 0xFFFFFFFFu;
+    if (apu_hr == S_OK && apu_conn && apu_results == 0u && apu_total == 0u && apu_out.baseData &&
+        apu_out.baseData != reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD)) &&
+        apu_out.resultReadyEvent == nullptr) {
+        checkpoint("xapu_connect", Status::Pass,
+                   "connected; baseData set, no result event requested, 0 queued results");
     } else {
-        checkpoint("xapu_connect", Status::Fail, "XApuConnect hr=0x%08lx conn=%s result_count=%u",
-                   static_cast<unsigned long>(apu_hr), apu_conn ? "non-null" : "null", apu_results);
+        checkpoint("xapu_connect", Status::Fail,
+                   "XApuConnect hr=0x%08lx conn=%s base=%s event=%s result_count=%u total=%u",
+                   static_cast<unsigned long>(apu_hr), apu_conn ? "non-null" : "null",
+                   apu_out.baseData && apu_out.baseData != reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD))
+                       ? "set"
+                       : "unset",
+                   apu_out.resultReadyEvent == nullptr ? "null" : "set", apu_results, apu_total);
     }
 
     begin_stage("chad_connect");

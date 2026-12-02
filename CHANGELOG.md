@@ -18,6 +18,11 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **`d3d12_xs`: `D3D12ConfigureVirtualMemoryX` accepts the DEFAULT page count and the legacy lower bound; `WaitFrameEventX` reports PRIMARY** (#772). These follow the authorized GDK header `d3d12_xs.h`.
+  - `PageTableMemory4MBPageCount` = `D3D12XBOX_PAGE_TABLE_MEMORY_4MB_PAGE_COUNT_DEFAULT` (0) selects the default of 5 pages. It used to be refused with `E_INVALIDARG`.
+  - `D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION_FLAG_ENABLE_LEGACY_LOWER_BOUND` (0x1) reports a 1 GiB minimum graphics address. A configuration with this flag used to be taken as an unrecognized block and returned `S_OK` without writing its outputs.
+  - The outputs are now written even when the call returns `E_FAIL` because a device already exists, as the header documents.
+  - `WaitFrameEventX` writes `D3D12XBOX_SIGNALED_OBJECT_INDEX_PRIMARY` (0xFFFFFFFE) when the frame event satisfied the wait, `NONE` only on a timeout, and otherwise the index of the first signalled ancillary object. A title testing for PRIMARY used to see every frame origin as a timeout.
 - **`xmem`: allocations follow their `XALLOC_ATTRIBUTES`, physical page numbers are reused, and `XMemVirtualQuery` / `XMemTransferMemory` have the GDK prototypes** (#768, #642).
   - `XMemAllocDefault` returned 64-byte-aligned memory whatever the attributes asked for. It now honours the alignment code (`1 << code`, up to 512 KB), aligns a block of at least one 64 KB or 2 MB page to that page, and keeps an `Address32BitMapping` block below 4 GB. `XMemFreeDefault` frees either kind.
   - `XMemAllocatePhysicalPages` gave every call new page numbers on the next 16 MB boundary and never reused freed ones, so after 8,192 calls every call failed. A call now takes the lowest free 16 MB-aligned numbers. The numbering rules are unchanged. `XMemFreePhysicalPages` no longer zeroes the caller's `PageArray`, which the GDK declares `_In_reads_`.

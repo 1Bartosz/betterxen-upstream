@@ -8,12 +8,15 @@
  *    a maximum of 159.375 GiB; the input fields are left as the caller set them;
  *  - the page-table size is clamped to 33, the frame-buffer preserve size to 64 MiB, and -1
  *    (the legacy size) is kept;
- *  - after a D3D12 device exists the call fails with E_FAIL and writes nothing;
+ *  - D3D12XBOX_PAGE_TABLE_MEMORY_4MB_PAGE_COUNT_DEFAULT (0) selects the default 5 pages;
+ *  - D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION_FLAG_ENABLE_LEGACY_LOWER_BOUND (0x1) makes the
+ *    minimum graphics address 1 GiB;
+ *  - after a D3D12 device exists the call fails with E_FAIL, and still writes the outputs;
  *  - every accepted configuration is recorded only (applied=0) and still emits the
  *    unimplemented-API stub, and leaves a cached BXVM backing heap untouched.
  * Inferred, and marked as such in the log: the maximum for other page-table sizes scales
- * linearly (max_estimated=1), and a page-table size of 0, an unreadable configuration and
- * unwritable outputs fail with E_INVALIDARG.
+ * linearly (max_estimated=1), and an unreadable configuration and unwritable outputs fail
+ * with E_INVALIDARG.
  *
  * Several fixtures share one BX_LOG_FILE, so every log check reads only the
  * bytes appended since the step it checks began.
@@ -271,12 +274,38 @@ int main() {
         mark = log_size(log_path);
     }
 
-    /* 5. Refused configurations write nothing. */
+    /* 5. The header's DEFAULT page count (0) is the default of 5 pages. */
     XboxConfig zero = make_xbox(0);
     const XboxConfig zero_before = zero;
     hr = D3D12ConfigureVirtualMemoryX(&zero);
-    check(hr == E_INVALIDARG, "a page-table size of 0 must fail with E_INVALIDARG (hr=0x%08lx)", ul(hr));
-    check(std::memcmp(&zero, &zero_before, sizeof(zero)) == 0, "a refused config must not be written");
+    check(hr == S_OK, "the DEFAULT page count (0) must be accepted (hr=0x%08lx)", ul(hr));
+    check(inputs_unchanged(zero, zero_before), "the DEFAULT page count must not be rewritten");
+    check(zero.min_gpu_va == kMinGpuVa && zero.max_gpu_va == kDefaultMaxGpuVa,
+          "the DEFAULT page count must report the 5-page range (got 0x%llx..0x%llx)",
+          static_cast<unsigned long long>(zero.min_gpu_va), static_cast<unsigned long long>(zero.max_gpu_va));
+    if (have_log) {
+        check(log_contains_since(log_path, mark, "page_table_4mb_pages=5 clamped=0") &&
+                  log_contains_since(log_path, mark, "default_pages=1"),
+              "the DEFAULT page count must log 5 pages and default_pages=1");
+        mark = log_size(log_path);
+    }
+
+    /* 6. ENABLE_LEGACY_LOWER_BOUND (0x1): the minimum graphics address is 1 GiB. */
+    XboxConfig low = make_xbox(5);
+    low.flags = 0x1u;
+    const XboxConfig low_before = low;
+    hr = D3D12ConfigureVirtualMemoryX(&low);
+    check(hr == S_OK, "the legacy lower-bound flag must be accepted (hr=0x%08lx)", ul(hr));
+    check(inputs_unchanged(low, low_before), "the legacy lower-bound config inputs must stay unchanged");
+    check(low.min_gpu_va == 1ull * 1024ull * 1024ull * 1024ull && low.max_gpu_va == kDefaultMaxGpuVa,
+          "the legacy lower bound must report a 1 GiB minimum (got 0x%llx..0x%llx)",
+          static_cast<unsigned long long>(low.min_gpu_va), static_cast<unsigned long long>(low.max_gpu_va));
+    if (have_log) {
+        check(log_contains_since(log_path, mark, "legacy_lower_bound=1"), "the legacy flag must be logged");
+        mark = log_size(log_path);
+    }
+
+    /* 7. Refused configurations write nothing. */
 
     SYSTEM_INFO ro_sys{};
     GetSystemInfo(&ro_sys);
@@ -315,8 +344,7 @@ int main() {
         VirtualFree(edge_mem, 0, MEM_RELEASE);
     }
     if (have_log) {
-        for (const char* needle : {"decoder=xbox applied=0 reason=zero_page_table_pages hr=0x80070057",
-                                   "decoder=xbox applied=0 reason=unwritable_output hr=0x80070057",
+        for (const char* needle : {"decoder=xbox applied=0 reason=unwritable_output hr=0x80070057",
                                    "decoder=xbox applied=0 reason=unreadable_config hr=0x80070057"}) {
             check(log_contains_since(log_path, mark, needle), "missing refused-config log: %s", needle);
         }
@@ -376,14 +404,16 @@ int main() {
         check(hr == S_OK && query.cpu_pointer != 0,
               "BXVM query after CreateHeap must return non-zero cached cpu_pointer (hr=0x%08lx)", ul(hr));
 
-        /* Once a device exists the Xbox call fails, writes nothing and leaves the cached heap alone. */
+        /* Once a device exists the Xbox call fails, still writes the outputs (header note) and
+         * leaves the cached heap alone. */
         XboxConfig switch_cfg = make_xbox(4);
         const XboxConfig switch_before = switch_cfg;
         const long switch_mark = have_log ? log_size(log_path) : 0;
         hr = D3D12ConfigureVirtualMemoryX(&switch_cfg);
         check(hr == E_FAIL, "Xbox config after device creation must fail with E_FAIL (hr=0x%08lx)", ul(hr));
-        check(std::memcmp(&switch_cfg, &switch_before, sizeof(switch_cfg)) == 0,
-              "Xbox config refused after device creation must not be written");
+        check(inputs_unchanged(switch_cfg, switch_before), "Xbox config inputs must stay unchanged after E_FAIL");
+        check(switch_cfg.min_gpu_va == kMinGpuVa && switch_cfg.max_gpu_va == kDefaultMaxGpuVa / 5u * 4u,
+              "Xbox config refused with E_FAIL must still write its outputs");
         if (have_log) {
             check(log_contains_since(log_path, switch_mark,
                                      "decoder=xbox applied=0 reason=device_already_created hr=0x80004005"),

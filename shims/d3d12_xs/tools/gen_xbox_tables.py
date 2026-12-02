@@ -112,6 +112,8 @@ CUSTOM = {
                        "GetGPUDescriptorHandleForHeapStart": "bx_xbox_heap_gpu_start"},
     "GraphicsCommandList": {"ResourceBarrier": "bx_xbox_list_resource_barrier",
                             "CopyTextureRegion": "bx_xbox_list_copy_texture_region",
+                            "CopyResource": "bx_xbox_list_copy_resource",
+                            "ResolveSubresource": "bx_xbox_list_resolve_subresource",
                             "CopyTextureRegionX": "bx_xbox_list_copy_texture_region_x",
                             "Barrier": "bx_xbox_list_barrier",
                             "BeginRenderPass": "bx_xbox_list_begin_render_pass",

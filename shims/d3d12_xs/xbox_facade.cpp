@@ -330,12 +330,29 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_
     if (dst) {
         d = *dst;
         d.pResource = bx_xbox_unwrap_as(d.pResource);
+        bx_xbox_texture_memory_for_write(d.pResource);
     }
     if (src) {
         s = *src;
         s.pResource = bx_xbox_unwrap_as(s.pResource);
     }
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyTextureRegion(dst ? &d : nullptr, x, y, z, src ? &s : nullptr, box);
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_copy_resource(void* self, ID3D12Resource* dst, ID3D12Resource* src) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "CopyResource");
+    ID3D12Resource* d = bx_xbox_unwrap_as<ID3D12Resource>(dst);
+    bx_xbox_texture_memory_for_write(d);
+    bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyResource(d, bx_xbox_unwrap_as<ID3D12Resource>(src));
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_resolve_subresource(void* self, ID3D12Resource* dst, UINT dst_sub, ID3D12Resource* src,
+                                                        UINT src_sub, DXGI_FORMAT format) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "ResolveSubresource");
+    ID3D12Resource* d = bx_xbox_unwrap_as<ID3D12Resource>(dst);
+    bx_xbox_texture_memory_for_write(d);
+    bx_xbox_host<ID3D12GraphicsCommandList>(self)->ResolveSubresource(d, dst_sub, bx_xbox_unwrap_as<ID3D12Resource>(src), src_sub,
+                                                                      format);
 }
 
 /* CopyTextureRegionX (GDK d3d12_xs.h): CopyTextureRegion plus D3D12XBOX_COPY_FLAGS, which only

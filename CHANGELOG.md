@@ -18,6 +18,16 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **`d3d12_xs`: host memory for read-only placed textures is mapped at first use** (#782).
+  - **Before:** every texture a title placed got a full host copy at once. On the target build's Series S runs, 23,105 live host textures held 5.9 GB while translated draws read 16 of them (24 MB).
+  - **Now:** a read-only 2D texture of at least 64 KiB (not a render target, depth-stencil or UAV texture) is a reserved resource with no memory. One heap holding all its tiles is mapped:
+    - when its contents are first uploaded for a draw, on the submitting queue ahead of the upload;
+    - or when a title's `CopyTextureRegion(X)`, `CopyResource` or `ResolveSubresource` writes it, on a queue of the shim's own, waited for.
+  - **Unchanged:** the resource and its views stay the same, and unmapped tiles read as zero, as a texture never filled did before. The memory is released with the texture.
+  - **Measured:** on D3DMetal, 2,000 unmapped 1024×1024 BC1 textures add 9 MB, and 1.3 GB once mapped. On a Series S run of the target build the footprint at 2 minutes was 7.2 GB, against 12 GB before.
+  - **Settings:** `BX_LAZY_TEXTURES=0` restores committed textures; `BX_LAZY_TEXTURES_MIN` changes the 64 KiB threshold.
+  - **Generated tables:** `CopyResource` and `ResolveSubresource` now go through hand-written slots, regenerated with `gen_xbox_tables.py`.
+  - **Tests:** new `test_d3d12_lazy_texture_memory`, which also fails when a copy into a texture without memory is not mapped first; new `test_d3d12_console_texture_contents_reserved`, the texture-contents test with every texture reserved.
 - **GPU value waits recorded after a write no longer run before it.** Since #791 every `WaitOnBitValueX`-family wait of a command list ran before the list. A title that makes two queues hand over to each other (one list writes a value and then waits for the other's, the other waits and then writes) therefore waited in a cycle that only the 10 s timeout broke, on every frame. Waits recorded before the list's first write still run in front of it; a wait recorded after a write now runs after the list's GPU work and those writes, and later writes are stored once that wait holds. `test_d3d12_gpu_value_order` gains the two-queue case.
 - **`XCRDAPI`: the Xbox DirectStorage interfaces have the `dstorage_xs.h` slots, and a partial zlib read no longer allocates up to 2 GiB** (#769).
   - **Factory** (`IDStorageFactoryX`/`X1`/`X2`): slot 3 `CreateQueue(DSTORAGE_QUEUE_DESC*)` creates a queue with auto-submit on, where it used to return `E_NOTIMPL`. Slot 6 is `SetCpuAffinity` and returns an HRESULT; it used to be a `void` `SetDebugFlags`. Slot 7 is `SetDebugFlags`. Slot 9 `GetStats` writes a zeroed 256-byte `DSTORAGE_STATS`, logged as a stub. Slot 10 is `CreateQueue1`, which also checks `DSTORAGE_PRIORITY`. Slots 11 and 12, which don't exist, are gone. `DStorageGetFactory` and `QueryInterface` accept all three factory IIDs.

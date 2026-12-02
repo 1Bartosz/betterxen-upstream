@@ -351,7 +351,7 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
     if (draws.empty()) return;
     UploadContext* ctx = queue ? upload_context(queue) : nullptr;
     std::unique_lock<std::mutex> held;
-    BxTextureUploads uploads{nullptr, nullptr, 0, false};
+    BxTextureUploads uploads{nullptr, nullptr, 0, false, nullptr};
     UINT turn = 0;
     if (ctx) {
         held = std::unique_lock<std::mutex>(ctx->lock);
@@ -361,7 +361,7 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
             WaitForSingleObject(ctx->event, 2000);
         }
         if (SUCCEEDED(ctx->allocators[turn]->Reset()) && SUCCEEDED(ctx->list->Reset(ctx->allocators[turn], nullptr))) {
-            uploads = BxTextureUploads{ctx->list, ctx->fence, ctx->next, false};
+            uploads = BxTextureUploads{ctx->list, ctx->fence, ctx->next, false, queue};
         }
     }
     std::unordered_set<uint64_t> done;   // entries written for this submission

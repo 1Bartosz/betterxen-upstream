@@ -1268,17 +1268,9 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_15(void* self, ID3D12Resourc
     BX_D3D_TRACE("XboxGraphicsCommandList", "CopyBufferRegion");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyBufferRegion(bx_xbox_unwrap_as<ID3D12Resource>(a0), a1, bx_xbox_unwrap_as<ID3D12Resource>(a2), a3, a4);
 }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_17(void* self, ID3D12Resource * a0, ID3D12Resource * a1) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "CopyResource");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyResource(bx_xbox_unwrap_as<ID3D12Resource>(a0), bx_xbox_unwrap_as<ID3D12Resource>(a1));
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_18(void* self, ID3D12Resource * a0, const D3D12_TILED_RESOURCE_COORDINATE * a1, const D3D12_TILE_REGION_SIZE * a2, ID3D12Resource * a3, UINT64 a4, D3D12_TILE_COPY_FLAGS a5) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "CopyTiles");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyTiles(bx_xbox_unwrap_as<ID3D12Resource>(a0), a1, a2, bx_xbox_unwrap_as<ID3D12Resource>(a3), a4, a5);
-}
-static void STDMETHODCALLTYPE x_GraphicsCommandList_19(void* self, ID3D12Resource * a0, UINT a1, ID3D12Resource * a2, UINT a3, DXGI_FORMAT a4) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "ResolveSubresource");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->ResolveSubresource(bx_xbox_unwrap_as<ID3D12Resource>(a0), a1, bx_xbox_unwrap_as<ID3D12Resource>(a2), a3, a4);
 }
 static void STDMETHODCALLTYPE x_GraphicsCommandList_21(void* self, UINT a0, const D3D12_VIEWPORT * a1) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "RSSetViewports");
@@ -1599,9 +1591,9 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_list_dispatch),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_15),
     reinterpret_cast<const void*>(&bx_xbox_list_copy_texture_region),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_17),
+    reinterpret_cast<const void*>(&bx_xbox_list_copy_resource),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_18),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_19),
+    reinterpret_cast<const void*>(&bx_xbox_list_resolve_subresource),
     reinterpret_cast<const void*>(&bx_xbox_list_ia_set_primitive_topology),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_21),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_22),
@@ -1749,7 +1741,7 @@ const IID kGraphicsCommandListIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12GraphicsCommandList8: 150 slots (55 forwarded, 36 shared, 59 stubs); hosted on ID3D12GraphicsCommandList7. */
+/* ID3D12GraphicsCommandList8: 150 slots (53 forwarded, 38 shared, 59 stubs); hosted on ID3D12GraphicsCommandList7. */
 const IID kHostGraphicsCommandList = __uuidof(ID3D12GraphicsCommandList7);
 
 } // namespace

@@ -73,6 +73,15 @@
 extern "C" __declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID riid,
                                                                       void** ppv);
 
+// Built twice: as test_d3d12_console_texture_contents, and with BX_TEST_RESERVED_TEXTURES as
+// test_d3d12_console_texture_contents_reserved, where every read-only texture is a reserved
+// resource whose memory is mapped when its contents are first uploaded for a draw (#782).
+#ifdef BX_TEST_RESERVED_TEXTURES
+#define BX_TEST_NAME "test_d3d12_console_texture_contents_reserved"
+#else
+#define BX_TEST_NAME "test_d3d12_console_texture_contents"
+#endif
+
 namespace {
 
 constexpr int kRelease = 2;
@@ -115,7 +124,7 @@ int g_failed = 0;
         ++g_checks;                                                                               \
         if (!(cond)) {                                                                            \
             ++g_failed;                                                                           \
-            std::fprintf(stderr, "FAIL: test_d3d12_console_texture_contents:%d: ", __LINE__);     \
+            std::fprintf(stderr, "FAIL: " BX_TEST_NAME ":%d: ", __LINE__);     \
             std::fprintf(stderr, __VA_ARGS__);                                                    \
             std::fprintf(stderr, "\n");                                                           \
         }                                                                                         \
@@ -320,6 +329,9 @@ int main() {
     std::snprintf(cache, sizeof(cache), "%sbx-shader-cache-%lu-%lu", temp, static_cast<unsigned long>(GetCurrentProcessId()),
                   static_cast<unsigned long>(GetTickCount()));
     SetEnvironmentVariableA("BX_CONSOLE_SHADERS", "1");
+#ifdef BX_TEST_RESERVED_TEXTURES
+    SetEnvironmentVariableA("BX_LAZY_TEXTURES_MIN", "0");   // even these small textures are reserved
+#endif
     SetEnvironmentVariableA("BX_SHADER_CACHE", cache);
 
     // The stand-in XG, loaded as xg_xs.dll before the device exists (as bx-cli stages the GDK's).
@@ -330,7 +342,7 @@ int main() {
     wcscpy(slash + 1, L"texture_contents_fake_xg\\xg_xs.dll");
     HMODULE fake = LoadLibraryW(path);
     if (!fake) {
-        std::fprintf(stderr, "FAIL: test_d3d12_console_texture_contents: the stand-in XG library did not load (error %lu)\n",
+        std::fprintf(stderr, "FAIL: " BX_TEST_NAME ": the stand-in XG library did not load (error %lu)\n",
                      GetLastError());
         return 1;
     }
@@ -344,7 +356,7 @@ int main() {
     void* dev = nullptr;
     HRESULT hr = D3D12XboxCreateDevice(nullptr, title_params, __uuidof(ID3D12Device), &dev);
     if (hr == E_NOINTERFACE) {
-        std::printf("SKIP: test_d3d12_console_texture_contents: host lacks the Xbox-layout device interface (E_NOINTERFACE)\n");
+        std::printf("SKIP: " BX_TEST_NAME ": host lacks the Xbox-layout device interface (E_NOINTERFACE)\n");
         return 77;
     }
     CHECK(hr == S_OK && dev != nullptr, "Xbox-layout device creation hr=0x%08lx", static_cast<unsigned long>(hr));
@@ -355,7 +367,7 @@ int main() {
                            : nullptr;
     HMODULE dxc = LoadLibraryA("dxcompiler.dll");
     if (!serialize || !dxc) {
-        std::printf("SKIP: test_d3d12_console_texture_contents: %s\n",
+        std::printf("SKIP: " BX_TEST_NAME ": %s\n",
                     dxc ? "no root-signature serializer in this bottle"
                         : "no dxcompiler.dll beside the shims (run with bx-cli run --gdk-libraries)");
         return 77;
@@ -514,7 +526,7 @@ int main() {
     bool made = queue && allocator && list && fence && root && pipeline && textures[0] && textures[1] && upload && rtv_heap && view_heap;
     for (int i = 0; i < kViews; ++i) made = made && targets[i] && readbacks[i];
     if (!made) {
-        std::fprintf(stderr, "FAIL: test_d3d12_console_texture_contents: setup\n");
+        std::fprintf(stderr, "FAIL: " BX_TEST_NAME ": setup\n");
         return 1;
     }
     // Console descriptor handles are addresses; an RTV descriptor is 112 bytes there.
@@ -709,6 +721,14 @@ int main() {
               count_of(mine, "copied again: its title memory changed"));
         CHECK(count_of(mine, "CreatePlacedResourceX(texture contents)") == 0,
               "no texture-contents stub is logged with translation on (%zu)", count_of(mine, "CreatePlacedResourceX(texture contents)"));
+#ifdef BX_TEST_RESERVED_TEXTURES
+        // The three textures whose contents were copied got their memory first; the one copied
+        // from unreadable memory never did.
+        CHECK(count_of(mine, "texture memory mapped at first use") == 3, "three textures mapped at first use (%zu)",
+              count_of(mine, "texture memory mapped at first use"));
+        CHECK(count_of(mine, "refused a reserved texture") == 0 && count_of(mine, "not mapped") == 0,
+              "no reserved texture refused and no mapping failed");
+#endif
     } else {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
@@ -719,7 +739,7 @@ int main() {
         slot<ReleaseFn>(object, kRelease)(object);
     }
     VirtualFree(memory, 0, MEM_RELEASE);
-    std::printf("%s: test_d3d12_console_texture_contents (%d of %d checks passed)\n", g_failed ? "FAIL" : "PASS",
+    std::printf("%s: " BX_TEST_NAME " (%d of %d checks passed)\n", g_failed ? "FAIL" : "PASS",
                 g_checks - g_failed, g_checks);
     return g_failed ? 1 : 0;
 }

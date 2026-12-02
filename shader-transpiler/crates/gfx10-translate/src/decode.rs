@@ -116,6 +116,7 @@ pub struct Mods {
     pub neg_hi: u8,
     pub op_sel: u8,
     pub op_sel_hi: u8,
+    pub high: bool,
     pub gds: bool,
 }
 
@@ -553,47 +554,67 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
                 };
                 let c = count_of(name);
                 let srcs = [bits(w1, 0, 9), bits(w1, 9, 9), bits(w1, 18, 9)];
-                literal_fields = srcs[..nsrc].to_vec();
-                let vop3b = name.starts_with("v_add_co_u32")
-                    || name.starts_with("v_sub_co_u32")
-                    || name.starts_with("v_subrev_co_u32")
-                    || name.starts_with("v_div_scale")
-                    || name.starts_with("v_mad_u64")
-                    || name.starts_with("v_mad_i64")
-                    || name.starts_with("v_add_co_ci")
-                    || name.starts_with("v_sub_co_ci")
-                    || name.starts_with("v_subrev_co_ci");
-                if op < 256 {
-                    if !name.starts_with("v_cmpx") {
-                        ops.push(sgpr(bits(w, 0, 8), 1));
+                if name.starts_with("v_interp_") {
+                    let has_src2 = name != "v_interp_p1ll_f16";
+                    literal_fields = if has_src2 {
+                        vec![srcs[1], srcs[2]]
+                    } else {
+                        vec![srcs[1]]
+                    };
+                    ops.push(vgpr(bits(w, 0, 8), 1));
+                    first_src = ops.len();
+                    ops.push(source(srcs[1], 1, None));
+                    ops.push(Operand::Attr {
+                        n: (srcs[0] & 0x3f) as u8,
+                        chan: ((srcs[0] >> 6) & 3) as u8,
+                    });
+                    mods.high = (srcs[0] & 0x100) != 0;
+                    if has_src2 {
+                        ops.push(source(srcs[2], 1, None));
                     }
-                } else if name.starts_with("v_readlane") {
-                    ops.push(sgpr(bits(w, 0, 8), 1));
                 } else {
-                    ops.push(vgpr(
-                        bits(w, 0, 8),
-                        if name.starts_with("v_mad_u64") || name.starts_with("v_mad_i64") {
-                            2
+                    literal_fields = srcs[..nsrc].to_vec();
+                    let vop3b = name.starts_with("v_add_co_u32")
+                        || name.starts_with("v_sub_co_u32")
+                        || name.starts_with("v_subrev_co_u32")
+                        || name.starts_with("v_div_scale")
+                        || name.starts_with("v_mad_u64")
+                        || name.starts_with("v_mad_i64")
+                        || name.starts_with("v_add_co_ci")
+                        || name.starts_with("v_sub_co_ci")
+                        || name.starts_with("v_subrev_co_ci");
+                    if op < 256 {
+                        if !name.starts_with("v_cmpx") {
+                            ops.push(sgpr(bits(w, 0, 8), 1));
+                        }
+                    } else if name.starts_with("v_readlane") {
+                        ops.push(sgpr(bits(w, 0, 8), 1));
+                    } else {
+                        ops.push(vgpr(
+                            bits(w, 0, 8),
+                            if name.starts_with("v_mad_u64") || name.starts_with("v_mad_i64") {
+                                2
+                            } else {
+                                c
+                            },
+                        ));
+                        if vop3b {
+                            ops.push(sgpr(bits(w, 8, 7), 1));
+                        }
+                    }
+                    first_src = ops.len();
+                    for (i, &s) in srcs[..nsrc].iter().enumerate() {
+                        let cs = if name.starts_with("v_cndmask") && i == 2 {
+                            1
                         } else {
                             c
-                        },
-                    ));
-                    if vop3b {
-                        ops.push(sgpr(bits(w, 8, 7), 1));
+                        };
+                        ops.push(source(s, cs, None));
                     }
-                }
-                first_src = ops.len();
-                for (i, &s) in srcs[..nsrc].iter().enumerate() {
-                    let cs = if name.starts_with("v_cndmask") && i == 2 {
-                        1
-                    } else {
-                        c
-                    };
-                    ops.push(source(s, cs, None));
-                }
-                if vop3b {
-                    mods.abs = 0; // the sdst field overlaps abs/op_sel
-                    mods.op_sel = 0;
+                    if vop3b {
+                        mods.abs = 0; // the sdst field overlaps abs/op_sel
+                        mods.op_sel = 0;
+                    }
                 }
             }
             0x33 => {
@@ -891,7 +912,7 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
 }
 
 /// Address registers an image instruction reads (non-NSA, 32-bit addresses).
-fn address_count(name: &str, dim: u8) -> u8 {
+pub fn address_count(name: &str, dim: u8) -> u8 {
     let coords: u8 = match dim {
         0 => 1,
         1 | 4 => 2,
@@ -903,25 +924,27 @@ fn address_count(name: &str, dim: u8) -> u8 {
         .trim_start_matches("image_sample")
         .trim_start_matches("image_gather4");
     if name.starts_with("image_sample") || name.starts_with("image_gather4") {
-        if suffix.contains("_c") {
+        let parts: Vec<&str> = suffix.split('_').filter(|s| !s.is_empty()).collect();
+        if parts.contains(&"c") {
             n += 1;
         }
-        if suffix.contains("_o") {
+        if parts.contains(&"o") {
             n += 1;
         }
-        if suffix.contains("_b") || suffix.contains("_l") && !suffix.contains("_lz") {
+        if parts.contains(&"b") || parts.contains(&"l") {
             n += 1;
         }
-        if suffix.contains("_cl") {
+        if parts.contains(&"cl") {
             n += 1;
         }
-        if suffix.contains("_d") {
+        if parts.contains(&"d") || parts.contains(&"cd") {
             let grad = match dim {
                 0 | 4 => 1,
                 2 => 3,
                 _ => 2,
             };
-            n += 2 * grad;
+            let mult = if parts.contains(&"g16") { 1 } else { 2 };
+            n += mult * grad;
         }
     } else if name.contains("_mip") {
         n += 1;
@@ -1075,6 +1098,9 @@ impl fmt::Display for Inst {
                 }
             }
             Format::Vop3 => {
+                if m.high {
+                    f.write_str(" high")?;
+                }
                 if m.clamp {
                     f.write_str(" clamp")?;
                 }
@@ -1097,5 +1123,65 @@ impl fmt::Display for Inst {
             f.write_str(" dlc")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{address_count, decode};
+
+    #[test]
+    fn address_count_matches_isa() {
+        // Dimensions: 0=1D, 1=2D, 2=3D, 3=CUBE, 4=1D_ARRAY, 5=2D_ARRAY.
+        assert_eq!(address_count("image_sample", 0), 1);
+        assert_eq!(address_count("image_sample", 1), 2);
+        assert_eq!(address_count("image_sample", 2), 3);
+        assert_eq!(address_count("image_sample", 4), 2);
+        assert_eq!(address_count("image_sample", 5), 3);
+
+        // _cl must not double-count _c; _cd is coarse derivatives, not _c.
+        assert_eq!(address_count("image_sample_cl", 1), 3);
+        assert_eq!(address_count("image_sample_c", 1), 3);
+        assert_eq!(address_count("image_sample_c_cl", 1), 4);
+        assert_eq!(address_count("image_sample_l", 1), 3);
+        assert_eq!(address_count("image_sample_lz", 1), 2);
+        assert_eq!(address_count("image_sample_b", 1), 3);
+        assert_eq!(address_count("image_sample_o", 1), 3);
+        assert_eq!(address_count("image_sample_d", 1), 6);
+        assert_eq!(address_count("image_sample_cd", 1), 6);
+        assert_eq!(address_count("image_sample_d", 2), 9);
+        assert_eq!(address_count("image_sample_d", 5), 7);
+        assert_eq!(address_count("image_sample_c_l_o", 1), 5);
+
+        assert_eq!(address_count("image_gather4", 1), 2);
+        assert_eq!(address_count("image_gather4_c", 1), 3);
+        assert_eq!(address_count("image_gather4_c_lz_o", 1), 4);
+
+        assert_eq!(address_count("image_load", 1), 2);
+        assert_eq!(address_count("image_load_mip", 1), 3);
+        assert_eq!(address_count("image_get_lod", 1), 2);
+    }
+
+    #[test]
+    fn decodes_f16_interpolation() {
+        // Encodings from llvm-mc -arch=amdgcn -mcpu=gfx1030 -show-encoding.
+        let insts = decode(&[
+            0xd7420000, 0x02020400, // v_interp_p1ll_f16 v0, v2, attr0.x
+            0xd7420000, 0x02020541, // v_interp_p1ll_f16 v0, v2, attr1.y high
+            0xd7430000, 0x040e0400, // v_interp_p1lv_f16 v0, v2, attr0.x, v3
+            0xd75a0000, 0x04160400, // v_interp_p2_f16 v0, v2, attr0.x, v5
+            0xbf810000, // s_endpgm
+        ])
+        .unwrap();
+        assert_eq!(insts[0].to_string(), "v_interp_p1ll_f16 v0, v2, attr0.x");
+        assert_eq!(
+            insts[1].to_string(),
+            "v_interp_p1ll_f16 v0, v2, attr1.y high"
+        );
+        assert_eq!(
+            insts[2].to_string(),
+            "v_interp_p1lv_f16 v0, v2, attr0.x, v3"
+        );
+        assert_eq!(insts[3].to_string(), "v_interp_p2_f16 v0, v2, attr0.x, v5");
     }
 }

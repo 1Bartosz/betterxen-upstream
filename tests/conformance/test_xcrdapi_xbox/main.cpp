@@ -37,11 +37,13 @@ struct XboxRequest {
     UINT64 file_offset;
     UINT32 source_size;
     UINT32 reserved34;
+    UINT64 cancellation_tag;   /* DSTORAGE_REQUEST is 0x48 bytes (dstorage_xs.h) */
+    PCSTR name;
 };
 
 struct IXboxDStorageFile : IUnknown {
     virtual void STDMETHODCALLTYPE Close() = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetFileInformation(BY_HANDLE_FILE_INFORMATION* info) = 0;
+    virtual HANDLE STDMETHODCALLTYPE GetHandle() = 0;
 };
 
 struct IXboxDStorageStatusArray : IUnknown {
@@ -65,10 +67,10 @@ struct IXboxDStorageFactory : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE CreateQueue(const void* desc, REFIID riid, void** ppv) = 0;
     virtual HRESULT STDMETHODCALLTYPE OpenFile(const WCHAR* path, REFIID riid, void** ppv) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateStatusArray(UINT32 capacity, PCSTR name, REFIID riid, void** ppv) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetCpuAffinity(UINT64 affinity) = 0;
     virtual void STDMETHODCALLTYPE SetDebugFlags(UINT32 flags) = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot7() = 0;
     virtual HRESULT STDMETHODCALLTYPE SetStagingBufferSize(UINT32 size) = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot9() = 0;
+    virtual void STDMETHODCALLTYPE GetStats(void* stats) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateQueueX(const XboxQueueDesc* desc, REFIID riid, void** ppv) = 0;
 };
 
@@ -250,10 +252,12 @@ int main() {
     hr = factory->OpenFile(temp_file, kXboxFileIid, reinterpret_cast<void**>(&file));
     check(hr == S_OK && file != nullptr, "OpenFile(Xbox) must succeed (hr=0x%08lx)", static_cast<unsigned long>(hr));
     if (file) {
-        BY_HANDLE_FILE_INFORMATION info{};
-        hr = file->GetFileInformation(&info);
-        check(hr == S_OK && info.nFileSizeLow == sizeof(payload) && info.nFileSizeHigh == 0,
-              "GetFileInformation must report exact payload size");
+        /* Slot 4: GetHandle, a new GENERIC_READ handle the caller closes (dstorage_xs.h). */
+        HANDLE own = file->GetHandle();
+        LARGE_INTEGER size{};
+        check(own && own != INVALID_HANDLE_VALUE && GetFileSizeEx(own, &size) && size.QuadPart == sizeof(payload),
+              "GetHandle must return a handle reporting the exact payload size");
+        if (own && own != INVALID_HANDLE_VALUE) CloseHandle(own);
     }
 
     /* Slot 5: CreateStatusArray. */
@@ -364,15 +368,20 @@ int main() {
         }
         DeleteFileW(zlib_file);
 
-        /* The Xbox output layout is unverified. A PC-sized test buffer
-         * detects any accidental writes while keeping the test memory safe. */
-        DSTORAGE_ERROR_RECORD record;
-        std::memset(&record, 0xa5, sizeof(record));
-        unsigned char before[sizeof(record)];
-        std::memcpy(before, &record, sizeof(record));
-        file_q->RetrieveErrorRecord(&record);
-        check(std::memcmp(&record, before, sizeof(record)) == 0,
-              "Xbox RetrieveErrorRecord must leave the caller's buffer unchanged");
+        /* DSTORAGE_ERROR_RECORD (dstorage_xs.h) is 656 bytes: FailureCount, then FirstFailure's
+         * HResult and CommandType. The corrupted zlib request above failed on this queue. */
+        unsigned char record[656 + 16];
+        std::memset(record, 0xa5, sizeof(record));
+        file_q->RetrieveErrorRecord(record);
+        UINT32 failures = 0;
+        HRESULT first_hr = S_OK;
+        std::memcpy(&failures, record, sizeof(failures));
+        std::memcpy(&first_hr, record + 4, sizeof(first_hr));
+        check(failures >= 1 && FAILED(first_hr), "Xbox RetrieveErrorRecord must report the failed request (count=%u hr=0x%08lx)",
+              failures, static_cast<unsigned long>(first_hr));
+        bool tail_untouched = true;
+        for (size_t i = 656; i < sizeof(record); ++i) tail_untouched = tail_untouched && record[i] == 0xa5;
+        check(tail_untouched, "Xbox RetrieveErrorRecord must write no more than 656 bytes");
         file_q->Close();
         file_q->Release();
     }
@@ -622,8 +631,6 @@ int main() {
         check(file_contains(log_path, "IDStorageQueueX[3]::EnqueueRequest_bcpack"),
               "log must record the BCPack request stub");
         check(file_contains(log_path, "dstorage_zlib_failed"), "log must record the corrupted zlib stream");
-        check(file_contains(log_path, "IDStorageQueueX[10]::RetrieveErrorRecord"),
-              "log must record the unimplemented Xbox error-record output");
         const auto check_rejection = [&](const char* method, HRESULT hr) {
             char needle[96];
             std::snprintf(needle, sizeof(needle), "xbox %s hr=0x%08lx", method, static_cast<unsigned long>(hr));

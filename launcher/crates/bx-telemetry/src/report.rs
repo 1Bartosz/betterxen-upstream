@@ -54,6 +54,10 @@ pub struct RunReport {
     pub frames_at_least: Option<u64>,
     /// Unimplemented calls reached, by signature, with how often.
     pub unimplemented: BTreeMap<String, u64>,
+    /// For each unimplemented signature, the distinct caller chains runtime_veh logged for it
+    /// (`stub_caller`: `module+offset < module+offset < module+offset`, the stub first), at most
+    /// [`MAX_CALLERS_SHOWN`] each, in the order first seen.
+    pub callers: BTreeMap<String, Vec<String>>,
     /// Faults whose innermost frame is in a BetterXen module, by module.
     pub faults: BTreeMap<String, u64>,
     /// Exceptions nothing handled.
@@ -123,6 +127,18 @@ fn vtable_signature(detail: &str) -> String {
     }
 }
 
+/// Caller chains kept per unimplemented signature.
+pub const MAX_CALLERS_SHOWN: usize = 4;
+
+/// The report signature of a stub detail: `Iface[n]::Method` (a vtable slot) or `dll!Symbol`.
+fn stub_signature(detail: &str) -> String {
+    if detail.contains("]::") {
+        vtable_signature(detail)
+    } else {
+        format!("unimplemented {detail}")
+    }
+}
+
 /// The module of the innermost stack frame in an `av_context` detail (`... | stack: A.dll+12 B.dll+34`).
 fn fault_module(detail: &str) -> Option<&str> {
     let stack = detail.split("stack: ").nth(1)?;
@@ -188,6 +204,14 @@ pub fn report_run(input: &str) -> RunReport {
                     .unimplemented
                     .entry(format!("unimplemented {detail}"))
                     .or_default() += 1
+            }
+            "stub_caller" => {
+                if let Some((stub, chain)) = detail.split_once(" <- ") {
+                    let chains = report.callers.entry(stub_signature(stub)).or_default();
+                    if chains.len() < MAX_CALLERS_SHOWN && !chains.iter().any(|c| c == chain) {
+                        chains.push(chain.to_owned());
+                    }
+                }
             }
             "av_context" => {
                 if let Some(module) = fault_module(detail).filter(|m| is_betterxen_module(m)) {
@@ -295,6 +319,15 @@ pub fn render_run(name: &str, report: &RunReport) -> String {
         let _ = writeln!(out, "  unimplemented calls:");
         for (signature, count) in &report.unimplemented {
             let _ = writeln!(out, "    {count:>7}x  {signature}");
+            for chain in report.callers.get(signature).into_iter().flatten() {
+                let _ = writeln!(out, "              from {chain}");
+            }
+        }
+        if !report.callers.is_empty() {
+            let _ = writeln!(
+                out,
+                "    (look a caller up with `bx-cli ghidra <module> <offset>` before running again)"
+            );
         }
     }
     if !report.faults.is_empty() || report.unhandled_exceptions > 0 {
@@ -404,6 +437,58 @@ mod tests {
         assert_eq!(report.end, RunEnd::TimedOut);
         assert!(report.clean_boot());
         assert!(report.signatures().is_empty());
+    }
+
+    #[test]
+    fn stub_callers_are_listed_under_their_signature() {
+        let log = line(
+            1,
+            "com_vtable",
+            "unimpl_vtable",
+            "XboxPipelineState[11]::GetInformationX",
+        ) + &line(
+            2,
+            "stub",
+            "stub_caller",
+            "XboxPipelineState[11]::GetInformationX <- d3d12_xs.dll+1f00 < upscaler.dll+5c10 < upscaler.dll+e93e",
+        ) + &line(3, "stub", "unimpl_api", "chad.dll!XDspActivate")
+            + &line(
+                4,
+                "stub",
+                "stub_caller",
+                "chad.dll!XDspActivate <- chad.dll+10 < game.exe+20 < game.exe+30",
+            )
+            + &line(
+                5,
+                "stub",
+                "stub_caller",
+                "chad.dll!XDspActivate <- chad.dll+10 < game.exe+20 < game.exe+30",
+            );
+        let report = report_run(&log);
+        assert_eq!(
+            report
+                .callers
+                .get("unimplemented XboxPipelineState slot 11 (GetInformationX)"),
+            Some(&vec![
+                "d3d12_xs.dll+1f00 < upscaler.dll+5c10 < upscaler.dll+e93e".to_owned()
+            ])
+        );
+        assert_eq!(
+            report
+                .callers
+                .get("unimplemented chad.dll!XDspActivate")
+                .map(Vec::len),
+            Some(1),
+            "a repeated chain is kept once"
+        );
+        let text = render_run("run", &report);
+        assert!(text.contains("              from chad.dll+10 < game.exe+20 < game.exe+30"));
+        assert!(text.contains("bx-cli ghidra <module> <offset>"));
+        assert_eq!(
+            report.signatures().len(),
+            2,
+            "callers add no signatures of their own"
+        );
     }
 
     #[test]

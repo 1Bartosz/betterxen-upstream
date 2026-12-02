@@ -52,12 +52,14 @@ struct XboxRequest {
     UINT64 file_offset;
     UINT32 source_size;
     UINT32 reserved34;
+    UINT64 cancellation_tag;   /* DSTORAGE_REQUEST is 0x48 bytes (dstorage_xs.h) */
+    PCSTR name;
 };
-static_assert(sizeof(XboxRequest) == 56, "DSTORAGE_REQUEST is 56 bytes");
+static_assert(sizeof(XboxRequest) == 0x48, "DSTORAGE_REQUEST is 0x48 bytes (dstorage_xs.h)");
 
 struct IXboxDStorageFile : IUnknown {
     virtual void STDMETHODCALLTYPE Close() = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetFileInformation(BY_HANDLE_FILE_INFORMATION* info) = 0;
+    virtual HANDLE STDMETHODCALLTYPE GetHandle() = 0;
 };
 
 struct IXboxDStorageStatusArray : IUnknown {
@@ -78,10 +80,10 @@ struct IXboxDStorageFactory : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE CreateQueue(const void* desc, REFIID riid, void** ppv) = 0;
     virtual HRESULT STDMETHODCALLTYPE OpenFile(const WCHAR* path, REFIID riid, void** ppv) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateStatusArray(UINT32 capacity, PCSTR name, REFIID riid, void** ppv) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetCpuAffinity(UINT64 affinity) = 0;
     virtual void STDMETHODCALLTYPE SetDebugFlags(UINT32 flags) = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot7() = 0;
     virtual HRESULT STDMETHODCALLTYPE SetStagingBufferSize(UINT32 size) = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot9() = 0;
+    virtual void STDMETHODCALLTYPE GetStats(void* stats) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateQueueX(const XboxQueueDesc* desc, REFIID riid, void** ppv) = 0;
 };
 

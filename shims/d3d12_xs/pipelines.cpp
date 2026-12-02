@@ -547,7 +547,10 @@ void STDMETHODCALLTYPE bx_xbox_list_dispatch_x(void* self, UINT x, UINT y, UINT 
         // A partial last group runs whole: its extra threads are not masked (the shader's own bounds
         // checks, if any, apply).
     }
-    constexpr UINT kKnown = 0x04 | 0x08 | 0x10 | kUseThreadDimensions | 0x40 | 0x80;
+    // Every flag the GDK header defines. Other than the thread dimensions they tune how the console
+    // GPU launches and caches waves (ordering, ordered append, volatile L1 lines, wave size) and have
+    // no host equivalent.
+    constexpr UINT kKnown = 0x04 | 0x08 | 0x10 | kUseThreadDimensions | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x8000;
     if (flags & ~kKnown) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
@@ -561,8 +564,18 @@ void STDMETHODCALLTYPE bx_xbox_list_dispatch_x(void* self, UINT x, UINT y, UINT 
 
 /* CopyResourceX (GDK d3d12_xs.h): CopyResource plus D3D12XBOX_COPY_FLAGS, which steer the console's
    compression metadata only, as for CopyTextureRegionX. */
-void STDMETHODCALLTYPE bx_xbox_list_copy_resource_x(void* self, ID3D12Resource* dst, ID3D12Resource* src, UINT /*flags*/) {
+void STDMETHODCALLTYPE bx_xbox_list_copy_resource_x(void* self, ID3D12Resource* dst, ID3D12Resource* src, UINT flags) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "CopyResourceX");
+    if (flags) {
+        // D3D12XBOX_COPY_FLAGS ask for console-side decompression, resummarizing or sample-to-red
+        // copies, which a plain host copy does not perform.
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 4) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "CopyResourceX flags 0x%x are not applied; copied as CopyResource", flags);
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "copy_resource_x", detail);
+        }
+    }
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyResource(bx_xbox_unwrap_as<ID3D12Resource>(dst),
                                                                 bx_xbox_unwrap_as<ID3D12Resource>(src));
 }

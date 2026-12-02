@@ -1678,7 +1678,16 @@ fn stop_environment(
         }
         failures
     };
-    report_stop(stop, cleanup, &mut std::io::stderr())
+    let failed = report_stop(stop, cleanup, &mut std::io::stderr());
+    // After SIGTERM's grace period, `wineserver -k` / SIGKILL may leave a target stuck
+    // exiting. That holds wired GPU memory until reboot (#823).
+    if matches!(stop, Stop::TimedOut)
+        && let Ok(stuck) = supervise::inspect_stuck_exiting_wine()
+        && let Some(message) = supervise::escalation_warning(&stuck)
+    {
+        diag(format_args!("warning: {message}"));
+    }
+    failed
 }
 
 /// How many trailing bytes of a log are remembered to recognize it again after the run.
@@ -1768,6 +1777,19 @@ fn cmd_run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // #823: a stuck exiting Wine process holds wired GPU memory until reboot. Refuse before
+    // any guest, prefix init, or wineserver work.
+    match supervise::inspect_stuck_exiting_wine() {
+        Ok(stuck) => {
+            if let Some(message) = supervise::preflight_message(&stuck) {
+                diag(format_args!("error: {message}"));
+                return ExitCode::FAILURE;
+            }
+        }
+        Err(error) => diag(format_args!(
+            "warning: cannot check for a stuck exiting Wine process: {error}"
+        )),
+    }
     let RunArgs {
         exe,
         shims_dir,

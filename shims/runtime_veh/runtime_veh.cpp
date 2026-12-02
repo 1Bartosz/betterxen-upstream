@@ -1574,12 +1574,73 @@ void bx_log_emit(bx_log_level_t level, const char* subsystem, const char* event,
     }
 }
 
+namespace {
+
+// The callers of an unimplemented call, so a blocker can be looked up in the Ghidra results
+// (`bx-cli ghidra <module> <offset>`). The three return addresses above the logger: the stub, its
+// caller and the caller's caller. A stub that tail-calls the logger makes the title its first
+// entry. Each distinct (signature, stub, direct caller) is logged once, with the first-seen third
+// frame, as a `stub_caller` event whose detail is
+// `<stub signature> <- module+offset < module+offset < module+offset`; the stub's own event stays
+// unchanged, so report signatures do not change.
+constexpr size_t kCallerSlots = 4096;
+std::atomic<uint64_t> g_caller_seen[kCallerSlots];
+
+uint64_t mix64(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ull;
+    return x ^ (x >> 33);
+}
+
+// True the first time `key` is seen. When the table is full, nothing more is logged.
+bool first_sighting(uint64_t key) {
+    if (key == 0) key = 1;
+    for (size_t probe = 0; probe < 16; ++probe) {
+        std::atomic<uint64_t>& slot = g_caller_seen[(mix64(key) + probe) % kCallerSlots];
+        uint64_t current = slot.load(std::memory_order_relaxed);
+        if (current == key) return false;
+        if (current == 0 && slot.compare_exchange_strong(current, key)) return true;
+        if (current == key) return false;
+    }
+    return false;
+}
+
+// Not inlined: the frame count below assumes this function and the logger are frames 0 and 1.
+__attribute__((noinline)) void log_stub_callers(const char* signature) {
+    void* frames[3] = {};
+    const USHORT count = RtlCaptureStackBackTrace(2, 3, frames, nullptr);
+    uint64_t key = 1469598103934665603ull;   // FNV-1a over the signature text
+    for (const char* c = signature; *c; ++c) key = (key ^ static_cast<unsigned char>(*c)) * 1099511628211ull;
+    // One record per (signature, stub, direct caller); the third frame is a sample.
+    for (USHORT i = 0; i < count && i < 2; ++i) key = mix64(key ^ reinterpret_cast<uintptr_t>(frames[i]));
+    if (!first_sighting(key)) return;
+    char line[512];
+    int length = std::snprintf(line, sizeof(line), "%s <-", signature);
+    for (USHORT i = 0; i < count && length > 0 && static_cast<size_t>(length) < sizeof(line) - 80; ++i) {
+        MEMORY_BASIC_INFORMATION region{};
+        uintptr_t base = 0;
+        if (VirtualQuery(frames[i], &region, sizeof(region)) && region.Type == MEM_IMAGE) {
+            base = reinterpret_cast<uintptr_t>(region.AllocationBase);
+        }
+        char name[96] = "anon";
+        if (base) module_name_utf8(base, name, sizeof(name));
+        length += std::snprintf(line + length, sizeof(line) - length, "%s %s+%llx", i ? " <" : "", name,
+                                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frames[i]) - base));
+    }
+    bx_log_emit(BX_LOG_INFO, "stub", "stub_caller", line);
+}
+
+} // namespace
+
 void bx_log_unimpl_api(const char* dll_name, const char* symbol_name) {
     char detail[256];
     std::snprintf(detail, sizeof(detail), "%s!%s",
                   dll_name ? dll_name : "?",
                   symbol_name ? symbol_name : "?");
     bx_log_emit(BX_LOG_WARN, "stub", "unimpl_api", detail);
+    log_stub_callers(detail);
 }
 
 void bx_log_unimpl_vtable(const char* iface_name, uint32_t slot_index, const char* method_name) {
@@ -1589,6 +1650,7 @@ void bx_log_unimpl_vtable(const char* iface_name, uint32_t slot_index, const cha
                   slot_index,
                   method_name ? method_name : "?");
     bx_log_emit(BX_LOG_WARN, "com_vtable", "unimpl_vtable", detail);
+    log_stub_callers(detail);
 }
 
 const bx_runtime_config_t* bx_get_runtime_config(void) {

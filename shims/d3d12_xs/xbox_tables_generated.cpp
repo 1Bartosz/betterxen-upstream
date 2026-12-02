@@ -274,12 +274,8 @@ static HRESULT STDMETHODCALLTYPE x_Device_100(void* self, REFGUID a0, UINT a1, c
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateMetaCommand", hr);
     return bx_xbox_wrap_result(hr, a4, a5);
 }
-static HRESULT STDMETHODCALLTYPE x_Device_101(void* self, const D3D12_STATE_OBJECT_DESC * a0, REFIID a1, void ** a2) {
-    BX_D3D_TRACE("XboxDevice", "CreateStateObject");
-    HRESULT hr = bx_xbox_host<ID3D12Device5>(self)->CreateStateObject(a0, a1, a2);
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateStateObject", hr);
-    return bx_xbox_wrap_result(hr, a1, a2);
-}
+/* parameter structure holds an interface pointer, GPU address, or descriptor handle */
+static HRESULT STDMETHODCALLTYPE x_Device_101(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 101u, "CreateStateObject"); return E_NOTIMPL; }
 static void STDMETHODCALLTYPE x_Device_102(void* self, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS * a0, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO * a1) {
     BX_D3D_TRACE("XboxDevice", "GetRaytracingAccelerationStructurePrebuildInfo");
     bx_xbox_host<ID3D12Device5>(self)->GetRaytracingAccelerationStructurePrebuildInfo(a0, a1);
@@ -296,12 +292,8 @@ static HRESULT STDMETHODCALLTYPE x_Device_105(void* self, D3D12_BACKGROUND_PROCE
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "SetBackgroundProcessingMode", hr);
     return hr;
 }
-static HRESULT STDMETHODCALLTYPE x_Device_106(void* self, const D3D12_STATE_OBJECT_DESC * a0, ID3D12StateObject * a1, REFIID a2, void ** a3) {
-    BX_D3D_TRACE("XboxDevice", "AddToStateObject");
-    HRESULT hr = bx_xbox_host<ID3D12Device7>(self)->AddToStateObject(a0, bx_xbox_unwrap_as<ID3D12StateObject>(a1), a2, a3);
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "AddToStateObject", hr);
-    return bx_xbox_wrap_result(hr, a2, a3);
-}
+/* parameter structure holds an interface pointer, GPU address, or descriptor handle */
+static HRESULT STDMETHODCALLTYPE x_Device_106(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 106u, "AddToStateObject"); return E_NOTIMPL; }
 static HRESULT STDMETHODCALLTYPE x_Device_107(void* self, const D3D12_PROTECTED_RESOURCE_SESSION_DESC1 * a0, REFIID a1, void ** a2) {
     BX_D3D_TRACE("XboxDevice", "CreateProtectedResourceSession1");
     HRESULT hr = bx_xbox_host<ID3D12Device7>(self)->CreateProtectedResourceSession1(a0, a1, a2);
@@ -547,7 +539,7 @@ const IID kDeviceIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12Device11: 139 slots (52 forwarded, 48 shared, 39 stubs); hosted on ID3D12Device10. */
+/* ID3D12Device11: 139 slots (50 forwarded, 48 shared, 41 stubs); hosted on ID3D12Device10. */
 const IID kHostDevice = __uuidof(ID3D12Device10);
 
 static HRESULT STDMETHODCALLTYPE x_Resource_3(void* self, REFGUID a0, UINT * a1, void * a2) {
@@ -1374,10 +1366,6 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_46(void* self, UINT a0, D3D1
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetGraphicsRootUnorderedAccessView");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetGraphicsRootUnorderedAccessView(a0, bx_xbox_host_gpu_va(a1));
 }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_49(void* self, UINT a0, UINT a1, const D3D12_STREAM_OUTPUT_BUFFER_VIEW * a2) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "SOSetTargets");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->SOSetTargets(a0, a1, a2);
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_51(void* self, D3D12_CPU_DESCRIPTOR_HANDLE a0, D3D12_CLEAR_FLAGS a1, FLOAT a2, UINT8 a3, UINT a4, const D3D12_RECT * a5) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "ClearDepthStencilView");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->ClearDepthStencilView(bx_xbox_host_cpu_handle(a0), a1, a2, a3, a4, a5);
@@ -1518,17 +1506,9 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_112(void* self, UINT a0) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetViewInstanceMask");
     bx_xbox_host<ID3D12GraphicsCommandList1>(self)->SetViewInstanceMask(a0);
 }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_113(void* self, UINT a0, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER * a1, const D3D12_WRITEBUFFERIMMEDIATE_MODE * a2) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "WriteBufferImmediate");
-    bx_xbox_host<ID3D12GraphicsCommandList2>(self)->WriteBufferImmediate(a0, a1, a2);
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_114(void* self, ID3D12ProtectedResourceSession * a0) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetProtectedResourceSession");
     bx_xbox_host<ID3D12GraphicsCommandList3>(self)->SetProtectedResourceSession(bx_xbox_unwrap_as<ID3D12ProtectedResourceSession>(a0));
-}
-static void STDMETHODCALLTYPE x_GraphicsCommandList_115(void* self, UINT a0, const D3D12_RENDER_PASS_RENDER_TARGET_DESC * a1, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC * a2, D3D12_RENDER_PASS_FLAGS a3) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "BeginRenderPass");
-    bx_xbox_host<ID3D12GraphicsCommandList4>(self)->BeginRenderPass(a0, a1, a2, a3);
 }
 static void STDMETHODCALLTYPE x_GraphicsCommandList_116(void* self) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "EndRenderPass");
@@ -1542,14 +1522,6 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_118(void* self, ID3D12MetaCo
     BX_D3D_TRACE("XboxGraphicsCommandList", "ExecuteMetaCommand");
     bx_xbox_host<ID3D12GraphicsCommandList4>(self)->ExecuteMetaCommand(bx_xbox_unwrap_as<ID3D12MetaCommand>(a0), a1, a2);
 }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_119(void* self, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC * a0, UINT a1, const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC * a2) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "BuildRaytracingAccelerationStructure");
-    bx_xbox_host<ID3D12GraphicsCommandList4>(self)->BuildRaytracingAccelerationStructure(a0, a1, a2);
-}
-static void STDMETHODCALLTYPE x_GraphicsCommandList_120(void* self, const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC * a0, UINT a1, const D3D12_GPU_VIRTUAL_ADDRESS * a2) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "EmitRaytracingAccelerationStructurePostbuildInfo");
-    bx_xbox_host<ID3D12GraphicsCommandList4>(self)->EmitRaytracingAccelerationStructurePostbuildInfo(a0, a1, a2);
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_121(void* self, D3D12_GPU_VIRTUAL_ADDRESS a0, D3D12_GPU_VIRTUAL_ADDRESS a1, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE a2) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "CopyRaytracingAccelerationStructure");
     bx_xbox_host<ID3D12GraphicsCommandList4>(self)->CopyRaytracingAccelerationStructure(bx_xbox_host_gpu_va(a0), bx_xbox_host_gpu_va(a1), a2);
@@ -1557,10 +1529,6 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_121(void* self, D3D12_GPU_VI
 static void STDMETHODCALLTYPE x_GraphicsCommandList_122(void* self, ID3D12StateObject * a0) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetPipelineState1");
     bx_xbox_host<ID3D12GraphicsCommandList4>(self)->SetPipelineState1(bx_xbox_unwrap_as<ID3D12StateObject>(a0));
-}
-static void STDMETHODCALLTYPE x_GraphicsCommandList_123(void* self, const D3D12_DISPATCH_RAYS_DESC * a0) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "DispatchRays");
-    bx_xbox_host<ID3D12GraphicsCommandList4>(self)->DispatchRays(a0);
 }
 /* Xbox-only method */
 static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_124(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 124u, "CpuValidateResultX"); return 0; }
@@ -1606,10 +1574,6 @@ static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_143(void*) { BX_VTABLE_STU
 static HRESULT STDMETHODCALLTYPE x_GraphicsCommandList_144(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 144u, "EnableLiveDebuggingX"); return E_NOTIMPL; }
 /* Xbox-only method */
 static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_145(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 145u, "SetComputeShaderLaunchParametersX"); return 0; }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_146(void* self, UINT32 a0, const D3D12_BARRIER_GROUP * a1) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "Barrier");
-    bx_xbox_host<ID3D12GraphicsCommandList7>(self)->Barrier(a0, a1);
-}
 /* Xbox-only method */
 static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_147(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 147u, "OMSetFrontAndBackStencilRef"); return 0; }
 /* Xbox-only method */
@@ -1667,7 +1631,7 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&x_GraphicsCommandList_46),
     reinterpret_cast<const void*>(&bx_xbox_list_ia_set_index_buffer),
     reinterpret_cast<const void*>(&bx_xbox_list_ia_set_vertex_buffers),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_49),
+    reinterpret_cast<const void*>(&bx_xbox_list_so_set_targets),
     reinterpret_cast<const void*>(&bx_xbox_list_om_set_render_targets),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_51),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_52),
@@ -1731,17 +1695,17 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&x_GraphicsCommandList_110),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_111),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_112),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_113),
+    reinterpret_cast<const void*>(&bx_xbox_list_write_buffer_immediate),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_114),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_115),
+    reinterpret_cast<const void*>(&bx_xbox_list_begin_render_pass),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_116),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_117),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_118),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_119),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_120),
+    reinterpret_cast<const void*>(&bx_xbox_list_build_raytracing_acceleration_structure),
+    reinterpret_cast<const void*>(&bx_xbox_list_emit_raytracing_postbuild_info),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_121),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_122),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_123),
+    reinterpret_cast<const void*>(&bx_xbox_list_dispatch_rays),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_124),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_125),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_126),
@@ -1764,7 +1728,7 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&x_GraphicsCommandList_143),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_144),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_145),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_146),
+    reinterpret_cast<const void*>(&bx_xbox_list_barrier),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_147),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_148),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_149),
@@ -1785,7 +1749,7 @@ const IID kGraphicsCommandListIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12GraphicsCommandList8: 150 slots (62 forwarded, 29 shared, 59 stubs); hosted on ID3D12GraphicsCommandList7. */
+/* ID3D12GraphicsCommandList8: 150 slots (55 forwarded, 36 shared, 59 stubs); hosted on ID3D12GraphicsCommandList7. */
 const IID kHostGraphicsCommandList = __uuidof(ID3D12GraphicsCommandList7);
 
 } // namespace

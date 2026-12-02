@@ -8,16 +8,20 @@
 //!
 //! An `ACCC` payload that begins with `FSPX` uses the layout documented on
 //! [`fspx`]. Version 0 is a magic-only stub. Version 1 is a section table of
-//! at most [`FSPX_MAX_SECTIONS`] descriptors. A larger count is
+//! at most [`FSPX_MAX_SECTIONS`] descriptors, 12 bytes each for this
+//! repository's synthetic fixtures, or 16 bytes `{id, offset, size, 0}` when
+//! the table itself selects that stride. A larger count is
 //! [`ParseError::FspxTooManySections`] before any pairwise comparison. A
 //! descriptor whose offset lands inside the header plus descriptor table is
 //! [`ParseError::FspxLayoutMismatch`], kept apart from
 //! [`ParseError::FspxSectionOutOfBounds`] (a section past the payload end).
 //! Section 0 and section 7 are opaque header ranges, section 1 is the stage
 //! configuration (`bx_shader_stage_t` values), and section 6 is the RDNA 2
-//! code byte range. The code bytes are not decoded. This layout is synthetic.
-//! Parsing it does not establish that a console compiler produced the blob
-//! and is not Xbox hardware verification.
+//! code byte range. The code bytes are not decoded. The 12-byte stride is
+//! this repository's synthetic fixture layout; the 16-byte stride is the
+//! additional `{id, offset, size, 0}` table. Parsing either one does not
+//! establish that a console compiler produced the blob and is not Xbox
+//! hardware verification.
 //!
 //! A `DXIL` chunk is a program only when its payload is a `DxilProgramHeader`
 //! from the public DirectXShaderCompiler layout
@@ -174,9 +178,9 @@ pub enum ParseError {
         section_id: u32,
     },
     /// A descriptor's offset lands inside the `FSPX` header plus descriptor
-    /// table (`table_end` bytes), which the synthetic layout reserves. The
-    /// table does not follow BetterXen's clean-room layout; it is not reported
-    /// as an out-of-bounds section. The container is still rejected.
+    /// table (`table_end` bytes) reserved by the stride in use (12-byte
+    /// synthetic fixtures, or 16-byte `{id, offset, size, 0}`). It is not
+    /// reported as an out-of-bounds section. The container is still rejected.
     FspxLayoutMismatch {
         chunk: usize,
         section_id: u32,
@@ -231,7 +235,7 @@ impl fmt::Display for ParseError {
                 table_end,
             } => write!(
                 f,
-                "FSPX section {section_id} starts at offset {offset}, inside the {table_end}-byte header and section table, in chunk {chunk}: the table does not follow the synthetic FSPX layout"
+                "FSPX section {section_id} starts at offset {offset}, inside the {table_end}-byte header and section table, in chunk {chunk}: the table does not follow the FSPX layout"
             ),
             Self::FspxDuplicateSection { chunk, section_id } => {
                 write!(f, "duplicate FSPX section {section_id} in chunk {chunk}")
@@ -783,6 +787,23 @@ mod tests {
         payload
     }
 
+    /// Version-1 table of 16-byte `{id, offset, size, 0}` entries. The fourth
+    /// word of each entry stays 0. Bytes past the table stay 0.
+    fn fspx_wide_entries(entries: &[(u32, u32, u32)], len: usize) -> Vec<u8> {
+        assert!(16 + entries.len() * 16 <= len);
+        let mut payload = vec![0u8; len];
+        payload[..4].copy_from_slice(b"FSPX");
+        payload[4..8].copy_from_slice(&1u32.to_le_bytes());
+        payload[8..12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (index, (id, offset, size)) in entries.iter().enumerate() {
+            let at = 16 + index * 16;
+            payload[at..at + 4].copy_from_slice(&id.to_le_bytes());
+            payload[at + 4..at + 8].copy_from_slice(&offset.to_le_bytes());
+            payload[at + 8..at + 12].copy_from_slice(&size.to_le_bytes());
+        }
+        payload
+    }
+
     #[test]
     fn classifies_synthetic_dxil_cs_6_6() {
         let blob = synthetic_dxil_blob();
@@ -1103,9 +1124,9 @@ mod tests {
 
     #[test]
     fn fspx_offset_inside_header_or_table_is_layout_mismatch() {
-        // Inside the 16-byte header, inside the first descriptor, inside the
-        // descriptor itself, and the last reserved byte.
-        for offset in [0u32, 8, 16, 28, 39] {
+        // Inside the 16-byte header, the offset-1 case, inside the first
+        // descriptor, inside the descriptor itself, and the last reserved byte.
+        for offset in [0u32, 1, 8, 16, 28, 39] {
             let blob = build_synthetic_dxbc(&[(b"ACCC", &fspx_two_sections(offset))]);
             let expected = ParseError::FspxLayoutMismatch {
                 chunk: 0,
@@ -1128,11 +1149,206 @@ mod tests {
         }
 
         // The first byte after the table is outside the reserved region.
+        // 12-byte fixtures stay on that stride: this table's entries are 12
+        // bytes, so the 16-byte rule does not apply.
         let blob = build_synthetic_dxbc(&[(b"ACCC", &fspx_two_sections(56))]);
         let info = inspect_dxbc(&blob).expect("offset at the end of the stage section");
         assert_eq!(info.kind, ShaderKind::AcccOnly);
         assert_eq!(info.stage, ShaderStage::Compute);
         assert!(summarize_dxbc(&blob).is_ok());
+    }
+
+    /// Four 16-byte entries. Section 0 begins at byte 80, which is
+    /// `16 + 4 * 16`. Section 1 is the stage configuration and section 6 is
+    /// the code range. The fourth entry is only another descriptor of the
+    /// same shape.
+    fn synthetic_wide_fspx() -> Vec<u8> {
+        let mut payload =
+            fspx_wide_entries(&[(0, 80, 8), (1, 88, 12), (4, 100, 4), (6, 104, 16)], 120);
+        payload[80..88].copy_from_slice(&[0x10, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00]);
+        payload[88..92].copy_from_slice(&6u32.to_le_bytes());
+        payload[92..96].copy_from_slice(&6u32.to_le_bytes());
+        payload[100..104].copy_from_slice(&[0x44, 0x44, 0x44, 0x44]);
+        payload[104..120].copy_from_slice(b"SYNTH_RDNA2_CODE");
+        payload
+    }
+
+    #[test]
+    fn sixteen_byte_fspx_classifies_as_accc_with_section_bounds() {
+        let payload = synthetic_wide_fspx();
+        assert_eq!(
+            &payload[80..88],
+            &[0x10, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00]
+        );
+        let blob = build_synthetic_dxbc(&[(b"ACCC", &payload)]);
+        let info = inspect_dxbc(&blob).expect("16-byte section table");
+        assert_eq!(info.kind, ShaderKind::AcccOnly);
+        assert!(info.accc_is_fspx);
+        assert_eq!(info.dxil_size, 0);
+        assert!(!info.chunks.iter().any(|chunk| &chunk.fourcc == b"DXIL"));
+        assert_eq!(info.stage, ShaderStage::Compute);
+        assert_eq!((info.shader_model_major, info.shader_model_minor), (6, 0));
+        assert_eq!(info.accc_size, 120);
+
+        let fspx = info.fspx.expect("fspx table");
+        assert_eq!(fspx.version, 1);
+        assert_eq!(
+            fspx.sections,
+            vec![
+                FspxSection {
+                    id: 0,
+                    offset: 80,
+                    size: 8
+                },
+                FspxSection {
+                    id: 1,
+                    offset: 88,
+                    size: 12
+                },
+                FspxSection {
+                    id: 4,
+                    offset: 100,
+                    size: 4
+                },
+                FspxSection {
+                    id: 6,
+                    offset: 104,
+                    size: 16
+                },
+            ]
+        );
+        assert_eq!(
+            fspx.section0.map(|section| (section.offset, section.size)),
+            Some((80, 8))
+        );
+        let stage = fspx.stage_config.expect("section 1");
+        assert_eq!(stage.stage, ShaderStage::Compute);
+        assert_eq!((stage.offset, stage.size), (88, 12));
+        assert_eq!((stage.shader_model_major, stage.shader_model_minor), (6, 0));
+        let code = fspx.rdna_code.expect("section 6");
+        assert_eq!((code.offset, code.size), (104, 16));
+        assert_eq!(
+            fspx.rdna_code_bytes(&payload),
+            Some(b"SYNTH_RDNA2_CODE".as_slice())
+        );
+        assert!(fspx.section7.is_none());
+
+        let mut c_info = BxShaderInspection {
+            kind: 99,
+            ..BxShaderInspection::default()
+        };
+        let status = unsafe { bx_shader_inspect(blob.as_ptr(), blob.len(), &mut c_info) };
+        assert_eq!(status, BX_SHADER_OK);
+        assert_eq!(c_info.kind, 3);
+        assert_eq!(c_info.stage, 6);
+        assert_eq!(c_info.shader_model_major, 6);
+        assert_eq!(c_info.shader_model_minor, 0);
+        assert_eq!(c_info.dxil_chunk_size, 0);
+        assert_eq!(c_info.accc_chunk_size, 120);
+    }
+
+    /// `bx-cli shader` prints this on `Ok` from `inspect_dxbc` and prints
+    /// `error:` on `Err`. The 16-byte container must take the success path.
+    #[test]
+    fn bx_cli_shader_reports_accc_for_sixteen_byte_fspx() {
+        let blob = build_synthetic_dxbc(&[(b"ACCC", &synthetic_wide_fspx())]);
+        let info = inspect_dxbc(&blob).unwrap_or_else(|err| {
+            panic!("bx-cli shader would fail with error: {err}");
+        });
+        let report = format!(
+            "Kind             : {:?}\nStage / SM       : {:?} ({}.{})\nContainer size   : {} bytes\nDXIL chunk       : {} bytes\nACCC chunk       : {} bytes (FSPX={})\nRoot signature   : {}",
+            info.kind,
+            info.stage,
+            info.shader_model_major,
+            info.shader_model_minor,
+            info.container_size,
+            info.dxil_size,
+            info.accc_size,
+            info.accc_is_fspx,
+            info.has_root_signature
+        );
+        assert!(
+            report.starts_with("Kind             : AcccOnly\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("ACCC chunk       : 120 bytes (FSPX=true)"),
+            "{report}"
+        );
+        assert!(!report.contains("error:"), "{report}");
+        assert_eq!(info.kind, ShaderKind::AcccOnly);
+    }
+
+    #[test]
+    fn sixteen_byte_fspx_offset_inside_table_is_layout_mismatch() {
+        // Offset 1 on a 16-byte-shaped table. The first section does not begin
+        // at 16 + 4 * 16, so today's 12-byte parse stays (table end 64) and
+        // rejects it. The existing 12-byte offset-1 case is the loop in
+        // `fspx_offset_inside_header_or_table_is_layout_mismatch`.
+        let offset_one =
+            fspx_wide_entries(&[(0, 1, 4), (1, 88, 12), (4, 100, 4), (6, 104, 16)], 120);
+        let blob = build_synthetic_dxbc(&[(b"ACCC", &offset_one)]);
+        let expected = ParseError::FspxLayoutMismatch {
+            chunk: 0,
+            section_id: 0,
+            offset: 1,
+            table_end: 64,
+        };
+        assert_eq!(inspect_dxbc(&blob), Err(expected.clone()));
+        assert_eq!(summarize_dxbc(&blob).map(|_| ()), Err(expected));
+        let mut c_info = BxShaderInspection {
+            kind: 99,
+            ..BxShaderInspection::default()
+        };
+        let status = unsafe { bx_shader_inspect(blob.as_ptr(), blob.len(), &mut c_info) };
+        assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
+        assert_eq!(c_info.kind, 0);
+
+        // Section 0's own offset is 70, inside 16 + 4 * 16 and past the
+        // 12-byte table. The 12-byte reading then takes the next entry's id
+        // as an offset and still reports offset 1.
+        let inside_wide =
+            fspx_wide_entries(&[(0, 70, 8), (1, 88, 12), (4, 100, 4), (6, 104, 16)], 120);
+        let blob = build_synthetic_dxbc(&[(b"ACCC", &inside_wide)]);
+        assert_eq!(
+            inspect_dxbc(&blob),
+            Err(ParseError::FspxLayoutMismatch {
+                chunk: 0,
+                section_id: 0,
+                offset: 1,
+                table_end: 64,
+            })
+        );
+
+        // First section begins at 80, so the stride is 16 bytes, and a later
+        // entry whose offset sits inside 16 + count * 16 is still rejected.
+        let later_inside =
+            fspx_wide_entries(&[(0, 80, 4), (1, 20, 12), (4, 100, 4), (6, 104, 4)], 120);
+        let blob = build_synthetic_dxbc(&[(b"ACCC", &later_inside)]);
+        let expected = ParseError::FspxLayoutMismatch {
+            chunk: 0,
+            section_id: 1,
+            offset: 20,
+            table_end: 80,
+        };
+        assert_eq!(inspect_dxbc(&blob), Err(expected.clone()));
+        assert_eq!(summarize_dxbc(&blob).map(|_| ()), Err(expected));
+
+        // A non-zero fourth word is not the 16-byte table, even though the
+        // first offset equals 16 + count * 16.
+        let mut nonzero_pad =
+            fspx_wide_entries(&[(0, 80, 8), (1, 88, 12), (4, 100, 4), (6, 104, 16)], 120);
+        nonzero_pad[76..80].copy_from_slice(&1u32.to_le_bytes());
+        let blob = build_synthetic_dxbc(&[(b"ACCC", &nonzero_pad)]);
+        assert_eq!(
+            inspect_dxbc(&blob),
+            Err(ParseError::FspxLayoutMismatch {
+                chunk: 0,
+                section_id: 0,
+                offset: 1,
+                table_end: 64,
+            })
+        );
     }
 
     #[test]

@@ -13,10 +13,13 @@
  * *handle and XApuConnectOutputParameters — baseData, and resultReadyEvent when
  * XApuConnectOptions::EnableResultReadyEvent is set — and nothing else. baseData is freed
  * and the event is closed on XApuDisconnect. Commands are queued per connection (see
- * command_ring.h) and come back as XApuResult records that carry the same XApuCommandId
- * and no PCM. totalCommandCount / totalResultCount advance when those pointers are non-null
- * and do not reset. Hardware processing, the result-ready timer, and pitch conversion are
- * not modelled. The earlier exports took a byte blob plus a size, and XApuConnect wrote its
+ * command_ring.h) and come back as XApuResult records that carry the same XApuCommandId.
+ * A Process command's result also carries that command's inputDataLength, inputData and
+ * outputData. outputFrameCount and outputDataLength stay 0, and errorCode is S_OK, because
+ * the command was not processed (BX_STUB_LOG). totalCommandCount and totalResultCount
+ * advance when their pointers are non-null and do not reset. Hardware processing, the
+ * result-ready timer, and pitch conversion are not modelled. The earlier exports took a
+ * byte blob plus a size, and XApuConnect wrote its
  * handle through the first argument, which is the input parameter block.
  */
 #include <windows.h>
@@ -124,7 +127,7 @@ HRESULT WINAPI XApuEnqueueCommand(XApu* handle, XApuCommandId* command, uint32_t
         if (logged.exchange(1) == 0) {
             BX_STUB_LOG("xapu.dll", "XApuEnqueueCommand");
             bx_log_emit(BX_LOG_WARN, "xapu", "XApuEnqueueCommand",
-                        "command queued without an APU device; the result echoes the command id and carries no PCM");
+                        "command queued and not processed; the result echoes the command id and Process buffers, with no decoded PCM");
         }
     }
     return hr;

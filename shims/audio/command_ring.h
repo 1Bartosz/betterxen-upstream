@@ -9,8 +9,12 @@
 namespace {
 /*
  * One connection's command queue. A submitted XApuCommandId becomes an
- * XApuResult that carries the same id. The ring is FIFO, which is the
- * default xapu.h ordering. Capacity is maxStreamCount * maxQueuedCommandsPerStream,
+ * XApuResult that carries the same id. A Process command is the 64-byte
+ * XApuDecodeConvertCommand: its result also carries that command's
+ * inputDataLength, inputData and outputData. outputFrameCount and
+ * outputDataLength stay 0, and errorCode stays S_OK, because nothing was
+ * decoded. The ring is FIFO, which is the default xapu.h ordering. Capacity is
+ * maxStreamCount * maxQueuedCommandsPerStream,
  * and each stream accepts at most maxQueuedCommandsPerStream commands that
  * have not been dequeued yet (XAPU_E_QUEUE_FULL). An empty dequeue is
  * XAPU_E_PENDING_RESULTS. Identifiers are odd and are never reused, so a
@@ -76,10 +80,16 @@ HRESULT enqueue_command(void* handle, const XApuCommandId* command, uint32_t* to
         if (total) *total = c->total_commands;
         return XAPU_E_QUEUE_FULL;
     }
-    XApuCommandId id{};
-    std::memcpy(&id, command, sizeof(id));
     XApuResult result{};
-    result.id = id;
+    std::memcpy(&result.id, command, sizeof(result.id));
+    result.errorCode = S_OK;
+    if (command->type == kXApuCommandProcess) {
+        XApuDecodeConvertCommand decode{};
+        std::memcpy(&decode, command, sizeof(decode));
+        result.inputDataLength = decode.inputDataLength;
+        result.inputData = decode.inputData;
+        result.outputData = decode.outputData;
+    }
     const uint32_t slot = (c->head + c->count) % c->capacity;
     std::memcpy(&c->slots[slot], &result, sizeof(result));
     ++c->count;

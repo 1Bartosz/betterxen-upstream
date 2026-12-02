@@ -257,12 +257,13 @@ int main() {
         unsigned accepted = 0;
         std::thread producer([&] {
             for (; accepted < 1024; ++accepted) {
-                XApuCommandId command{};
-                command.type = 3;
-                command.streamIndex = 0;
-                command.sequence = cycle * 16u + accepted;
-                command.context = reinterpret_cast<void*>(static_cast<uintptr_t>(command.sequence));
-                status = XApuEnqueueCommand(apu, &command, nullptr);
+                /* Process is the 64-byte decode/convert command; the result copies its buffers. */
+                XApuDecodeConvertCommand command{};
+                command.id.type = 3;
+                command.id.streamIndex = 0;
+                command.id.sequence = cycle * 16u + accepted;
+                command.id.context = reinterpret_cast<void*>(static_cast<uintptr_t>(command.id.sequence));
+                status = XApuEnqueueCommand(apu, &command.id, nullptr);
                 if (status != S_OK) break;
             }
         });

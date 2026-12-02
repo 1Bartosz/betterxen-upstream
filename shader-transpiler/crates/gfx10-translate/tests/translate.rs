@@ -1162,3 +1162,35 @@ fn compute_lds_atomics_and_wave64_ops() {
     );
     assert!(h.contains("rootbuf0.InterlockedMax(4u, v3);"), "{h}");
 }
+
+/// 16-bit packed unsigned integer image coordinates (`a16`) on `image_load` and `image_store`.
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn compute_a16_image_load_and_store() {
+    let cs = decode(&words(
+        "be880304 be890380 f40c0304 fa000000 f40c0504 fa000020 bf8cc07f \
+         f0000308 40030200 bf8c3f70 f0200308 40050200 bf810000",
+    ))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Table,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let t = translate_compute_rooted(&cs, [8, 8, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(
+        h.contains("tex0.Load(int3(int(v0 & 0xffffu), int(v0 >> 16), 0))"),
+        "{h}"
+    );
+    assert!(
+        h.contains("uavtex1[uint2((v0 & 0xffffu), (v0 >> 16))] = float4(asfloat(v2), asfloat(v3), 0.0f, 0.0f);"),
+        "{h}"
+    );
+    assert!(t.layout.contains("USE TEX 0\n"), "{}", t.layout);
+    assert!(t.layout.contains("USE UAVTEX 1\n"), "{}", t.layout);
+}

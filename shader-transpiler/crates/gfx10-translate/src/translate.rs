@@ -3085,8 +3085,11 @@ impl Translator {
     }
 
     fn image_store(&mut self, inst: &Inst) -> Result<(), Unsupported> {
-        if inst.mods.a16 || inst.mods.d16 || inst.mods.tfe {
-            return refuse(format!("'{inst}'"));
+        if inst.mods.d16 || inst.mods.tfe {
+            return refuse(format!(
+                "image_store modifiers (d16={} tfe={}) in '{inst}'",
+                inst.mods.d16, inst.mods.tfe
+            ));
         }
         if !matches!(inst.mods.dim, 0 | 1 | 2 | 4 | 5) {
             return refuse(format!("'{inst}'"));
@@ -3142,12 +3145,12 @@ impl Translator {
         };
         let mut a = Vec::new();
         for k in 0..n_coords {
-            a.push(self.areg(inst, k)?);
+            a.push(self.uint_addr_elem(inst, k)?);
         }
         let coords = match inst.mods.dim {
-            0 => format!("v{}", a[0]),
-            1 | 4 => format!("uint2(v{}, v{})", a[0], a[1]),
-            _ => format!("uint3(v{}, v{}, v{})", a[0], a[1], a[2]),
+            0 => a[0].clone(),
+            1 | 4 => format!("uint2({}, {})", a[0], a[1]),
+            _ => format!("uint3({}, {}, {})", a[0], a[1], a[2]),
         };
         self.emit(format!(
             "uavtex{name}[{coords}] = float4({});",
@@ -3504,16 +3507,59 @@ impl Translator {
         Ok(())
     }
 
+    /// One unsigned-integer address coordinate, unpacking 16-bit halves when `a16` is set.
+    fn uint_addr_elem(&mut self, inst: &Inst, idx: u16) -> Result<String, Unsupported> {
+        if inst.mods.a16 {
+            let r = self.areg(inst, idx / 2)?;
+            if idx % 2 == 0 {
+                Ok(format!("(v{r} & 0xffffu)"))
+            } else {
+                Ok(format!("(v{r} >> 16)"))
+            }
+        } else {
+            let r = self.areg(inst, idx)?;
+            Ok(format!("v{r}"))
+        }
+    }
+
+    /// One signed-integer address coordinate for `Texture*.Load`, unpacking 16-bit unsigned halves
+    /// when `a16` is set (RDNA 2 ISA: `a16` integer image coordinates are packed u16 pairs).
+    fn int_addr_elem(&mut self, inst: &Inst, idx: u16) -> Result<String, Unsupported> {
+        if inst.mods.a16 {
+            let r = self.areg(inst, idx / 2)?;
+            if idx % 2 == 0 {
+                Ok(format!("int(v{r} & 0xffffu)"))
+            } else {
+                Ok(format!("int(v{r} >> 16)"))
+            }
+        } else {
+            let r = self.areg(inst, idx)?;
+            Ok(format!("asint(v{r})"))
+        }
+    }
+
     /// The texture an image instruction reads, recorded with its dimension. A texture read with
-    /// two different dimensions, and 16-bit addresses or data, are refused.
-    fn image_texture(&mut self, inst: &Inst, dims: &[u8]) -> Result<String, Unsupported> {
-        if inst.mods.a16 || inst.mods.d16 || inst.mods.tfe || !dims.contains(&inst.mods.dim) {
-            return refuse(format!("'{inst}'"));
+    /// two different dimensions, and unsupported 16-bit addresses/data, are refused.
+    fn image_texture_opts(
+        &mut self,
+        inst: &Inst,
+        dims: &[u8],
+        allow_a16: bool,
+    ) -> Result<String, Unsupported> {
+        if (!allow_a16 && inst.mods.a16)
+            || inst.mods.d16
+            || inst.mods.tfe
+            || !dims.contains(&inst.mods.dim)
+        {
+            return refuse(format!(
+                "image modifiers (a16={} d16={} tfe={} dim={}) in '{inst}'",
+                inst.mods.a16, inst.mods.d16, inst.mods.tfe, inst.mods.dim
+            ));
         }
         let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
         let tex = match self.sprov.get(&rsrc) {
             Some(Prov::Texture(table, t)) => (*table, *t),
-            _ => return refuse(format!("'{inst}'")),
+            other => return refuse(format!("image read through {other:?} in '{inst}'")),
         };
         if *self.texture_dims.entry(tex).or_insert(inst.mods.dim) != inst.mods.dim {
             return refuse(format!("texture read with two dimensions: '{inst}'"));
@@ -3522,10 +3568,14 @@ impl Translator {
         Ok(res_suffix(tex.0, tex.1))
     }
 
+    fn image_texture(&mut self, inst: &Inst, dims: &[u8]) -> Result<String, Unsupported> {
+        self.image_texture_opts(inst, dims, false)
+    }
+
     /// image_load and image_load_mip: texels at integer coordinates (`Load`).
     /// 1D: x; 2D / 1D array: x, y; 3D / 2D array: x, y, z/slice.
     fn image_load(&mut self, inst: &Inst) -> Result<(), Unsupported> {
-        let tex = self.image_texture(inst, &[0, 1, 2, 4, 5])?;
+        let tex = self.image_texture_opts(inst, &[0, 1, 2, 4, 5], true)?;
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
@@ -3543,20 +3593,17 @@ impl Translator {
         };
         let mut a = Vec::new();
         for k in 0..n_coords {
-            a.push(self.areg(inst, k)?);
+            a.push(self.int_addr_elem(inst, k)?);
         }
         let mip = if inst.name == "image_load_mip" {
-            format!("asint(v{})", self.areg(inst, n_coords)?)
+            self.int_addr_elem(inst, n_coords)?
         } else {
             "0".to_string()
         };
         let coords = match inst.mods.dim {
-            0 => format!("int2(asint(v{}), {mip})", a[0]),
-            1 | 4 => format!("int3(asint(v{}), asint(v{}), {mip})", a[0], a[1]),
-            _ => format!(
-                "int4(asint(v{}), asint(v{}), asint(v{}), {mip})",
-                a[0], a[1], a[2]
-            ),
+            0 => format!("int2({}, {mip})", a[0]),
+            1 | 4 => format!("int3({}, {}, {mip})", a[0], a[1]),
+            _ => format!("int4({}, {}, {}, {mip})", a[0], a[1], a[2]),
         };
         self.emit(format!("{{ float4 r = tex{tex}.Load({coords});"));
         for (i, comp) in comps.iter().enumerate() {

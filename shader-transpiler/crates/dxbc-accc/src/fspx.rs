@@ -12,8 +12,11 @@
 //! `tests/conformance/test_shader_gate`. The 16-byte form `{id, offset, size, 0}`
 //! is used only when every entry's fourth word is 0 and the first section's
 //! offset equals `16 + count * 16`, so the first section begins where the
-//! header and the table end. Any other table keeps the 12-byte parse. An
-//! offset inside the header plus the table of the stride in use is a layout
+//! header and the table end. Any other table keeps the 12-byte parse. For
+//! 16-byte tables, section 1 is treated as opaque (its bounds are validated and
+//! recorded in `sections`, while `stage_config` stays `None` and the stage
+//! remains unknown) rather than requiring the 12-byte synthetic stage layout.
+//! An offset inside the header plus the table of the stride in use is a layout
 //! mismatch, including a 16-byte table whose first section starts inside
 //! `16 + count * 16`.
 //!
@@ -339,7 +342,7 @@ pub(crate) fn scan_fspx(payload: &[u8]) -> Result<Option<FspxStageScan>, FspxErr
     };
     let mut stage = None;
     walk_sections(payload, &header, |section, body| {
-        if section.id == 1 {
+        if section.id == 1 && header.stride == DESCRIPTOR_LEN {
             stage = Some(stage_from_body(body)?);
         }
         Ok(())
@@ -364,7 +367,7 @@ pub(crate) fn parse_fspx(payload: &[u8]) -> Result<Option<FspxInfo>, FspxError> 
     walk_sections(payload, &header, |section, body| {
         match section.id {
             0 => section0 = Some(section),
-            1 => {
+            1 if header.stride == DESCRIPTOR_LEN => {
                 let (stage, shader_model_major, shader_model_minor) = stage_from_body(body)?;
                 stage_config = Some(FspxStageConfig {
                     offset: section.offset,

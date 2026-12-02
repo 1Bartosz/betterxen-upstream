@@ -1158,18 +1158,20 @@ mod tests {
         assert!(summarize_dxbc(&blob).is_ok());
     }
 
-    /// Four 16-byte entries. Section 0 begins at byte 80, which is
-    /// `16 + 4 * 16`. Section 1 is the stage configuration and section 6 is
-    /// the code range. The fourth entry is only another descriptor of the
-    /// same shape.
+    /// Four 16-byte entries `{0, 1, 6, 7}`. Section 0 begins at byte 80, which
+    /// is `16 + 4 * 16`. Section 1 is an opaque 20-byte section whose first
+    /// word is not a synthetic stage enum, section 6 is the code range, and
+    /// section 7 follows the code.
     fn synthetic_wide_fspx() -> Vec<u8> {
         let mut payload =
-            fspx_wide_entries(&[(0, 80, 8), (1, 88, 12), (4, 100, 4), (6, 104, 16)], 120);
+            fspx_wide_entries(&[(0, 80, 8), (1, 88, 20), (6, 108, 16), (7, 124, 4)], 128);
         payload[80..88].copy_from_slice(&[0x10, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00]);
-        payload[88..92].copy_from_slice(&6u32.to_le_bytes());
-        payload[92..96].copy_from_slice(&6u32.to_le_bytes());
-        payload[100..104].copy_from_slice(&[0x44, 0x44, 0x44, 0x44]);
-        payload[104..120].copy_from_slice(b"SYNTH_RDNA2_CODE");
+        payload[88..108].copy_from_slice(&[
+            0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        payload[108..124].copy_from_slice(b"SYNTH_RDNA2_CODE");
+        payload[124..128].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
         payload
     }
 
@@ -1181,14 +1183,15 @@ mod tests {
             &[0x10, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00]
         );
         let blob = build_synthetic_dxbc(&[(b"ACCC", &payload)]);
-        let info = inspect_dxbc(&blob).expect("16-byte section table");
+        let info =
+            inspect_dxbc(&blob).expect("16-byte section table with opaque 20-byte section 1");
         assert_eq!(info.kind, ShaderKind::AcccOnly);
         assert!(info.accc_is_fspx);
         assert_eq!(info.dxil_size, 0);
         assert!(!info.chunks.iter().any(|chunk| &chunk.fourcc == b"DXIL"));
-        assert_eq!(info.stage, ShaderStage::Compute);
-        assert_eq!((info.shader_model_major, info.shader_model_minor), (6, 0));
-        assert_eq!(info.accc_size, 120);
+        assert_eq!(info.stage, ShaderStage::Unknown);
+        assert_eq!((info.shader_model_major, info.shader_model_minor), (0, 0));
+        assert_eq!(info.accc_size, 128);
 
         let fspx = info.fspx.expect("fspx table");
         assert_eq!(fspx.version, 1);
@@ -1203,17 +1206,17 @@ mod tests {
                 FspxSection {
                     id: 1,
                     offset: 88,
-                    size: 12
-                },
-                FspxSection {
-                    id: 4,
-                    offset: 100,
-                    size: 4
+                    size: 20
                 },
                 FspxSection {
                     id: 6,
-                    offset: 104,
+                    offset: 108,
                     size: 16
+                },
+                FspxSection {
+                    id: 7,
+                    offset: 124,
+                    size: 4
                 },
             ]
         );
@@ -1221,17 +1224,17 @@ mod tests {
             fspx.section0.map(|section| (section.offset, section.size)),
             Some((80, 8))
         );
-        let stage = fspx.stage_config.expect("section 1");
-        assert_eq!(stage.stage, ShaderStage::Compute);
-        assert_eq!((stage.offset, stage.size), (88, 12));
-        assert_eq!((stage.shader_model_major, stage.shader_model_minor), (6, 0));
+        assert!(fspx.stage_config.is_none());
         let code = fspx.rdna_code.expect("section 6");
-        assert_eq!((code.offset, code.size), (104, 16));
+        assert_eq!((code.offset, code.size), (108, 16));
         assert_eq!(
             fspx.rdna_code_bytes(&payload),
             Some(b"SYNTH_RDNA2_CODE".as_slice())
         );
-        assert!(fspx.section7.is_none());
+        assert_eq!(
+            fspx.section7.map(|section| (section.offset, section.size)),
+            Some((124, 4))
+        );
 
         let mut c_info = BxShaderInspection {
             kind: 99,
@@ -1240,11 +1243,11 @@ mod tests {
         let status = unsafe { bx_shader_inspect(blob.as_ptr(), blob.len(), &mut c_info) };
         assert_eq!(status, BX_SHADER_OK);
         assert_eq!(c_info.kind, 3);
-        assert_eq!(c_info.stage, 6);
-        assert_eq!(c_info.shader_model_major, 6);
+        assert_eq!(c_info.stage, 0);
+        assert_eq!(c_info.shader_model_major, 0);
         assert_eq!(c_info.shader_model_minor, 0);
         assert_eq!(c_info.dxil_chunk_size, 0);
-        assert_eq!(c_info.accc_chunk_size, 120);
+        assert_eq!(c_info.accc_chunk_size, 128);
     }
 
     /// `bx-cli shader` prints this on `Ok` from `inspect_dxbc` and prints
@@ -1272,7 +1275,7 @@ mod tests {
             "{report}"
         );
         assert!(
-            report.contains("ACCC chunk       : 120 bytes (FSPX=true)"),
+            report.contains("ACCC chunk       : 128 bytes (FSPX=true)"),
             "{report}"
         );
         assert!(!report.contains("error:"), "{report}");

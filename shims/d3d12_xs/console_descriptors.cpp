@@ -67,13 +67,18 @@ bool sampled(std::atomic<uint64_t>& counter, uint64_t* total) {
     return (*total & (*total - 1)) == 0;
 }
 
+enum class ViewKind : uint8_t { Cbv = 0, Srv = 1, Uav = 2 };
+
 struct View {
-    bool texture = false;
+    ViewKind kind = ViewKind::Cbv;
     D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};   // host description
     uint64_t title_va = 0;                   // the title's address of the constant data
-    ID3D12Resource* resource = nullptr;      // SRV: host resource, referenced
+    ID3D12Resource* resource = nullptr;      // SRV/UAV: host resource, referenced
+    ID3D12Resource* counter = nullptr;       // UAV: optional counter resource, referenced
     bool has_srv_desc = false;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    bool has_uav_desc = false;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
 };
 
 std::mutex g_view_lock;
@@ -82,7 +87,7 @@ std::vector<std::string> g_view_keys(1);
 std::unordered_map<std::string, uint32_t> g_view_ids;
 std::unordered_map<const ID3D12Resource*, std::vector<uint32_t>> g_views_of;   // resource -> ids of its views
 
-/* `owner`: the resource the view depends on, when the shim may release it early; an SRV's own
+/* `owner`: the resource the view depends on, when the shim may release it early; an SRV/UAV's own
    resource otherwise. */
 uint32_t intern(const std::string& key, const View& view, ID3D12Resource* owner = nullptr) {
     std::lock_guard<std::mutex> guard(g_view_lock);
@@ -92,7 +97,9 @@ uint32_t intern(const std::string& key, const View& view, ID3D12Resource* owner 
     g_views.push_back(view);
     g_view_keys.push_back(key);
     if (view.resource) view.resource->AddRef();
+    if (view.counter) view.counter->AddRef();
     if (const ID3D12Resource* index = owner ? owner : view.resource) g_views_of[index].push_back(id);
+    if (view.counter && view.counter != view.resource) g_views_of[view.counter].push_back(id);
     g_view_ids.emplace(key, id);
     return id;
 }
@@ -150,13 +157,14 @@ struct Draw {
 };
 
 std::mutex g_list_lock;
-std::unordered_map<const void*, std::vector<Draw>> g_draws;                 // per list, since its reset
-std::unordered_map<const void*, std::array<uint64_t, kTables>> g_tables;    // title table handles bound
+std::unordered_map<const void*, std::vector<Draw>> g_draws;                       // per list, since its reset
+std::unordered_map<const void*, std::array<uint64_t, kTables>> g_tables;          // graphics title table handles bound
+std::unordered_map<const void*, std::array<uint64_t, kTables>> g_compute_tables;  // compute title table handles bound
 
 std::atomic<uint64_t> g_resolved{0};
 std::atomic<uint64_t> g_unmarked{0};
 
-/* Writes the host view for one table entry a translated draw reads. */
+/* Writes the host view for one table entry a translated draw or dispatch uses. */
 void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uint64_t entry, BxTextureUploads* uploads) {
     uint32_t words[8] = {};
     std::memcpy(words, reinterpret_cast<const void*>(entry), sizeof(words));
@@ -168,36 +176,45 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
         if (ok) view = g_views[words[1]];
         // Held for this resolve: bx_console_forget_resource may drop the registry's reference.
         if (ok && view.resource) view.resource->AddRef();
+        if (ok && view.counter) view.counter->AddRef();
     }
     const D3D12_CPU_DESCRIPTOR_HANDLE host = bx_xbox_host_cpu_handle({static_cast<SIZE_T>(entry)});
     uint64_t total = 0;
     // A view whose resource the shim has released (an implicit shadow the title replaced) resolves
     // to a null view: never to memory that is gone.
-    const bool released = ok && view.texture && !view.resource;
-    if (ok && !use.texture && !view.texture) {
+    const bool released = ok && view.kind != ViewKind::Cbv && !view.resource;
+    const bool wants_uav = use.kind == BxConsoleUseKind::UavBuf || use.kind == BxConsoleUseKind::UavTex;
+    if (ok && use.kind == BxConsoleUseKind::Cb && view.kind == ViewKind::Cbv) {
         D3D12_CONSTANT_BUFFER_VIEW_DESC copy{};
-        // Fresh bytes from title memory when it can be read; otherwise the view as created, or a
-        // null view when the buffer behind it has been released.
         if (constant_copy(device, view.title_va, view.cbv.SizeInBytes, &copy)) {
             device->CreateConstantBufferView(&copy, host);
         } else {
             device->CreateConstantBufferView(view.cbv.BufferLocation ? &view.cbv : nullptr, host);
         }
         ++g_resolved;
-    } else if (ok && use.texture && view.texture && !(released && !view.has_srv_desc)) {
+    } else if (ok && use.kind == BxConsoleUseKind::Tex && view.kind == ViewKind::Srv && !(released && !view.has_srv_desc)) {
         // A texture placed in title memory is read through a copy of its contents (#745).
         ID3D12Resource* contents = released ? nullptr : bx_xbox_texture_contents(view.resource, uploads);
         device->CreateShaderResourceView(contents, view.has_srv_desc ? &view.srv : nullptr, host);
         ++g_resolved;
+    } else if (ok && wants_uav && view.kind == ViewKind::Uav && !(released && !view.has_uav_desc)) {
+        device->CreateUnorderedAccessView(released ? nullptr : view.resource, released ? nullptr : view.counter,
+                                          view.has_uav_desc ? &view.uav : nullptr, host);
+        ++g_resolved;
     } else if (sampled(g_unmarked, &total)) {
+        const char* kind_name = use.kind == BxConsoleUseKind::Cb ? "constant buffer"
+                                : use.kind == BxConsoleUseKind::Tex ? "texture"
+                                : use.kind == BxConsoleUseKind::UavBuf ? "UAV buffer"
+                                                                       : "UAV texture";
         log(BX_LOG_WARN, "console_descriptor",
-            "pipeline %s reads %s entry %u of root parameter %u, which holds %s (%08x %08x %08x %08x); left as the host heap has it; "
+            "pipeline %s uses %s entry %u of root parameter %u, which holds %s (%08x %08x %08x %08x); left as the host heap has it; "
             "total=%llu, resolved=%llu",
-            key, use.texture ? "texture" : "constant buffer", use.entry, use.param,
-            ok ? "a view of the other kind" : "no view this layer created", words[0], words[1], words[2], words[3],
+            key, kind_name, use.entry, use.param,
+            ok ? "a view of another kind" : "no view this layer created", words[0], words[1], words[2], words[3],
             static_cast<unsigned long long>(total), static_cast<unsigned long long>(g_resolved.load()));
     }
     if (ok && view.resource) view.resource->Release();
+    if (ok && view.counter) view.counter->Release();
 }
 
 } // namespace
@@ -231,7 +248,11 @@ void bx_console_forget_resource(ID3D12Resource* resource) {
                 references.push_back(resource);
                 v.resource = nullptr;
             }
-            if (!v.texture) v.cbv.BufferLocation = 0;   // the fallback lay in the released buffer
+            if (v.counter == resource) {
+                references.push_back(resource);
+                v.counter = nullptr;
+            }
+            if (v.kind == ViewKind::Cbv) v.cbv.BufferLocation = 0;   // the fallback lay in the released buffer
             // A new view made later with the same description gets a new id.
             auto key = g_view_ids.find(g_view_keys[id]);
             if (key != g_view_ids.end() && key->second == id) g_view_ids.erase(key);
@@ -244,11 +265,26 @@ void bx_console_forget_resource(ID3D12Resource* resource) {
 void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc) {
     if (!bx_console_shaders_enabled() || !title_handle || !host) return;
     View view;
-    view.texture = true;
+    view.kind = ViewKind::Srv;
     view.resource = host;
     view.has_srv_desc = host_desc != nullptr;
     if (host_desc) view.srv = *host_desc;
     std::string key = "s" + std::to_string(reinterpret_cast<uintptr_t>(host)) + ":";
+    if (host_desc) key.append(reinterpret_cast<const char*>(host_desc), sizeof(*host_desc));
+    write_marker(title_handle, intern(key, view));
+}
+
+void bx_console_mark_uav(uint64_t title_handle, ID3D12Resource* host, ID3D12Resource* counter,
+                         const D3D12_UNORDERED_ACCESS_VIEW_DESC* host_desc) {
+    if (!bx_console_shaders_enabled() || !title_handle || !host) return;
+    View view;
+    view.kind = ViewKind::Uav;
+    view.resource = host;
+    view.counter = counter;
+    view.has_uav_desc = host_desc != nullptr;
+    if (host_desc) view.uav = *host_desc;
+    std::string key = "u" + std::to_string(reinterpret_cast<uintptr_t>(host)) + ":" +
+                      std::to_string(reinterpret_cast<uintptr_t>(counter)) + ":";
     if (host_desc) key.append(reinterpret_cast<const char*>(host_desc), sizeof(*host_desc));
     write_marker(title_handle, intern(key, view));
 }
@@ -265,23 +301,39 @@ void bx_console_note_table(ID3D12GraphicsCommandList* list, UINT param, uint64_t
     g_tables[list][param] = title_handle;
 }
 
-void bx_console_record_draw(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline) {
+void bx_console_note_compute_table(ID3D12GraphicsCommandList* list, UINT param, uint64_t title_handle) {
+    if (!bx_console_shaders_enabled() || param >= kTables) return;
+    std::lock_guard<std::mutex> guard(g_list_lock);
+    g_compute_tables[list][param] = title_handle;
+}
+
+static void record_work(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline,
+                        const std::unordered_map<const void*, std::array<uint64_t, kTables>>& table_map) {
     std::lock_guard<std::mutex> guard(g_list_lock);
     Draw draw{pipeline, {}};
-    auto bound = g_tables.find(list);
-    if (bound != g_tables.end()) std::memcpy(draw.tables, bound->second.data(), sizeof(draw.tables));
+    auto bound = table_map.find(list);
+    if (bound != table_map.end()) std::memcpy(draw.tables, bound->second.data(), sizeof(draw.tables));
     std::vector<Draw>& draws = g_draws[list];
-    // Consecutive draws with the same pipeline and tables resolve the same entries.
+    // Consecutive draws/dispatches with the same pipeline and tables resolve the same entries.
     if (!draws.empty() && draws.back().pipeline == pipeline && std::memcmp(draws.back().tables, draw.tables, sizeof(draw.tables)) == 0) {
         return;
     }
     draws.push_back(std::move(draw));
 }
 
+void bx_console_record_draw(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline) {
+    record_work(list, pipeline, g_tables);
+}
+
+void bx_console_record_dispatch(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline) {
+    record_work(list, pipeline, g_compute_tables);
+}
+
 void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list) {
     std::lock_guard<std::mutex> guard(g_list_lock);
     g_draws.erase(list);
     g_tables.erase(list);
+    g_compute_tables.erase(list);
 }
 
 namespace {
@@ -375,7 +427,7 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
             if (uses[u].param >= kTables || !draw.tables[uses[u].param]) continue;
             const uint64_t entry = draw.tables[uses[u].param] + static_cast<uint64_t>(kDescriptorSize) * uses[u].entry;
             if (!bx_xbox_title_descriptors(entry, 1)) continue;
-            if (!done.insert(entry * 2 + (uses[u].texture ? 1 : 0)).second) continue;
+            if (!done.insert(entry * 4 + static_cast<uint64_t>(uses[u].kind)).second) continue;
             resolve(device, key, uses[u], entry, uploads.list ? &uploads : nullptr);
         }
     }

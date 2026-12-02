@@ -1316,10 +1316,6 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_34(void* self, ID3D12RootSig
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetGraphicsRootSignature");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetGraphicsRootSignature(bx_xbox_unwrap_as<ID3D12RootSignature>(a0));
 }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_35(void* self, UINT a0, D3D12_GPU_DESCRIPTOR_HANDLE a1) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootDescriptorTable");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetComputeRootDescriptorTable(a0, bx_xbox_host_gpu_handle(a1));
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_37(void* self, UINT a0, UINT a1, UINT a2) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRoot32BitConstant");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetComputeRoot32BitConstant(a0, a1, a2);
@@ -1335,14 +1331,6 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_39(void* self, UINT a0, UINT
 static void STDMETHODCALLTYPE x_GraphicsCommandList_40(void* self, UINT a0, UINT a1, const void * a2, UINT a3) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetGraphicsRoot32BitConstants");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetGraphicsRoot32BitConstants(a0, a1, a2, a3);
-}
-static void STDMETHODCALLTYPE x_GraphicsCommandList_41(void* self, UINT a0, D3D12_GPU_VIRTUAL_ADDRESS a1) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootConstantBufferView");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetComputeRootConstantBufferView(a0, bx_xbox_host_gpu_va(a1));
-}
-static void STDMETHODCALLTYPE x_GraphicsCommandList_43(void* self, UINT a0, D3D12_GPU_VIRTUAL_ADDRESS a1) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootShaderResourceView");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetComputeRootShaderResourceView(a0, bx_xbox_host_gpu_va(a1));
 }
 static void STDMETHODCALLTYPE x_GraphicsCommandList_45(void* self, UINT a0, D3D12_GPU_VIRTUAL_ADDRESS a1) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootUnorderedAccessView");
@@ -1597,15 +1585,15 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&x_GraphicsCommandList_32),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_33),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_34),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_35),
+    reinterpret_cast<const void*>(&bx_xbox_list_set_compute_root_descriptor_table),
     reinterpret_cast<const void*>(&bx_xbox_list_set_graphics_root_descriptor_table),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_37),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_38),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_39),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_40),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_41),
+    reinterpret_cast<const void*>(&bx_xbox_list_set_compute_root_constant_buffer_view),
     reinterpret_cast<const void*>(&bx_xbox_list_set_graphics_root_constant_buffer_view),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_43),
+    reinterpret_cast<const void*>(&bx_xbox_list_set_compute_root_shader_resource_view),
     reinterpret_cast<const void*>(&bx_xbox_list_set_graphics_root_shader_resource_view),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_45),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_46),

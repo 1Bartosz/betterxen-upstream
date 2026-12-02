@@ -10,6 +10,11 @@ Guest execution uses original, purpose-built test programs. Commercial Xbox game
 remains unsupported.
 
 ### Added
+- **`d3d12_xs` counts the bytes it copies from title memory into host resources** (`title_copy_bytes`).
+  - One running total per path: buffer shadows made (`shadow_create`), bound VB/IB/root ranges refreshed at submit (`bound_refresh`), persistently mapped buffers synced at submit (`mapped_sync`), Map reads and Unmap writes, texture contents, constant copies and rect-list vertices.
+  - Logged at submissions 1, 2, 4, ... 1024 and every 1024th after that. Nothing else changes.
+  - It measures what a copy-free path over unified memory would save. D3DMetal cannot wrap title memory (#473), so every byte the GPU reads from it goes through one of these paths.
+  - Test: `test_d3d12_title_copy_counters`.
 - **Ghidra first: unimplemented calls name their callers, and `bx-cli ghidra` finds the function.**
   - `runtime_veh` logs a `stub_caller` event once for each unimplemented call (signature, stub, direct caller): the stub, its caller and one more frame, as `module+offset`. The stub's own event is unchanged, so report signatures don't change.
   - `bx-cli report` lists those caller chains under each unimplemented call.

@@ -106,8 +106,12 @@ static_assert(offsetof(BxD3d12VirtualMemoryConfig, cpu_pointer) == 40, "cpu_poin
  * The host does not size GPU page tables or keep a cross-process frame buffer, so the
  * decoder records both, writes the outputs and still logs BX_STUB_LOG. The maximum address
  * is documented only for the default size; for other sizes it is scaled linearly from that
- * value, an inference the log marks as max_estimated=1. A page count of 0 is refused: the
- * value of the header's DEFAULT constant is not documented.
+ * value, an inference the log marks as max_estimated=1.
+ *
+ * Authorized GDK header (d3d12_xs.h): D3D12XBOX_PAGE_TABLE_MEMORY_4MB_PAGE_COUNT_DEFAULT is 0 and
+ * selects the default of 5 pages; D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION_FLAG_ENABLE_LEGACY_LOWER_BOUND
+ * (0x1) makes the lower bound 1 GB instead of 2 GB; and the outputs are written even when the
+ * call returns E_FAIL (#772).
  */
 struct BxXboxVirtualMemoryConfig {
     uint32_t flags;
@@ -132,7 +136,10 @@ constexpr uint32_t BX_D3D12_XBOX_PAGE_TABLE_DEFAULT_4MB_PAGES = 5u;
 constexpr uint32_t BX_D3D12_XBOX_PAGE_TABLE_MAX_4MB_PAGES = 33u;
 constexpr uint32_t BX_D3D12_XBOX_FRAME_BUFFER_PRESERVE_LEGACY = 0xFFFFFFFFu;
 constexpr uint32_t BX_D3D12_XBOX_FRAME_BUFFER_PRESERVE_MAX_BYTES = 64u * 1024u * 1024u;
+constexpr uint32_t BX_D3D12_XBOX_PAGE_TABLE_COUNT_DEFAULT = 0u;
+constexpr uint32_t BX_D3D12_XBOX_VMEM_FLAG_LEGACY_LOWER_BOUND = 0x1u;
 constexpr uint64_t BX_D3D12_XBOX_MIN_GRAPHICS_ADDRESS = 2ull * 1024ull * 1024ull * 1024ull;
+constexpr uint64_t BX_D3D12_XBOX_LEGACY_MIN_GRAPHICS_ADDRESS = 1ull * 1024ull * 1024ull * 1024ull;
 /* 159.375 GiB at the default 5 pages (20 MB), so 31.875 GiB per 4 MB page. */
 constexpr uint64_t BX_D3D12_XBOX_GRAPHICS_BYTES_PER_4MB_PAGE = 0x7F8000000ull;
 

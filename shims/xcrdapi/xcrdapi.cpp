@@ -485,19 +485,15 @@ CopyResult copy_staged(HANDLE file, const Request& request) {
 }
 
 /* A title may read only the first part of a compressed block: the stream then holds more than
-   DestinationSize bytes. The whole stream is decoded and checked (Adler-32), and its first
-   `output_size` bytes are delivered. A stream shorter than the destination stays an error. */
+   DestinationSize bytes. The whole stream is decoded and checked (Adler-32), and only its first
+   `output_size` bytes are written; the rest passes through a 32 KiB window, so a partial read
+   needs no buffer for the whole stream (#769: it used to allocate output_size * 64 bytes, up to
+   2 GiB for a 32 MiB destination). A stream shorter than the destination stays an error. */
 BxInflateResult inflate_first_part(const uint8_t* compressed, const Request& request) {
-    const size_t capacity = static_cast<size_t>(request.output_size) * 64 + 0x40000;
-    auto* whole = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, capacity));
-    if (!whole) return BxInflateResult::output_mismatch;
     size_t produced = 0;
-    BxInflateResult r = bx_zlib_inflate_any(compressed, request.size, whole, capacity, &produced);
-    if (r == BxInflateResult::ok && produced > request.output_size) {
-        std::memcpy(request.destination, whole, request.output_size);
-    } else if (r == BxInflateResult::ok) {
-        r = BxInflateResult::output_mismatch;
-    }
+    BxInflateResult r = bx_zlib_inflate_prefix(compressed, request.size, static_cast<uint8_t*>(request.destination),
+                                               request.output_size, &produced);
+    if (r == BxInflateResult::ok && produced <= request.output_size) r = BxInflateResult::output_mismatch;
     static std::atomic<UINT> logged{0};
     if (logged.fetch_add(1) < 16) {
         char detail[160];
@@ -506,7 +502,6 @@ BxInflateResult inflate_first_part(const uint8_t* compressed, const Request& req
                       r == BxInflateResult::ok ? "first part delivered" : bx_inflate_result_name(r));
         bx_log_emit(r == BxInflateResult::ok ? BX_LOG_INFO : BX_LOG_WARN, "xcrdapi", "dstorage_zlib_partial", detail);
     }
-    HeapFree(GetProcessHeap(), 0, whole);
     return r;
 }
 
@@ -1535,47 +1530,81 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Xbox Series DirectStorage COM interfaces (IDStorage*X), inferred from call-site
-// observation of a project-authorized target build (provenance pending maintainer
-// review; not a public contract), layered over the same WorkQueue / StorageFile /
-// StatusArray engine. Unimplemented vtable slots log through BX_VTABLE_STUB_LOG
-// so any newly reached slot surfaces immediately in bx-cli trace.
+// Xbox Series DirectStorage COM interfaces (IDStorage*X), as the authorized GDK header
+// dstorage_xs.h declares them (#769), layered over the same WorkQueue / StorageFile /
+// StatusArray engine. Methods the engine cannot honour log through BX_VTABLE_STUB_LOG so
+// they surface in bx-cli trace.
 // ---------------------------------------------------------------------------
 
-constexpr IID kXboxFactoryIid{0x62959d11, 0xd45f, 0x4884, {0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae}};
+// IIDs from dstorage_xs.h. One object answers its interface and the interfaces it extends: a
+// factory implements IDStorageFactoryX2 (so X and X1 too), a queue IDStorageQueueX2.
+constexpr IID kXboxFactoryIid{0xfb3b54ac, 0xbf82, 0x463a, {0xb7, 0x77, 0x73, 0x19, 0x58, 0x37, 0x86, 0x4d}};
+constexpr IID kXboxFactory1Iid{0xc74c2a5b, 0x1e43, 0x46a5, {0xa2, 0x24, 0x91, 0x16, 0x35, 0x8e, 0x11, 0x18}};
+constexpr IID kXboxFactory2Iid{0x62959d11, 0xd45f, 0x4884, {0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae}};
 constexpr IID kXboxFileIid{0x43704f9f, 0x27c6, 0x4a9f, {0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4}};
 constexpr IID kXboxStatusArrayIid{0xcd66d752, 0x2786, 0x44f7, {0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b}};
-constexpr IID kXboxQueueIid{0x3c02cb0c, 0xc050, 0x4195, {0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5}};
+constexpr IID kXboxQueueIid{0xa3f6649a, 0x8c2c, 0x4b3a, {0x8b, 0x6e, 0x10, 0x18, 0x6a, 0x04, 0xb9, 0xbc}};
+constexpr IID kXboxQueue1Iid{0x3c02cb0c, 0xc050, 0x4195, {0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5}};
+constexpr IID kXboxQueue2Iid{0x3af5c948, 0x6297, 0x426c, {0xbf, 0xfc, 0x8f, 0x18, 0x95, 0x9f, 0xb8, 0x7b}};
 
+bool is_xbox_factory_iid(REFIID riid) {
+    return IsEqualIID(riid, kXboxFactoryIid) || IsEqualIID(riid, kXboxFactory1Iid) || IsEqualIID(riid, kXboxFactory2Iid);
+}
+
+// DSTORAGE_QUEUE_DESC1; DSTORAGE_QUEUE_DESC is its first 24 bytes (no Options).
 struct XboxQueueDesc {
     UINT64 source_type;
     UINT16 capacity;
     INT8 priority;
     UINT8 reserved_pad[5];
     PCSTR name;
-    UINT64 flags;
+    UINT64 flags;   // DSTORAGE_QUEUE_OPTIONS
 };
-static_assert(sizeof(XboxQueueDesc) == 32, "XboxQueueDesc must be 32 bytes");
+static_assert(sizeof(XboxQueueDesc) == 32, "DSTORAGE_QUEUE_DESC1 is 32 bytes");
 static_assert(offsetof(XboxQueueDesc, source_type) == 0x00, "source_type offset");
 static_assert(offsetof(XboxQueueDesc, capacity) == 0x08, "capacity offset");
 static_assert(offsetof(XboxQueueDesc, priority) == 0x0a, "priority offset");
 static_assert(offsetof(XboxQueueDesc, name) == 0x10, "name offset");
 static_assert(offsetof(XboxQueueDesc, flags) == 0x18, "flags offset");
+constexpr size_t kXboxQueueDescSize = 24;   // DSTORAGE_QUEUE_DESC
 
+// DSTORAGE_QUEUE_INFO (Desc is a DSTORAGE_QUEUE_DESC) and DSTORAGE_QUEUE_INFO1 (a DESC1).
+struct XboxQueueInfo {
+    UINT64 source_type;
+    UINT16 capacity;
+    INT8 priority;
+    UINT8 reserved_pad[5];
+    PCSTR name;
+    UINT16 empty_slot_count;
+    UINT16 request_count_until_auto_submit;
+};
+static_assert(offsetof(XboxQueueInfo, empty_slot_count) == 24 && sizeof(XboxQueueInfo) == 32,
+              "DSTORAGE_QUEUE_INFO layout");
+struct XboxQueueInfo1 {
+    XboxQueueDesc desc;
+    UINT16 empty_slot_count;
+    UINT16 request_count_until_auto_submit;
+};
+static_assert(offsetof(XboxQueueInfo1, empty_slot_count) == 32 && sizeof(XboxQueueInfo1) == 40,
+              "DSTORAGE_QUEUE_INFO1 layout");
+
+// DSTORAGE_REQUEST, 0x48 bytes.
 struct XboxRequest {
-    UINT64 options;          // +0x00: bit 22 (0x400000) = memory source, bit 0 = compressed
+    UINT64 options;          // +0x00: DSTORAGE_REQUEST_OPTIONS
     void* destination;       // +0x08: buffer, or the 64 KB page-number array (DestinationIsPhysicalPages)
     UINT16 destination_page_offset;  // +0x10: offset into the first page (DestinationIsPhysicalPages)
     UINT16 reserved12;
     UINT32 reserved14;
     UINT32 destination_size; // +0x18
     UINT32 reserved1c;       // +0x1c
-    void* source_ptr;        // +0x20: IXboxDStorageFile* (file) or const void* (memory)
+    void* source_ptr;        // +0x20: IDStorageFileX* (file) or const void* (memory)
     UINT64 file_offset;      // +0x28
     UINT32 source_size;      // +0x30
-    UINT32 reserved34;       // +0x34
+    UINT32 intermediate_size;  // +0x34: BCPack bytes when ZlibDecompress and BcpackMode are both set
+    UINT64 cancellation_tag; // +0x38
+    PCSTR name;              // +0x40
 };
-static_assert(sizeof(XboxRequest) == 56, "XboxRequest must be 56 bytes");
+static_assert(sizeof(XboxRequest) == 0x48, "DSTORAGE_REQUEST must be 0x48 bytes");
 static_assert(offsetof(XboxRequest, options) == 0x00, "options offset");
 static_assert(offsetof(XboxRequest, destination) == 0x08, "destination offset");
 static_assert(offsetof(XboxRequest, destination_page_offset) == 0x10, "destination_page_offset offset");
@@ -1583,6 +1612,26 @@ static_assert(offsetof(XboxRequest, destination_size) == 0x18, "destination_size
 static_assert(offsetof(XboxRequest, source_ptr) == 0x20, "source_ptr offset");
 static_assert(offsetof(XboxRequest, file_offset) == 0x28, "file_offset offset");
 static_assert(offsetof(XboxRequest, source_size) == 0x30, "source_size offset");
+static_assert(offsetof(XboxRequest, intermediate_size) == 0x34, "intermediate_size offset");
+static_assert(offsetof(XboxRequest, cancellation_tag) == 0x38, "cancellation_tag offset");
+static_assert(offsetof(XboxRequest, name) == 0x40, "name offset");
+
+// DSTORAGE_ERROR_RECORD: FailureCount, then FirstFailure { HResult, CommandType, a union of
+// the failed command's parameters (Request is the largest: options through Name[64]) }.
+struct XboxErrorRecord {
+    UINT32 failure_count;
+    HRESULT hresult;
+    INT32 command_type;   // DSTORAGE_COMMAND_TYPE
+    UINT32 pad;
+    unsigned char parameters[640];
+};
+static_assert(offsetof(XboxErrorRecord, hresult) == 4 && offsetof(XboxErrorRecord, command_type) == 8,
+              "DSTORAGE_ERROR_RECORD header");
+static_assert(offsetof(XboxErrorRecord, parameters) == 16 && sizeof(XboxErrorRecord) == 656,
+              "DSTORAGE_ERROR_RECORD is 656 bytes");
+
+// DSTORAGE_STATS: four 48-byte DSTORAGE_PRIORITY_STATS, two UINT8 and fifteen UINT32.
+constexpr size_t kXboxStatsSize = 256;
 
 // DSTORAGE_REQUEST_OPTIONS (authorized GDK documentation): ZlibDecompress:1, BcpackMode:4,
 // SwizzleMode:16, DestinationIsPhysicalPages:1, SourceType:1, SourceIsPhysicalPages:1.
@@ -1618,20 +1667,19 @@ void log_request_options(UINT64 options, UINT32 source_size, UINT32 destination_
     bx_log_emit(BX_LOG_INFO, "xcrdapi", "dstorage_request_options", detail);
 }
 
+// IDStorageFileX: slot 3 Close, slot 4 GetHandle.
 struct IXboxDStorageFile : IUnknown {
     virtual void STDMETHODCALLTYPE Close() = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetFileInformation(BY_HANDLE_FILE_INFORMATION* info) = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot5() = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot6() = 0;
+    virtual HANDLE STDMETHODCALLTYPE GetHandle() = 0;
 };
 
+// IDStorageStatusArrayX: slot 3 IsComplete, slot 4 GetHResult.
 struct IXboxDStorageStatusArray : IUnknown {
     virtual bool STDMETHODCALLTYPE IsComplete(UINT32 index) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetHResult(UINT32 index) = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot5() = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot6() = 0;
 };
 
+// IDStorageQueueX (slots 3-11), IDStorageQueueX1 (12), IDStorageQueueX2 (13).
 struct IXboxDStorageQueue : IUnknown {
     virtual void STDMETHODCALLTYPE EnqueueRequest(const XboxRequest* request) = 0;
     virtual void STDMETHODCALLTYPE EnqueueStatus(IXboxDStorageStatusArray* status_array, UINT32 index) = 0;
@@ -1640,25 +1688,22 @@ struct IXboxDStorageQueue : IUnknown {
     virtual void STDMETHODCALLTYPE CancelRequestsWithTag(UINT64 mask, UINT64 value) = 0;
     virtual void STDMETHODCALLTYPE Close() = 0;
     virtual HANDLE STDMETHODCALLTYPE GetErrorEvent() = 0;
-    virtual void STDMETHODCALLTYPE RetrieveErrorRecord(void* record) = 0;
-    virtual void STDMETHODCALLTYPE Query(void* info) = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot12() = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot13() = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot14() = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot15() = 0;
+    virtual void STDMETHODCALLTYPE RetrieveErrorRecord(XboxErrorRecord* record) = 0;
+    virtual void STDMETHODCALLTYPE Query(XboxQueueInfo* info) = 0;
+    virtual void STDMETHODCALLTYPE EnqueueSetEvent(HANDLE handle) = 0;
+    virtual void STDMETHODCALLTYPE Query1(XboxQueueInfo1* info) = 0;
 };
 
+// IDStorageFactoryX (slots 3-8), IDStorageFactoryX1 (9), IDStorageFactoryX2 (10).
 struct IXboxDStorageFactory : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE CreateQueue(const void* desc, REFIID riid, void** ppv) = 0;
     virtual HRESULT STDMETHODCALLTYPE OpenFile(const WCHAR* path, REFIID riid, void** ppv) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateStatusArray(UINT32 capacity, PCSTR name, REFIID riid, void** ppv) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetCpuAffinity(UINT64 affinity) = 0;
     virtual void STDMETHODCALLTYPE SetDebugFlags(UINT32 flags) = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot7() = 0;
     virtual HRESULT STDMETHODCALLTYPE SetStagingBufferSize(UINT32 size) = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot9() = 0;
-    virtual HRESULT STDMETHODCALLTYPE CreateQueueX(const XboxQueueDesc* desc, REFIID riid, void** ppv) = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot11() = 0;
-    virtual HRESULT STDMETHODCALLTYPE StubSlot12() = 0;
+    virtual void STDMETHODCALLTYPE GetStats(void* stats) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateQueue1(const XboxQueueDesc* desc, REFIID riid, void** ppv) = 0;
 };
 
 class XboxFile final : public PublicObject<IXboxDStorageFile> {
@@ -1666,16 +1711,20 @@ public:
     explicit XboxFile(StorageFile* file) : file_(file) {}
 
     void STDMETHODCALLTYPE Close() override { (void)file_->Close(); }
-    HRESULT STDMETHODCALLTYPE GetFileInformation(BY_HANDLE_FILE_INFORMATION* info) override {
-        return file_->GetFileInformation(info);
-    }
-    HRESULT STDMETHODCALLTYPE StubSlot5() override {
-        BX_VTABLE_STUB_LOG("IDStorageFileX", 5u, "Slot5");
-        return E_NOTIMPL;
-    }
-    HRESULT STDMETHODCALLTYPE StubSlot6() override {
-        BX_VTABLE_STUB_LOG("IDStorageFileX", 6u, "Slot6");
-        return E_NOTIMPL;
+
+    // A new handle the caller closes, opened GENERIC_READ with FILE_SHARE_READ (dstorage_xs.h).
+    // ReOpenFile gives one without the engine's FILE_FLAG_OVERLAPPED; a duplicate of the engine's
+    // handle is the fallback. NULL if the file was closed.
+    HANDLE STDMETHODCALLTYPE GetHandle() override {
+        HANDLE engine = nullptr;
+        if (FAILED(file_->GetHandle(&engine)) || !engine) return nullptr;
+        using ReOpenFileFn = HANDLE(WINAPI*)(HANDLE, DWORD, DWORD, DWORD);
+        static const auto reopen = reinterpret_cast<ReOpenFileFn>(
+            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ReOpenFile")));
+        const HANDLE fresh = reopen ? reopen(engine, GENERIC_READ, FILE_SHARE_READ, 0) : INVALID_HANDLE_VALUE;
+        if (fresh == INVALID_HANDLE_VALUE) return engine;
+        CloseHandle(engine);
+        return fresh;
     }
 
     File* inner() const { return file_; }
@@ -1693,14 +1742,6 @@ public:
 
     bool STDMETHODCALLTYPE IsComplete(UINT32 index) override { return array_->GetResult(index) != E_PENDING; }
     HRESULT STDMETHODCALLTYPE GetHResult(UINT32 index) override { return array_->GetResult(index); }
-    HRESULT STDMETHODCALLTYPE StubSlot5() override {
-        BX_VTABLE_STUB_LOG("IDStorageStatusArrayX", 5u, "Slot5");
-        return E_NOTIMPL;
-    }
-    HRESULT STDMETHODCALLTYPE StubSlot6() override {
-        BX_VTABLE_STUB_LOG("IDStorageStatusArrayX", 6u, "Slot6");
-        return E_NOTIMPL;
-    }
 
     StatusArray* inner() const { return array_; }
 
@@ -1713,7 +1754,12 @@ private:
 
 class XboxQueue final : public PublicObject<IXboxDStorageQueue> {
 public:
-    XboxQueue(WorkQueue* queue, UINT64 source_type) : queue_(queue), source_type_(source_type) {}
+    XboxQueue(WorkQueue* queue, const XboxQueueDesc& desc) : queue_(queue), desc_(desc) {
+        if (desc.name) {
+            std::snprintf(name_, sizeof(name_), "%s", desc.name);
+            desc_.name = name_;
+        }
+    }
 
     void STDMETHODCALLTYPE EnqueueRequest(const XboxRequest* request) override {
         if (!request) {
@@ -1721,11 +1767,12 @@ public:
             return;
         }
         const bool is_memory = (request->options & kXboxRequestSourceMemoryBit) != 0;
-        if ((is_memory && source_type_ == 0) || (!is_memory && source_type_ != 0)) {
+        if ((is_memory && desc_.source_type == 0) || (!is_memory && desc_.source_type != 0)) {
             reject(E_DSTORAGE_INVALID_SOURCE_TYPE, Kind::request, "EnqueueRequest");
             return;
         }
-        log_request_options(request->options, request->source_size, request->destination_size, request->reserved34);
+        log_request_options(request->options, request->source_size, request->destination_size,
+                            request->intermediate_size);
         // BCPack (BcpackMode, DSTORAGE_BCPACK_MODE 1-7) is decoded by the GDK's BCPack.dll when
         // BX_BCPACK_DLL names it; combined with zlib, or without the codec, it stays refused.
         const UINT bcpack_mode = static_cast<UINT>((request->options & kXboxRequestBcpackMask) >> 1);
@@ -1821,7 +1868,13 @@ public:
         }
     }
 
-    void STDMETHODCALLTYPE CancelRequestsWithTag(UINT64, UINT64) override {
+    // The header allows cancelled requests to complete anyway, and the engine does not cancel:
+    // every request still runs. Logged with its tag so the trace shows it.
+    void STDMETHODCALLTYPE CancelRequestsWithTag(UINT64 mask, UINT64 value) override {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "mask=0x%llx value=0x%llx: requests still run",
+                      static_cast<unsigned long long>(mask), static_cast<unsigned long long>(value));
+        bx_log_emit(BX_LOG_INFO, "xcrdapi", "dstorage_cancel_requests", detail);
         BX_VTABLE_STUB_LOG("IDStorageQueueX", 7u, "CancelRequestsWithTag");
     }
 
@@ -1829,33 +1882,55 @@ public:
 
     HANDLE STDMETHODCALLTYPE GetErrorEvent() override { return queue_->error_event(); }
 
-    void STDMETHODCALLTYPE RetrieveErrorRecord(void*) override {
-        // The size and layout of the Xbox caller's output are unverified.
-        // Do not write the public PC record into it.
-        BX_VTABLE_STUB_LOG("IDStorageQueueX", 10u, "RetrieveErrorRecord");
+    // FailureCount, FirstFailure.HResult and FirstFailure.CommandType are filled; the failed
+    // command's parameters are left zeroed, as on the public queue.
+    void STDMETHODCALLTYPE RetrieveErrorRecord(XboxErrorRecord* record) override {
+        if (!record) return;
+        std::memset(record, 0, sizeof(*record));
+        ErrorRecord errors{};
+        Kind first = Kind::request;
+        queue_->take_errors(&errors, &first);
+        record->failure_count = errors.failure_count > 0xffffffffull ? 0xffffffffu
+                                                                     : static_cast<UINT32>(errors.failure_count);
+        record->hresult = errors.failure_count ? errors.first_error : S_OK;
+        record->command_type = errors.failure_count ? static_cast<INT32>(command_type(first))
+                                                    : static_cast<INT32>(DSTORAGE_COMMAND_TYPE_NONE);
     }
 
-    void STDMETHODCALLTYPE Query(void*) override { BX_VTABLE_STUB_LOG("IDStorageQueueX", 11u, "Query"); }
-    HRESULT STDMETHODCALLTYPE StubSlot12() override {
-        BX_VTABLE_STUB_LOG("IDStorageQueueX", 12u, "Slot12");
-        return E_NOTIMPL;
+    void STDMETHODCALLTYPE Query(XboxQueueInfo* info) override {
+        if (!info) return;
+        XboxQueueInfo1 full{};
+        Query1(&full);
+        std::memset(info, 0, sizeof(*info));
+        std::memcpy(info, &full.desc, kXboxQueueDescSize);
+        info->empty_slot_count = full.empty_slot_count;
+        info->request_count_until_auto_submit = full.request_count_until_auto_submit;
     }
-    HRESULT STDMETHODCALLTYPE StubSlot13() override {
-        BX_VTABLE_STUB_LOG("IDStorageQueueX", 13u, "Slot13");
-        return E_NOTIMPL;
+
+    void STDMETHODCALLTYPE EnqueueSetEvent(HANDLE handle) override {
+        if (!handle || handle == INVALID_HANDLE_VALUE) {
+            reject(E_INVALIDARG, Kind::event, "EnqueueSetEvent");
+            return;
+        }
+        accept(queue_->EnqueueSetEvent(handle), Kind::event, "EnqueueSetEvent");
     }
-    HRESULT STDMETHODCALLTYPE StubSlot14() override {
-        BX_VTABLE_STUB_LOG("IDStorageQueueX", 14u, "Slot14");
-        return E_NOTIMPL;
-    }
-    HRESULT STDMETHODCALLTYPE StubSlot15() override {
-        BX_VTABLE_STUB_LOG("IDStorageQueueX", 15u, "Slot15");
-        return E_NOTIMPL;
+
+    void STDMETHODCALLTYPE Query1(XboxQueueInfo1* info) override {
+        if (!info) return;
+        UINT empty = 0;
+        UINT until_auto_submit = 0;
+        queue_->counts(&empty, &until_auto_submit);
+        std::memset(info, 0, sizeof(*info));
+        info->desc = desc_;
+        info->empty_slot_count = static_cast<UINT16>(empty);
+        info->request_count_until_auto_submit = static_cast<UINT16>(until_auto_submit);
     }
 
 private:
     ~XboxQueue() override { queue_->Release(); }
-    bool supports(REFIID riid) const override { return IsEqualIID(riid, kXboxQueueIid); }
+    bool supports(REFIID riid) const override {
+        return IsEqualIID(riid, kXboxQueueIid) || IsEqualIID(riid, kXboxQueue1Iid) || IsEqualIID(riid, kXboxQueue2Iid);
+    }
 
     void reject(HRESULT hr, Kind kind, const char* method) {
         char detail[96];
@@ -1876,15 +1951,20 @@ private:
     }
 
     WorkQueue* queue_;
-    UINT64 source_type_;
+    XboxQueueDesc desc_;
+    char name_[64] = {};
 };
 
 class XboxFactory final : public PublicObject<IXboxDStorageFactory> {
 public:
-    HRESULT STDMETHODCALLTYPE CreateQueue(const void*, REFIID, void** ppv) override {
-        if (ppv) *ppv = nullptr;
-        BX_VTABLE_STUB_LOG("IDStorageFactoryX", 3u, "CreateQueue");
-        return E_NOTIMPL;
+    // A DSTORAGE_QUEUE_DESC is a DSTORAGE_QUEUE_DESC1 without Options: auto-submit stays on.
+    HRESULT STDMETHODCALLTYPE CreateQueue(const void* desc, REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (!desc) return E_INVALIDARG;
+        XboxQueueDesc full{};
+        std::memcpy(&full, desc, kXboxQueueDescSize);
+        return CreateQueue1(&full, riid, ppv);
     }
 
     HRESULT STDMETHODCALLTYPE OpenFile(const WCHAR* path, REFIID riid, void** ppv) override {
@@ -1926,13 +2006,16 @@ public:
         return publish(wrapper, riid, ppv);
     }
 
-    void STDMETHODCALLTYPE SetDebugFlags(UINT32 flags) override {
-        if (flags) BX_VTABLE_STUB_LOG("IDStorageFactoryX", 6u, "SetDebugFlags");
+    // The engine's work runs on the Win32 thread pool, which has no affinity to set.
+    HRESULT STDMETHODCALLTYPE SetCpuAffinity(UINT64 affinity) override {
+        char detail[64];
+        std::snprintf(detail, sizeof(detail), "affinity=0x%llx has no effect", static_cast<unsigned long long>(affinity));
+        bx_log_emit(BX_LOG_INFO, "xcrdapi", "dstorage_cpu_affinity", detail);
+        return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE StubSlot7() override {
-        BX_VTABLE_STUB_LOG("IDStorageFactoryX", 7u, "Slot7");
-        return E_NOTIMPL;
+    void STDMETHODCALLTYPE SetDebugFlags(UINT32 flags) override {
+        if (flags) BX_VTABLE_STUB_LOG("IDStorageFactoryX", 7u, "SetDebugFlags");
     }
 
     HRESULT STDMETHODCALLTYPE SetStagingBufferSize(UINT32 size) override {
@@ -1943,12 +2026,15 @@ public:
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE StubSlot9() override {
-        BX_VTABLE_STUB_LOG("IDStorageFactoryX", 9u, "Slot9");
-        return E_NOTIMPL;
+    // The engine keeps no DSTORAGE_STATS counters: the structure is written as zeros, and the
+    // call logged so the trace shows that the values are not real.
+    void STDMETHODCALLTYPE GetStats(void* stats) override {
+        if (!stats) return;
+        std::memset(stats, 0, kXboxStatsSize);
+        BX_VTABLE_STUB_LOG("IDStorageFactoryX1", 9u, "GetStats");
     }
 
-    HRESULT STDMETHODCALLTYPE CreateQueueX(const XboxQueueDesc* desc, REFIID riid, void** ppv) override {
+    HRESULT STDMETHODCALLTYPE CreateQueue1(const XboxQueueDesc* desc, REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
         if (!desc) return E_INVALIDARG;
@@ -1958,9 +2044,10 @@ public:
         if (desc->source_type > 1) {
             return E_DSTORAGE_INVALID_SOURCE_TYPE;
         }
-        /* desc->priority is ignored on purpose: the Xbox priority range is not part of
-         * the inferred contract, so no value is rejected (the public queue's
-         * E_DSTORAGE_INVALID_QUEUE_PRIORITY range check is not assumed to apply). */
+        // DSTORAGE_PRIORITY: LOW (-1) to REALTIME (2) (dstorage_xs.h). Queues are not prioritised.
+        if (desc->priority < -1 || desc->priority > 2) {
+            return E_DSTORAGE_INVALID_QUEUE_PRIORITY;
+        }
         const UINT slots = desc->capacity - 1u;
         auto* entries = new (std::nothrow) Entry[slots];
         if (!entries) return E_OUTOFMEMORY;
@@ -1985,7 +2072,7 @@ public:
             queue->Release();
             return error;
         }
-        auto* wrapper = new (std::nothrow) XboxQueue(queue, desc->source_type);
+        auto* wrapper = new (std::nothrow) XboxQueue(queue, *desc);
         if (!wrapper) {
             queue->Release();
             return E_OUTOFMEMORY;
@@ -1993,24 +2080,14 @@ public:
         return publish(wrapper, riid, ppv);
     }
 
-    HRESULT STDMETHODCALLTYPE StubSlot11() override {
-        BX_VTABLE_STUB_LOG("IDStorageFactoryX", 11u, "Slot11");
-        return E_NOTIMPL;
-    }
-
-    HRESULT STDMETHODCALLTYPE StubSlot12() override {
-        BX_VTABLE_STUB_LOG("IDStorageFactoryX", 12u, "Slot12");
-        return E_NOTIMPL;
-    }
-
 private:
-    bool supports(REFIID riid) const override { return IsEqualIID(riid, kXboxFactoryIid); }
+    bool supports(REFIID riid) const override { return is_xbox_factory_iid(riid); }
 };
 } // namespace
 
 // Accepts BetterXen's synthetic factory IID and IUnknown (the synthetic factory),
-// the public PC IDStorageFactory / IDStorageFactory1, and the inferred Xbox
-// IDStorageFactoryX IID. Any other IID is logged with its value so `bx-cli trace`
+// the public PC IDStorageFactory / IDStorageFactory1, and the Xbox IDStorageFactoryX, X1 and X2
+// IIDs (dstorage_xs.h). Any other IID is logged with its value so `bx-cli trace`
 // names the interface a guest asked for.
 extern "C" HRESULT WINAPI DStorageGetFactory(REFIID riid, void** ppv) {
     if (!ppv) return E_POINTER;
@@ -2019,7 +2096,7 @@ extern "C" HRESULT WINAPI DStorageGetFactory(REFIID riid, void** ppv) {
         auto* factory = new (std::nothrow) PublicFactory;
         return factory ? publish(factory, riid, ppv) : E_OUTOFMEMORY;
     }
-    if (IsEqualIID(riid, kXboxFactoryIid)) {
+    if (is_xbox_factory_iid(riid)) {
         auto* factory = new (std::nothrow) XboxFactory;
         if (!factory) return E_OUTOFMEMORY;
         bx_log_emit(BX_LOG_INFO, "xcrdapi", "dstorage_get_factory", "dispatch xbox_com=IDStorageFactoryX");

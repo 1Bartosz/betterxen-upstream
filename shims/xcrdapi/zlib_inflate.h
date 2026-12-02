@@ -29,4 +29,10 @@ BxInflateResult bx_zlib_inflate(const uint8_t* input, size_t input_size, uint8_t
    (checksum verified over those bytes). */
 BxInflateResult bx_zlib_inflate_any(const uint8_t* input, size_t input_size, uint8_t* output, size_t capacity, size_t* produced);
 
+/* Decodes the whole of `input`, checks its Adler-32, writes only its first `prefix_size` bytes to
+   `output` and reports how many bytes the stream produced. Memory use does not depend on the
+   stream's length. */
+BxInflateResult bx_zlib_inflate_prefix(const uint8_t* input, size_t input_size, uint8_t* output, size_t prefix_size,
+                                       size_t* produced);
+
 const char* bx_inflate_result_name(BxInflateResult result);

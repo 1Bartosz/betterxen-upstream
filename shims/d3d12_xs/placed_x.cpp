@@ -31,6 +31,8 @@
 #include <cstring>
 #include <mutex>
 #include <vector>
+#include <unordered_set>
+#include <map>
 #include <unordered_map>
 
 extern "C" __declspec(dllimport) VOID WINAPI XMemFree(PVOID address, ULONGLONG attributes);
@@ -195,6 +197,83 @@ Shadow* g_shadows = nullptr;
 size_t g_count = 0;
 size_t g_capacity = 0;
 
+/*
+ * Indexes over g_shadows (all under g_lock). A title can keep 100,000+ shadows alive (the target
+ * build makes views of new addresses every frame), and every view creation, root-buffer bind,
+ * texture-contents check and Map looked one up by scanning the whole array: on the target build's
+ * post-loading phase that held g_lock for most of each frame. Lookups by host pointer go through a
+ * hash map; lookups by title address through an ordered map of the shadows smaller than 1 MiB (one
+ * that holds or overlaps an address starts at most 1 MiB before it) plus a short list of the larger
+ * ones; buffers with outstanding Map calls are kept in a set for the per-submission sync.
+ */
+constexpr uint64_t kSmallExtent = 1ull << 20;
+std::unordered_map<const void*, size_t> g_by_host;
+std::multimap<uint64_t, const void*> g_by_va_small;   // title_va -> host
+std::vector<const void*> g_large;                      // hosts of shadows of 1 MiB or more
+std::unordered_set<const void*> g_mapped_hosts;        // shadows with outstanding Map calls
+
+uint64_t extent_of(const Shadow& s) { return s.size > s.span ? s.size : s.span; }
+
+void index_add_locked(size_t i) {
+    const Shadow& s = g_shadows[i];
+    g_by_host[s.host] = i;
+    if (extent_of(s) >= kSmallExtent) g_large.push_back(s.host);
+    else g_by_va_small.emplace(s.title_va, s.host);
+}
+
+void index_drop_locked(const Shadow& s) {
+    auto range = g_by_va_small.equal_range(s.title_va);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second == s.host) {
+            g_by_va_small.erase(it);
+            break;
+        }
+    }
+    for (size_t k = 0; k < g_large.size(); ++k) {
+        if (g_large[k] == s.host) {
+            g_large[k] = g_large.back();
+            g_large.pop_back();
+            break;
+        }
+    }
+}
+
+// Removes shadow i (swapped with the last) and keeps the indexes in step. g_lock must be held.
+void remove_at_locked(size_t i) {
+    const Shadow gone = g_shadows[i];
+    index_drop_locked(gone);
+    g_by_host.erase(gone.host);
+    g_mapped_hosts.erase(gone.host);
+    --g_count;
+    if (i != g_count) {
+        g_shadows[i] = g_shadows[g_count];
+        g_by_host[g_shadows[i].host] = i;
+    }
+}
+
+size_t find_host_locked(const void* host) {
+    auto it = g_by_host.find(host);
+    return it == g_by_host.end() ? SIZE_MAX : it->second;
+}
+
+// Calls f(index) for every shadow that may overlap [lo, hi) (f checks exactly); stops when f returns true.
+template <typename F>
+void for_candidates_locked(uint64_t lo, uint64_t hi, F f) {
+    const uint64_t from = lo > kSmallExtent ? lo - kSmallExtent : 0;
+    std::vector<size_t> hits;
+    for (auto it = g_by_va_small.lower_bound(from); it != g_by_va_small.end() && it->first < hi; ++it) {
+        const size_t i = find_host_locked(it->second);
+        if (i != SIZE_MAX) hits.push_back(i);
+    }
+    for (const void* h : g_large) {
+        const size_t i = find_host_locked(h);
+        if (i != SIZE_MAX) hits.push_back(i);
+    }
+    for (size_t i : hits) {
+        if (f(i)) return;
+    }
+}
+
 bool remember(const Shadow& shadow) {
     std::lock_guard<std::mutex> guard(g_lock);
     if (g_count == g_capacity) {
@@ -207,6 +286,7 @@ bool remember(const Shadow& shadow) {
         g_capacity = capacity;
     }
     g_shadows[g_count++] = shadow;
+    index_add_locked(g_count - 1);
     return true;
 }
 
@@ -378,29 +458,35 @@ ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D
     std::vector<ID3D12Resource*> replaced;
     {
         std::lock_guard<std::mutex> guard(g_lock);
-        for (size_t i = 0; i < g_count; ++i) {
-            if (g_shadows[i].title_va == title_va && same_shape(g_shadows[i].desc, desc)) return g_shadows[i].host;
-        }
-        for (size_t i = 0; i < g_count;) {
+        ID3D12Resource* same = nullptr;
+        std::vector<const void*> overlapping;
+        for_candidates_locked(title_va, title_va + span, [&](size_t i) {
             const Shadow& s = g_shadows[i];
-            if (s.implicit && title_va < s.title_va + s.span && s.title_va < title_va + span) {
-                replaced.push_back(s.host);
-                g_shadows[i] = g_shadows[--g_count];
-            } else {
-                ++i;
+            if (s.title_va == title_va && same_shape(s.desc, desc)) {
+                same = s.host;
+                return true;
             }
+            if (s.implicit && title_va < s.title_va + s.span && s.title_va < title_va + span) overlapping.push_back(s.host);
+            return false;
+        });
+        if (same) return same;
+        for (const void* h : overlapping) {
+            const size_t i = find_host_locked(h);
+            if (i == SIZE_MAX) continue;
+            replaced.push_back(g_shadows[i].host);
+            remove_at_locked(i);
         }
     }
     if (!replaced.empty()) retire_implicit(replaced);
     ID3D12Resource* resource = nullptr;
     if (FAILED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", &resource))) return nullptr;
     std::lock_guard<std::mutex> guard(g_lock);
-    for (size_t i = g_count; i-- > 0;) {
-        if (g_shadows[i].host == resource) {
-            g_shadows[i].implicit = true;
-            g_shadows[i].span = span;
-            break;
-        }
+    const size_t i = find_host_locked(resource);
+    if (i != SIZE_MAX) {
+        index_drop_locked(g_shadows[i]);   // its extent changes with the span
+        g_shadows[i].implicit = true;
+        g_shadows[i].span = span;
+        index_add_locked(i);
     }
     return resource;
 }
@@ -781,14 +867,16 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Reso
 
 bool bx_xbox_try_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, D3D12_GPU_VIRTUAL_ADDRESS* host) {
     std::lock_guard<std::mutex> guard(g_lock);
-    for (size_t i = 0; i < g_count; ++i) {
+    bool found = false;
+    for_candidates_locked(title, title + 1, [&](size_t i) {
         const Shadow& s = g_shadows[i];
         if (title >= s.title_va && title < s.title_va + s.size) {
             *host = s.host->GetGPUVirtualAddress() + (title - s.title_va);
-            return true;
+            found = true;
         }
-    }
-    return false;
+        return found;
+    });
+    return found;
 }
 
 /*
@@ -814,11 +902,13 @@ std::unordered_map<const void*, std::vector<BoundRange>> g_bound;   // host list
 
 // The index of a buffer shadow that holds the whole range, or SIZE_MAX. g_lock must be held.
 size_t buffer_holding_locked(uint64_t va, uint64_t size) {
-    for (size_t i = 0; i < g_count; ++i) {
+    size_t found = SIZE_MAX;
+    for_candidates_locked(va, va + (size ? size : 1), [&](size_t i) {
         const Shadow& s = g_shadows[i];
-        if (s.buffer && va >= s.title_va && va + size <= s.title_va + s.size) return i;
-    }
-    return SIZE_MAX;
+        if (s.buffer && va >= s.title_va && va + size <= s.title_va + s.size) found = i;
+        return found != SIZE_MAX;
+    });
+    return found;
 }
 
 } // namespace
@@ -894,11 +984,17 @@ void bx_xbox_refresh_bound_memory(ID3D12CommandList* const* host_lists, UINT cou
 D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title) {
     if (!title) return title;
     std::lock_guard<std::mutex> guard(g_lock);
-    for (size_t i = 0; i < g_count; ++i) {
+    D3D12_GPU_VIRTUAL_ADDRESS out = title;   // not a title address this layer knows: a host address already, or untranslated
+    bool found = false;
+    for_candidates_locked(title, title + 1, [&](size_t i) {
         const Shadow& s = g_shadows[i];
-        if (title >= s.title_va && title < s.title_va + s.size) return s.host->GetGPUVirtualAddress() + (title - s.title_va);
-    }
-    return title;   // not a title address this layer knows: a host address already, or untranslated
+        if (title >= s.title_va && title < s.title_va + s.size) {
+            out = s.host->GetGPUVirtualAddress() + (title - s.title_va);
+            found = true;
+        }
+        return found;
+    });
+    return out;
 }
 
 bool bx_xbox_title_memory_attach(ID3D12Resource* host, uint64_t title_va, uint64_t size, ULONGLONG attributes) {
@@ -957,9 +1053,8 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
     Shadow shadow{};
     {
         std::lock_guard<std::mutex> guard(g_lock);
-        size_t i = 0;
-        while (i < g_count && g_shadows[i].host != host) ++i;
-        if (i == g_count || g_shadows[i].buffer) return host;
+        const size_t i = find_host_locked(host);
+        if (i == SIZE_MAX || g_shadows[i].buffer) return host;
         shadow = g_shadows[i];
     }
     const TextureKind kind = texture_kind(shadow.desc);
@@ -1115,12 +1210,10 @@ void bx_xbox_placed_forget(IUnknown* host) {
     Shadow gone{};
     {
         std::lock_guard<std::mutex> guard(g_lock);
-        for (size_t i = 0; i < g_count; ++i) {
-            if (static_cast<IUnknown*>(g_shadows[i].host) == host) {
-                gone = g_shadows[i];
-                g_shadows[i] = g_shadows[--g_count];
-                break;
-            }
+        const size_t i = find_host_locked(host);
+        if (i != SIZE_MAX) {
+            gone = g_shadows[i];
+            remove_at_locked(i);
         }
     }
     {
@@ -1140,9 +1233,8 @@ D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE bx_xbox_resource_get_gpu_virtual_add
     auto* host = bx_xbox_host<ID3D12Resource>(self);
     {
         std::lock_guard<std::mutex> guard(g_lock);
-        for (size_t i = 0; i < g_count; ++i) {
-            if (g_shadows[i].host == host) return g_shadows[i].title_va;
-        }
+        const size_t i = find_host_locked(host);
+        if (i != SIZE_MAX) return g_shadows[i].title_va;
     }
     return host->GetGPUVirtualAddress();
 }
@@ -1225,14 +1317,15 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_resource_map(void* self, UINT subre
     uint64_t title_va = 0;
     {
         std::lock_guard<std::mutex> guard(g_lock);
-        for (size_t i = 0; i < g_count; ++i) {
+        const size_t i = find_host_locked(host);
+        if (i != SIZE_MAX) {
             Shadow& s = g_shadows[i];
-            if (s.host != host) continue;
             title_va = s.title_va;
             // Make GPU results visible: refresh the read range of title memory from the host.
             const uint64_t begin = read ? read->Begin : 0, end = read ? read->End : s.size;
             if (s.buffer && end > begin) copy_buffer(s, false, begin, end < s.size ? end : s.size);
             ++s.mapped;
+            g_mapped_hosts.insert(s.host);
         }
     }
     if (!title_va) {
@@ -1256,13 +1349,14 @@ extern "C" void STDMETHODCALLTYPE bx_xbox_resource_unmap(void* self, UINT subres
     auto* host = bx_xbox_host<ID3D12Resource>(self);
     {
         std::lock_guard<std::mutex> guard(g_lock);
-        for (size_t i = 0; i < g_count; ++i) {
+        const size_t i = find_host_locked(host);
+        if (i != SIZE_MAX) {
             Shadow& s = g_shadows[i];
-            if (s.host != host) continue;
             // Hand the CPU's writes to the host resource (a null range means all of it).
             const uint64_t begin = written ? written->Begin : 0, end = written ? written->End : s.size;
             if (s.buffer && end > begin) copy_buffer(s, true, begin, end < s.size ? end : s.size);
             if (s.mapped > 0) --s.mapped;
+            if (!s.mapped) g_mapped_hosts.erase(s.host);
             return;
         }
     }
@@ -1276,7 +1370,9 @@ extern "C" void STDMETHODCALLTYPE bx_xbox_resource_unmap(void* self, UINT subres
 void bx_xbox_sync_mapped_buffers() {
     constexpr uint64_t kLimit = 16ull << 20;
     std::lock_guard<std::mutex> guard(g_lock);
-    for (size_t i = 0; i < g_count; ++i) {
+    for (const void* h : g_mapped_hosts) {
+        const size_t i = find_host_locked(h);
+        if (i == SIZE_MAX) continue;
         const Shadow& s = g_shadows[i];
         if (!s.mapped || !s.buffer) continue;
         if (s.size > kLimit) {

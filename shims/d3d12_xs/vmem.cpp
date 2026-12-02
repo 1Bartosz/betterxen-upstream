@@ -987,8 +987,25 @@ HRESULT decode_xbox_config(void* config) {
         BX_STUB_LOG("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX");
         return E_INVALIDARG;
     }
-    if (in.page_table_memory_4mb_page_count == 0u) {
-        log_vmem_failed("xbox", "zero_page_table_pages", E_INVALIDARG);
+    /* D3D12XBOX_PAGE_TABLE_MEMORY_4MB_PAGE_COUNT_DEFAULT (0) selects the default of 5 pages (#772). */
+    const uint32_t requested = in.page_table_memory_4mb_page_count == BX_D3D12_XBOX_PAGE_TABLE_COUNT_DEFAULT
+        ? BX_D3D12_XBOX_PAGE_TABLE_DEFAULT_4MB_PAGES : in.page_table_memory_4mb_page_count;
+    const bool clamped = requested > BX_D3D12_XBOX_PAGE_TABLE_MAX_4MB_PAGES;
+    const uint32_t pages = clamped ? BX_D3D12_XBOX_PAGE_TABLE_MAX_4MB_PAGES : requested;
+    uint32_t preserve = in.frame_buffer_preserve_memory_size_bytes;
+    if (preserve != BX_D3D12_XBOX_FRAME_BUFFER_PRESERVE_LEGACY &&
+        preserve > BX_D3D12_XBOX_FRAME_BUFFER_PRESERVE_MAX_BYTES) {
+        preserve = BX_D3D12_XBOX_FRAME_BUFFER_PRESERVE_MAX_BYTES;
+    }
+    /* ENABLE_LEGACY_LOWER_BOUND lowers the minimum graphics address from 2 GB to 1 GB (#772). */
+    const bool legacy_lower_bound = (in.flags & BX_D3D12_XBOX_VMEM_FLAG_LEGACY_LOWER_BOUND) != 0;
+    const uint64_t outputs[2] = {legacy_lower_bound ? BX_D3D12_XBOX_LEGACY_MIN_GRAPHICS_ADDRESS
+                                                    : BX_D3D12_XBOX_MIN_GRAPHICS_ADDRESS,
+                                 static_cast<uint64_t>(pages) * BX_D3D12_XBOX_GRAPHICS_BYTES_PER_4MB_PAGE};
+    /* The header: the outputs are written even when the call returns E_FAIL. */
+    if (!write_config_bytes(config, offsetof(BxXboxVirtualMemoryConfig, minimum_valid_graphics_address), outputs,
+                            sizeof(outputs))) {
+        log_vmem_failed("xbox", "unwritable_output", E_INVALIDARG);
         BX_STUB_LOG("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX");
         return E_INVALIDARG;
     }
@@ -999,22 +1016,6 @@ HRESULT decode_xbox_config(void* config) {
             BX_STUB_LOG("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX");
             return E_FAIL;
         }
-    }
-
-    const bool clamped = in.page_table_memory_4mb_page_count > BX_D3D12_XBOX_PAGE_TABLE_MAX_4MB_PAGES;
-    const uint32_t pages = clamped ? BX_D3D12_XBOX_PAGE_TABLE_MAX_4MB_PAGES : in.page_table_memory_4mb_page_count;
-    uint32_t preserve = in.frame_buffer_preserve_memory_size_bytes;
-    if (preserve != BX_D3D12_XBOX_FRAME_BUFFER_PRESERVE_LEGACY &&
-        preserve > BX_D3D12_XBOX_FRAME_BUFFER_PRESERVE_MAX_BYTES) {
-        preserve = BX_D3D12_XBOX_FRAME_BUFFER_PRESERVE_MAX_BYTES;
-    }
-    const uint64_t outputs[2] = {BX_D3D12_XBOX_MIN_GRAPHICS_ADDRESS,
-                                 static_cast<uint64_t>(pages) * BX_D3D12_XBOX_GRAPHICS_BYTES_PER_4MB_PAGE};
-    if (!write_config_bytes(config, offsetof(BxXboxVirtualMemoryConfig, minimum_valid_graphics_address), outputs,
-                            sizeof(outputs))) {
-        log_vmem_failed("xbox", "unwritable_output", E_INVALIDARG);
-        BX_STUB_LOG("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX");
-        return E_INVALIDARG;
     }
 
     /*
@@ -1037,10 +1038,12 @@ HRESULT decode_xbox_config(void* config) {
     std::snprintf(detail, sizeof(detail),
                   "decoder=xbox applied=0 recorded_only=1 page_table_4mb_pages=%u clamped=%d "
                   "frame_buffer_preserve_bytes=%u min_gpu_va=0x%llx max_gpu_va=0x%llx max_estimated=%d "
-                  "repeat=%d reason=host_ignores_page_table_size",
+                  "repeat=%d reason=host_ignores_page_table_size default_pages=%d legacy_lower_bound=%d",
                   pages, clamped ? 1 : 0, preserve, static_cast<unsigned long long>(outputs[0]),
                   static_cast<unsigned long long>(outputs[1]),
-                  pages == BX_D3D12_XBOX_PAGE_TABLE_DEFAULT_4MB_PAGES ? 0 : 1, repeat ? 1 : 0);
+                  pages == BX_D3D12_XBOX_PAGE_TABLE_DEFAULT_4MB_PAGES ? 0 : 1, repeat ? 1 : 0,
+                  in.page_table_memory_4mb_page_count == BX_D3D12_XBOX_PAGE_TABLE_COUNT_DEFAULT ? 1 : 0,
+                  legacy_lower_bound ? 1 : 0);
     bx_log_emit(BX_LOG_WARN, "d3d12_xs", "vmem_config_recorded", detail);
     BX_STUB_LOG("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX");
     return S_OK;
@@ -1069,7 +1072,8 @@ extern "C" HRESULT bx_d3d12_configure_virtual_memory(void* config) {
     if (header.magic == BX_D3D12_VMEM_MAGIC && header.struct_size == sizeof(BxD3d12VirtualMemoryConfig)) {
         return decode_bxvm_config(config);
     }
-    if (header.magic == 0u) {
+    /* An Xbox configuration starts with its Flags: NONE or ENABLE_LEGACY_LOWER_BOUND. */
+    if ((header.magic & ~BX_D3D12_XBOX_VMEM_FLAG_LEGACY_LOWER_BOUND) == 0u) {
         return decode_xbox_config(config);
     }
 

@@ -146,16 +146,27 @@ It ends with a ten-run summary and a list of **signatures**, the strings pull re
 
 **What exists today** (#664): `bx-cli report <log.jsonl>...` produces the per-run report and the summary with signatures from run logs, and `bx-cli run` records how each run ended. Not yet in the launcher: the offline runner, per-session bottles, the machine-wide lock, thread stacks on a stall, and stall detection itself (frames are logged at powers of two, so a log cannot yet tell a stall from slow presentation).
 
+## Order of lookup
+
+The ranks below say how much a source can be trusted. They are not the order to look in. Look in the cheapest place that can answer first:
+
+1. **The GDK** headers and documentation, for the contract itself.
+2. **The Ghidra results and the module's strings**, for how the build calls something, with what, and what it does with the answer: seconds, no GPU, no run. `bx-cli report` prints each unimplemented call's callers as `module+offset`; `bx-cli ghidra <module+offset>` names the function and its decompiled file.
+3. **A run**, only for what depends on run-time state: values, timing, which branch was taken. Prefer the cheapest run that answers, for example reading a module's own debug output, before writing new diagnostics.
+4. **New diagnostic code**, when nothing above can answer.
+
+Runs take minutes each and share the machine's one GPU with every other session, so a question the Ghidra results answer is never a reason to run the build.
+
 ## Sources of truth
 
-When a fix needs to know what the console does, use the strongest source available and name its rank in the pull request.
+When a fix needs to know what the console does, use the strongest source available and name its rank in the pull request. A rank says how far a source can be trusted, not where to look first ([Order of lookup](#order-of-lookup)).
 
 | Rank | Source | Notes |
 | --- | --- | --- |
 | 1 | Authorized GDK documentation and headers | Derived facts may be committed. The files never are. |
 | 2 | Our own compiler output for our own source | Built with the console compiler from the GDK. |
 | 3 | Run-time observation of the target build | What it calls, with what, and what it does with the answer. |
-| 4 | Call-site analysis of the target build (a disassembler such as Ghidra) | When observation cannot explain a wait or a branch. Local only. |
+| 4 | Call-site analysis of the target build (a disassembler such as Ghidra) | Consulted first for how the build calls something; ranked below observation because a run shows what actually happened. Local only. |
 | 5 | The authorized upstream emulator's source | A hint about what the build needs, not a reference for correctness. Confirm with ranks 1–4 or with runs. |
 
 Collaborators may install the GDK and a disassembler for this. AGENTS.md §6 is unchanged: nothing from the build enters git, issues or pull requests — no bytes, file names, hashes, addresses or decompiled code.

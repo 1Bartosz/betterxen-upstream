@@ -538,7 +538,9 @@ enum DppKind {
     RowXmask(u8),
 }
 
-/// GFX10 `dpp16_ctrl` values. `wave_*` and `row_bcast` are not in that set and stay `None`.
+/// GFX10 `dpp16_ctrl` values for one row of a 32-lane wave. `wave_*` and `row_bcast` are not
+/// in that set and stay `None`; `check_extension` refuses those forms. Wave64 lane arithmetic
+/// (row-mask rows 2 and 3) is not implemented.
 fn dpp16_kind(ctrl: u16) -> Option<DppKind> {
     match ctrl {
         0x000..=0x0ff => Some(DppKind::Quad(ctrl as u8)),
@@ -584,11 +586,28 @@ fn dpp16_index(kind: &DppKind) -> (String, Option<String>) {
     }
 }
 
-/// `WaveReadLaneAt` of `reg`, or the invalid-lane value when `in_range` is false or (in
-/// structured mode, with `fi` clear) the source lane is inactive.
-///
-/// `zero_if_invalid` is DPP16 `bound_ctrl` (set: contribute 0; clear: contribute `reg` itself)
-/// and is always set for DPP8, whose inactive lanes contribute 0.
+/// Conditions that fail when a DPP source is not a real read: a row shift left its row of 16,
+/// or (structured mode, `fi` clear) the source lane is inactive.
+fn invalid_source_conds(
+    index: &str,
+    in_range: Option<&str>,
+    structured: bool,
+    fi: bool,
+) -> Vec<String> {
+    let mut conds = Vec::new();
+    if let Some(r) = in_range {
+        conds.push(r.to_string());
+    }
+    if structured && !fi {
+        conds.push(format!("(WaveReadLaneAt(exec ? 1u : 0u, {index}) != 0u)"));
+    }
+    conds
+}
+
+/// `WaveReadLaneAt` of `reg`. `zero_if_invalid` is DPP16 `bound_ctrl` (set: an invalid lane
+/// reads 0) and is always set for DPP8, whose inactive lanes contribute 0. When the bit is
+/// clear, the read is returned as-is and `apply_dpp_mask` disables the write, so the
+/// destination keeps its old value.
 fn dpp_read(
     reg: &str,
     index: &str,
@@ -598,18 +617,14 @@ fn dpp_read(
     zero_if_invalid: bool,
 ) -> String {
     let read = format!("WaveReadLaneAt({reg}, {index})");
-    let mut conds = Vec::new();
-    if let Some(r) = in_range {
-        conds.push(r.to_string());
+    if !zero_if_invalid {
+        return read;
     }
-    if structured && !fi {
-        conds.push(format!("(WaveReadLaneAt(exec ? 1u : 0u, {index}) != 0u)"));
-    }
+    let conds = invalid_source_conds(index, in_range, structured, fi);
     if conds.is_empty() {
         return read;
     }
-    let fallback = if zero_if_invalid { "0u" } else { reg };
-    format!("({} ? {read} : {fallback})", conds.join(" && "))
+    format!("({} ? {read} : 0u)", conds.join(" && "))
 }
 
 pub struct Translator {
@@ -1509,7 +1524,34 @@ impl Translator {
             return Ok(());
         }
         let d = Dpp16::parse(word);
-        if d.row_mask == 0xf && d.bank_mask == 0xf {
+        // A lane whose row or bank bit is clear keeps its destination. Bank k is four
+        // consecutive lanes of the row of 16 (lanes 4k..4k+3). The bank index repeats
+        // every row: `(lane >> 2) & 3`.
+        let mut parts = Vec::new();
+        if d.row_mask != 0xf || d.bank_mask != 0xf {
+            parts.push(format!(
+                "((0x{row:x}u >> ({LANE} >> 4)) & 1u) != 0u",
+                row = d.row_mask
+            ));
+            parts.push(format!(
+                "((0x{bank:x}u >> (({LANE} >> 2) & 3u)) & 1u) != 0u",
+                bank = d.bank_mask
+            ));
+        }
+        // `bound_ctrl` clear: an invalid source disables the write (`dst = valid ? op(read) : dst`).
+        // The 0 fallback stays in `dpp_read`, and only when the bit is set.
+        if !d.bound_zero {
+            let kind = dpp16_kind(d.ctrl)
+                .ok_or_else(|| Unsupported(format!("unmodeled DPP control in '{inst}'")))?;
+            let (index, in_range) = dpp16_index(&kind);
+            parts.extend(invalid_source_conds(
+                &index,
+                in_range.as_deref(),
+                self.structured,
+                d.fi,
+            ));
+        }
+        if parts.is_empty() {
             return Ok(());
         }
         let line = match self.lines.get(before..) {
@@ -1519,12 +1561,7 @@ impl Translator {
         let Some((lhs, rhs)) = assignment(&line) else {
             return refuse(format!("DPP form of '{inst}' is not translated"));
         };
-        // A lane whose row or bank bit is clear keeps its destination.
-        let cond = format!(
-            "(((0x{row:x}u >> ({LANE} >> 4)) & 1u) != 0u && ((0x{bank:x}u >> ({LANE} & 3u)) & 1u) != 0u)",
-            row = d.row_mask,
-            bank = d.bank_mask,
-        );
+        let cond = format!("({})", parts.join(" && "));
         self.lines[before] = format!("    {lhs} = {cond} ? ({rhs}) : {lhs};");
         Ok(())
     }

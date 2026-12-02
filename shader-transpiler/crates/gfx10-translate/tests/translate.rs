@@ -230,8 +230,9 @@ fn vop3_float_modifiers() {
 /// SDWA and DPP (#719). Instruction words are `llvm-mc -arch=amdgcn -mcpu=gfx1030 -show-encoding`.
 /// The HLSL is the RDNA 2 definition: SDWA selects a byte or word, sign- or zero-extends it,
 /// then runs the operation, then writes that slice back (pad, sign-extend, or preserve). DPP16
-/// reads src0 from another lane in the quad or in the row of 16; an out-of-row shift contributes
-/// 0 when bound control is set and the lane's own source otherwise. DPP8 reads within a group of 8.
+/// reads src0 from another lane in the quad or in the row of 16; an out-of-row shift reads 0
+/// when bound control is set, and leaves the destination unchanged when it is clear. DPP8 reads
+/// within a group of 8.
 #[test]
 fn sdwa_and_dpp_forms() {
     let line = |inst: &str, stmt: &str| {
@@ -309,15 +310,35 @@ fn sdwa_and_dpp_forms() {
         "060004fa ff091101",
         "v0 = asuint(asfloat((((WaveGetLaneIndex() & 15u) >= 1u) ? WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~15u) + ((WaveGetLaneIndex() & 15u) - (((WaveGetLaneIndex() & 15u) >= 1u) ? 1u : 0u))) : 0u)) + asfloat(v2));",
     );
-    // The same shift with bound control clear keeps the lane's own source.
+    // The same shift with bound control clear disables the write. v0 keeps its old value,
+    // which is not the lane's own source v1.
     line(
         "060004fa ff011101",
-        "(((WaveGetLaneIndex() & 15u) >= 1u) ? WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~15u) + ((WaveGetLaneIndex() & 15u) - (((WaveGetLaneIndex() & 15u) >= 1u) ? 1u : 0u))) : v1)",
+        "v0 = (((WaveGetLaneIndex() & 15u) >= 1u)) ? (asuint(asfloat(WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~15u) + ((WaveGetLaneIndex() & 15u) - (((WaveGetLaneIndex() & 15u) >= 1u) ? 1u : 0u)))) + asfloat(v2))) : v0;",
     );
+    // v_mov_b32_dpp v1, v0 row_shr:1 row_mask:0xf bank_mask:0xf, bound control clear.
+    // The destination is v1 and the source is v0, so keeping v1 is not a read of v0.
+    line(
+        "7e0202fa ff011100",
+        "v1 = (((WaveGetLaneIndex() & 15u) >= 1u)) ? (WaveReadLaneAt(v0, (WaveGetLaneIndex() & ~15u) + ((WaveGetLaneIndex() & 15u) - (((WaveGetLaneIndex() & 15u) >= 1u) ? 1u : 0u)))) : v1;",
+    );
+    // row_shr:1 row_mask:0xf bank_mask:0x1, bound control clear. Bank 0 is lanes 0-3 of the
+    // row and the same bank of the next row (16-19). Lanes 4, 8 and 12 are the old reading
+    // of `lane & 3` and stay inactive. An out-of-row source keeps v0.
+    line(
+        "060004fa f1011101",
+        "v0 = (((0xfu >> (WaveGetLaneIndex() >> 4)) & 1u) != 0u && ((0x1u >> ((WaveGetLaneIndex() >> 2) & 3u)) & 1u) != 0u && ((WaveGetLaneIndex() & 15u) >= 1u)) ? (asuint(asfloat(WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~15u) + ((WaveGetLaneIndex() & 15u) - (((WaveGetLaneIndex() & 15u) >= 1u) ? 1u : 0u)))) + asfloat(v2))) : v0;",
+    );
+    let bank0: Vec<u32> = (0..32u32)
+        .filter(|&lane| (0x1u32 >> ((lane >> 2) & 3)) & 1 == 1)
+        .collect();
+    assert_eq!(bank0, [0, 1, 2, 3, 16, 17, 18, 19]);
     // row_shl:4 row_mask:0x3 bank_mask:0xf. A disabled row or bank keeps the old destination.
+    // bank_mask 0xf is every bank under `(lane >> 2) & 3` as well. Bound control is clear, so
+    // a shift that leaves the row also keeps v0.
     line(
         "060004fa 3f010401",
-        "v0 = (((0x3u >> (WaveGetLaneIndex() >> 4)) & 1u) != 0u && ((0xfu >> (WaveGetLaneIndex() & 3u)) & 1u) != 0u) ? (asuint(asfloat(((((WaveGetLaneIndex() & 15u) + 4u) < 16u) ? WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~15u) + ((WaveGetLaneIndex() & 15u) + ((((WaveGetLaneIndex() & 15u) + 4u) < 16u) ? 4u : 0u))) : v1)) + asfloat(v2))) : v0;",
+        "v0 = (((0x3u >> (WaveGetLaneIndex() >> 4)) & 1u) != 0u && ((0xfu >> ((WaveGetLaneIndex() >> 2) & 3u)) & 1u) != 0u && (((WaveGetLaneIndex() & 15u) + 4u) < 16u)) ? (asuint(asfloat(WaveReadLaneAt(v1, (WaveGetLaneIndex() & ~15u) + ((WaveGetLaneIndex() & 15u) + ((((WaveGetLaneIndex() & 15u) + 4u) < 16u) ? 4u : 0u)))) + asfloat(v2))) : v0;",
     );
     // row_ror:2, row_mirror, row_half_mirror, row_share:3, row_xmask:5. None of these leaves the row.
     line(
@@ -401,6 +422,10 @@ fn refuses_unmodeled_sdwa_and_dpp() {
     assert!(err.starts_with("modifier in"), "{err}");
     // row_shr:1 with dpp_ctrl replaced by 0x142 (row_bcast:15), which gfx1030 will not assemble.
     let err = refusal(Stage::Pixel, "060004fa ff014201 bf810000").unwrap();
+    assert!(err.starts_with("unmodeled DPP control"), "{err}");
+    // The same word with dpp_ctrl 0x138 (wave_shr:1). Wave-wide DPP is already refused here,
+    // with row_bcast: `dpp16_kind` leaves it unset. A 64-lane wave is not a second path.
+    let err = refusal(Stage::Pixel, "060004fa ff013801 bf810000").unwrap();
     assert!(err.starts_with("unmodeled DPP control"), "{err}");
     // v_cmp_lt_f32_sdwa's encoding with the SDWA marker replaced by the DPP16 marker.
     let err = refusal(Stage::Pixel, "7c0204fa ff00e401 bf810000").unwrap();

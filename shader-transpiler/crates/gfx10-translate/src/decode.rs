@@ -183,7 +183,7 @@ impl Sdwa {
 
 /// DPP16 word (src0 field 250). `ctrl` is the 9-bit lane control. `bound_zero` is the bit LLVM
 /// prints as `bound_ctrl:1` (the assembler also accepts `bound_ctrl:0` for it): an invalid source
-/// lane contributes 0. When the bit is clear, that lane contributes its own unpermuted source.
+/// lane reads 0. When the bit is clear, that lane does not write the destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dpp16 {
     pub src0: u8,

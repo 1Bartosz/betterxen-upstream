@@ -78,6 +78,7 @@ fn usage_text() -> &'static str {
        bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, the Ghidra results, disk space. Fails if anything is missing\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
        bx-cli report <log.jsonl>...          Run report per log (one log = one run), then a summary with blocker signatures\n\
+       bx-cli ghidra <module> <offset>... | <module+offset>...   Name the function in the configured Ghidra results that holds each module offset (as `bx-cli report` prints callers), with its decompiled file\n\
        bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend d3dmetal|dxmt|dxvk|wined3d (needs --bottle)] [--gdk-libraries | --no-gdk-libraries]\n\
        (shims default to build-shims/bin; a timeout or signal stops the whole bottle or prefix; the GDK's XG and BCPack libraries are staged for the configured target build)\n"
 }
@@ -1053,6 +1054,155 @@ fn cmd_trace(path: &str) -> ExitCode {
 
 /// `bx-cli report <log>...`: each log is one run. Prints every run's report, then the summary
 /// whose signatures blocker issues are titled with (docs/process/working-method.md).
+/// One function of a Ghidra exports `functions.csv`: entry and end address (inclusive) and name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GhidraFunction {
+    entry: u64,
+    end: u64,
+    name: String,
+}
+
+/// The exports folder of `module` in a Ghidra results folder (matched by its manifest's program
+/// name, ignoring case), or `None` when the results do not cover it.
+fn ghidra_program_dir(root: &Path, module: &str) -> Option<PathBuf> {
+    fs::read_dir(root.join("exports"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|dir| {
+            fs::read_to_string(dir.join("manifest.json"))
+                .ok()
+                .and_then(|text| manifest_program(&text))
+                .is_some_and(|program| program.eq_ignore_ascii_case(module))
+        })
+}
+
+/// The image base: the start of the `Headers` row of the program's `sections.csv`.
+fn ghidra_image_base(sections_csv: &str) -> Option<u64> {
+    sections_csv.lines().find_map(|line| {
+        let mut fields = line.split(',');
+        (fields.next()? == "Headers").then(|| u64::from_str_radix(fields.next()?, 16).ok())?
+    })
+}
+
+/// The program's functions from `functions.csv` (`entry,end,size,name,...`, addresses in hex).
+fn ghidra_functions(functions_csv: &str) -> Vec<GhidraFunction> {
+    functions_csv
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split(',');
+            let entry = u64::from_str_radix(fields.next()?, 16).ok()?;
+            let end = u64::from_str_radix(fields.next()?, 16).ok()?;
+            let _size = fields.next()?;
+            Some(GhidraFunction {
+                entry,
+                end,
+                name: fields.next()?.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// The function holding `address`: the one whose [entry, end] contains it, or `None`.
+fn ghidra_function_at(functions: &[GhidraFunction], address: u64) -> Option<&GhidraFunction> {
+    functions
+        .iter()
+        .filter(|f| f.entry <= address && address <= f.end)
+        .min_by_key(|f| f.end - f.entry)
+}
+
+/// `module offset` or `module+offset` arguments, offsets in hex with or without `0x`.
+fn ghidra_queries(args: &[String]) -> Result<Vec<(String, u64)>, String> {
+    let parse = |text: &str| {
+        u64::from_str_radix(text.trim_start_matches("0x"), 16)
+            .map_err(|_| format!("`{text}` is not a hex offset"))
+    };
+    let mut queries = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if let Some((module, offset)) = args[i].rsplit_once('+') {
+            queries.push((module.to_owned(), parse(offset)?));
+            i += 1;
+        } else if i + 1 < args.len() {
+            queries.push((args[i].clone(), parse(&args[i + 1])?));
+            i += 2;
+        } else {
+            return Err(format!("`{}` needs an offset", args[i]));
+        }
+    }
+    Ok(queries)
+}
+
+/// One answer line for `module+offset` in the results at `root`.
+fn ghidra_lookup(root: &Path, module: &str, offset: u64) -> String {
+    let Some(dir) = ghidra_program_dir(root, module) else {
+        return format!(
+            "{module}+{offset:x}: not in the Ghidra results (a BetterXen, Wine or system module, or not analysed)"
+        );
+    };
+    let program = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Some(base) = fs::read_to_string(dir.join("sections.csv"))
+        .ok()
+        .as_deref()
+        .and_then(ghidra_image_base)
+    else {
+        return format!("{module}+{offset:x}: {program} has no Headers row in sections.csv");
+    };
+    let functions =
+        ghidra_functions(&fs::read_to_string(dir.join("functions.csv")).unwrap_or_default());
+    let address = base + offset;
+    match ghidra_function_at(&functions, address) {
+        Some(f) => {
+            let file = root
+                .join("decompiled")
+                .join(&program)
+                .join(format!("{:x}.c", f.entry));
+            let shown = if file.is_file() {
+                file.display().to_string()
+            } else {
+                "(no decompiled file)".to_owned()
+            };
+            format!(
+                "{module}+{offset:x} = {address:#x} -> {} at {:#x} (+{:#x}); {shown}",
+                f.name,
+                f.entry,
+                address - f.entry
+            )
+        }
+        None => format!("{module}+{offset:x} = {address:#x}: inside no function Ghidra found"),
+    }
+}
+
+/// `bx-cli ghidra`: look callers up statically before running the target build again.
+fn cmd_ghidra(args: &[String]) -> ExitCode {
+    let queries = match ghidra_queries(args) {
+        Ok(q) => q,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config = local_config_path()
+        .map(|path| read_local_config(&path))
+        .unwrap_or_default();
+    let root = local_setting("BX_GHIDRA_RESULTS", GHIDRA_RESULTS_KEY, &config);
+    let root = match check_ghidra_results(root.as_deref()) {
+        Ok(_) => PathBuf::from(root.unwrap_or_default()),
+        Err(e) => {
+            eprintln!("Ghidra results: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for (module, offset) in queries {
+        println!("{}", ghidra_lookup(&root, &module, offset));
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_report(paths: &[String]) -> ExitCode {
     let mut runs = Vec::new();
     for path in paths {
@@ -2201,9 +2351,8 @@ impl<'a> Dispatch<'a> {
         };
         match sub.as_str() {
             "--help" | "-h" | "help" => Dispatch::Help,
-            "doctor" | "setup" | "preflight" | "probe" | "shader" | "trace" | "report" | "run" => {
-                Dispatch::Sub(sub.as_str())
-            }
+            "doctor" | "setup" | "preflight" | "probe" | "shader" | "trace" | "report"
+            | "ghidra" | "run" => Dispatch::Sub(sub.as_str()),
             _ => Dispatch::Unknown(sub.as_str()),
         }
     }
@@ -2242,6 +2391,7 @@ fn main() -> ExitCode {
             "shader" if args.len() >= 2 => cmd_shader(&args[1]),
             "trace" if args.len() >= 2 => cmd_trace(&args[1]),
             "report" if args.len() >= 2 => cmd_report(&args[1..]),
+            "ghidra" if args.len() >= 2 => cmd_ghidra(&args[1..]),
             "run" => cmd_run(&args[1..]),
             // Only reachable when a subcommand that needs an argument got none.
             _ => {
@@ -2249,6 +2399,75 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod ghidra_lookup_tests {
+    use super::*;
+
+    fn results() -> PathBuf {
+        let root = env::temp_dir().join(format!("bx-ghidra-lookup-{}", std::process::id()));
+        let program = root.join("exports").join("sample.dll");
+        fs::create_dir_all(&program).unwrap();
+        fs::create_dir_all(root.join("decompiled").join("sample.dll")).unwrap();
+        fs::write(root.join(GHIDRA_REPORT), "# RUN_REPORT\n").unwrap();
+        fs::write(
+            program.join("manifest.json"),
+            "{\"program\":\"sample.dll\",\"rows\":{}}",
+        )
+        .unwrap();
+        fs::write(
+            program.join("sections.csv"),
+            "section,start,end,size\nHeaders,180000000,1800003ff,1024\n.text,180001000,180001fff,4096\n",
+        )
+        .unwrap();
+        fs::write(
+            program.join("functions.csv"),
+            "entry,end,size,name,namespace\n180001000,18000107f,128,FUN_180001000,Global\n180001080,1800010ff,128,Helper,Global\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("decompiled")
+                .join("sample.dll")
+                .join("180001080.c"),
+            "void Helper(void) {}\n",
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn names_the_function_holding_an_offset() {
+        let root = results();
+        let line = ghidra_lookup(&root, "SAMPLE.DLL", 0x10a4);
+        assert!(
+            line.contains("0x1800010a4 -> Helper at 0x180001080 (+0x24)"),
+            "{line}"
+        );
+        assert!(line.contains("180001080.c"), "{line}");
+        let missing = ghidra_lookup(&root, "sample.dll", 0x1000);
+        assert!(
+            missing.contains("FUN_180001000") && missing.contains("(no decompiled file)"),
+            "{missing}"
+        );
+        assert!(ghidra_lookup(&root, "d3d12_xs.dll", 0x10).contains("not in the Ghidra results"));
+        assert!(ghidra_lookup(&root, "sample.dll", 0x3000).contains("inside no function"));
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn reads_both_argument_forms() {
+        let args: Vec<String> = ["a.dll+1f", "b.exe", "0x20"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            ghidra_queries(&args).unwrap(),
+            vec![("a.dll".to_owned(), 0x1f), ("b.exe".to_owned(), 0x20)]
+        );
+        assert!(ghidra_queries(&["c.dll".to_owned()]).is_err());
+        assert!(ghidra_queries(&["c.dll+zz".to_owned()]).is_err());
     }
 }
 

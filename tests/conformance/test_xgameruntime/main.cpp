@@ -386,26 +386,57 @@ void check_delayed_callback(HRESULT(WINAPI* query_api)(const GUID*, const GUID*,
         XTaskQueueCloseHandle(queue);
     }
 
-    // FIFO: a delayed head holds the lane, so a task queued behind it does not
-    // overtake it. Both run, in submission order.
+    // A delay elapses before the callback is submitted (GDK XTaskQueueSubmitDelayedCallback), so
+    // a callback submitted later without a delay runs first, and the delayed one runs once due
+    // (#775). A delayed task used to hold the head of its port for its whole delay.
+    {
+        void* queue = nullptr;
+        CHECK(XTaskQueueCreate(manual, manual, &queue) == S_OK && queue);
+        DelayRecord later{};
+        DelayRecord now{};
+        CHECK(submit_delayed(core, queue, work, delay_ms, &later, record_delay) == S_OK);
+        CHECK(submit_delayed(core, queue, work, 0, &now, record_delay) == S_OK);
+        CHECK(XTaskQueueDispatch(queue, work, 0));
+        CHECK(now.runs.load() == 1 && later.runs.load() == 0);
+        CHECK(!XTaskQueueDispatch(queue, work, 0));
+        Sleep(late_margin_ms);
+        CHECK(XTaskQueueDispatch(queue, work, 0));
+        CHECK(later.runs.load() == 1 && later.cancels.load() == 0);
+        CHECK(!XTaskQueueDispatch(queue, work, 0));
+        XTaskQueueCloseHandle(queue);
+    }
+
+    // Due tasks keep their submission order among themselves: two delayed callbacks with the
+    // same delay run in the order they were submitted.
     {
         void* queue = nullptr;
         CHECK(XTaskQueueCreate(manual, manual, &queue) == S_OK && queue);
         OrderRecord fifo{};
         CHECK(submit_delayed(core, queue, work, delay_ms, &fifo, record_order) == S_OK);
-        CHECK(submit_delayed(core, queue, work, 0, &fifo, record_order) == S_OK);
+        CHECK(submit_delayed(core, queue, work, delay_ms, &fifo, record_order) == S_OK);
         CHECK(!XTaskQueueDispatch(queue, work, 0));
-        CHECK(fifo.next.load() == 0);
-        Sleep(early_margin_ms);
-        CHECK(!XTaskQueueDispatch(queue, work, 0));
-        CHECK(fifo.next.load() == 0);
         Sleep(late_margin_ms);
         CHECK(XTaskQueueDispatch(queue, work, 0));
-        CHECK(fifo.next.load() == 1 && fifo.first == 1);
         CHECK(XTaskQueueDispatch(queue, work, 0));
-        CHECK(fifo.next.load() == 2 && fifo.second == 2);
-        CHECK(!XTaskQueueDispatch(queue, work, 0));
+        CHECK(fifo.next.load() == 2 && fifo.first == 1 && fifo.second == 2);
         XTaskQueueCloseHandle(queue);
+    }
+
+    // On a pool (serialized) lane a long retry timer does not hold back later callbacks: the
+    // immediate callback runs well before the 2.5 s delay ends.
+    {
+        void* serial = nullptr;
+        CHECK(XTaskQueueCreate(serialized, manual, &serial) == S_OK && serial);
+        DelayRecord retry{};
+        DelayRecord now{};
+        CHECK(submit_delayed(core, serial, work, 2500, &retry, record_delay) == S_OK);
+        CHECK(submit_delayed(core, serial, work, 0, &now, record_delay) == S_OK);
+        for (int i = 0; i < 1000 && now.runs.load() == 0; ++i) Sleep(1);
+        CHECK(now.runs.load() == 1 && retry.runs.load() == 0);
+        // Closing drains the delayed task on a worker; wait for it before `retry` goes away.
+        XTaskQueueCloseHandle(serial);
+        for (int i = 0; i < 5000 && retry.runs.load() + retry.cancels.load() == 0; ++i) Sleep(1);
+        CHECK(retry.runs.load() + retry.cancels.load() == 1);
     }
 
     // A delayed submission cancelled before its due time runs as cancelled, not

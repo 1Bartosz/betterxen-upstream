@@ -1,6 +1,8 @@
 /* zlib (RFC 1950) / deflate (RFC 1951) decoder; see zlib_inflate.h. */
 #include "zlib_inflate.h"
 
+#include <new>
+
 namespace {
 
 struct Bits {
@@ -84,19 +86,68 @@ constexpr uint16_t kDistBase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65,
                                     257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
 constexpr uint8_t kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
 
+// Writes the whole output into one buffer of `size` bytes.
 struct Output {
     uint8_t* data;
     size_t size;
     size_t pos = 0;
+
+    bool put(uint8_t byte) {
+        if (pos >= size) return false;
+        data[pos++] = byte;
+        return true;
+    }
+    BxInflateResult copy(size_t distance, size_t length) {
+        if (distance > pos) return BxInflateResult::bad_data;
+        if (length > size - pos) return BxInflateResult::output_mismatch;
+        for (size_t i = 0; i < length; ++i, ++pos) data[pos] = data[pos - distance];
+        return BxInflateResult::ok;
+    }
+    size_t produced() const { return pos; }
+    uint32_t adler() const;
 };
 
-BxInflateResult codes(Bits& in, Output& out, const Huffman& lit, const Huffman& dist) {
+// Decodes a stream of any length, keeps only its first `limit` bytes at `data`, and checks
+// Adler-32 over all of it. Back-references read a 32 KiB ring of the latest output (RFC 1951:
+// distances are at most 32768), so memory does not grow with the stream (#769).
+struct PrefixOutput {
+    static constexpr size_t kWindow = 32768;
+    uint8_t* data;
+    size_t limit;
+    uint64_t total = 0;
+    uint32_t a = 1, b = 0;
+    uint32_t pending = 0;   // bytes summed since the last modulo
+    uint8_t window[kWindow];
+
+    bool put(uint8_t byte) {
+        if (total < limit) data[total] = byte;
+        window[total & (kWindow - 1)] = byte;
+        ++total;
+        a += byte;
+        b += a;
+        if (++pending == 5552) {   // largest n with no 32-bit overflow before the modulo
+            a %= 65521u;
+            b %= 65521u;
+            pending = 0;
+        }
+        return true;
+    }
+    BxInflateResult copy(size_t distance, size_t length) {
+        if (distance > total || distance > kWindow) return BxInflateResult::bad_data;
+        for (size_t i = 0; i < length; ++i) put(window[(total - distance) & (kWindow - 1)]);
+        return BxInflateResult::ok;
+    }
+    size_t produced() const { return static_cast<size_t>(total); }
+    uint32_t adler() const { return ((b % 65521u) << 16) | (a % 65521u); }
+};
+
+template<class Out>
+BxInflateResult codes(Bits& in, Out& out, const Huffman& lit, const Huffman& dist) {
     for (;;) {
         const int symbol = lit.decode(in);
         if (symbol < 0) return in.overrun ? BxInflateResult::truncated : BxInflateResult::bad_data;
         if (symbol < 256) {
-            if (out.pos >= out.size) return BxInflateResult::output_mismatch;
-            out.data[out.pos++] = static_cast<uint8_t>(symbol);
+            if (!out.put(static_cast<uint8_t>(symbol))) return BxInflateResult::output_mismatch;
             continue;
         }
         if (symbol == 256) return BxInflateResult::ok;
@@ -108,13 +159,13 @@ BxInflateResult codes(Bits& in, Output& out, const Huffman& lit, const Huffman& 
         if (ds >= 30) return BxInflateResult::bad_data;
         const size_t distance = kDistBase[ds] + in.get(kDistExtra[ds]);
         if (in.overrun) return BxInflateResult::truncated;
-        if (distance > out.pos) return BxInflateResult::bad_data;
-        if (length > out.size - out.pos) return BxInflateResult::output_mismatch;
-        for (size_t i = 0; i < length; ++i, ++out.pos) out.data[out.pos] = out.data[out.pos - distance];
+        const BxInflateResult r = out.copy(distance, length);
+        if (r != BxInflateResult::ok) return r;
     }
 }
 
-BxInflateResult fixed_block(Bits& in, Output& out) {
+template<class Out>
+BxInflateResult fixed_block(Bits& in, Out& out) {
     static Huffman lit, dist;
     static bool built = [] {
         uint8_t lengths[288];
@@ -133,7 +184,8 @@ BxInflateResult fixed_block(Bits& in, Output& out) {
     return codes(in, out, lit, dist);
 }
 
-BxInflateResult dynamic_block(Bits& in, Output& out) {
+template<class Out>
+BxInflateResult dynamic_block(Bits& in, Out& out) {
     const int hlit = static_cast<int>(in.get(5)) + 257;
     const int hdist = static_cast<int>(in.get(5)) + 1;
     const int hclen = static_cast<int>(in.get(4)) + 4;
@@ -189,17 +241,19 @@ uint32_t adler32(const uint8_t* data, size_t size) {
     return (b << 16) | a;
 }
 
+uint32_t Output::adler() const { return adler32(data, pos); }
+
 } // namespace
 
-BxInflateResult inflate_impl(const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size, size_t* produced) {
+template<class Out>
+BxInflateResult inflate_stream(const uint8_t* input, size_t input_size, Out& out, size_t* produced) {
     // RFC 1950 2.2: CMF (method 8 = deflate, window <= 32 KiB), FLG (check bits, no FDICT).
-    if (!input || input_size < 6 || (!output && output_size)) return BxInflateResult::bad_header;
+    if (!input || input_size < 6) return BxInflateResult::bad_header;
     const uint8_t cmf = input[0], flg = input[1];
     if ((cmf & 0x0F) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20)) {
         return BxInflateResult::bad_header;
     }
     Bits in{input + 2, input_size - 2};
-    Output out{output, output_size};
     for (;;) {
         const uint32_t final_block = in.get(1);
         const uint32_t type = in.get(2);
@@ -212,8 +266,9 @@ BxInflateResult inflate_impl(const uint8_t* input, size_t input_size, uint8_t* o
             if ((len ^ 0xFFFFu) != nlen) return BxInflateResult::bad_data;
             // After aligning, the bit buffer is empty: copy straight from the byte stream.
             if (len > in.size - in.pos) return BxInflateResult::truncated;
-            if (len > out.size - out.pos) return BxInflateResult::output_mismatch;
-            for (uint32_t i = 0; i < len; ++i) out.data[out.pos++] = in.data[in.pos++];
+            for (uint32_t i = 0; i < len; ++i) {
+                if (!out.put(in.data[in.pos++])) return BxInflateResult::output_mismatch;
+            }
             r = BxInflateResult::ok;
         } else if (type == 1) {
             r = fixed_block(in, out);
@@ -225,8 +280,7 @@ BxInflateResult inflate_impl(const uint8_t* input, size_t input_size, uint8_t* o
         if (r != BxInflateResult::ok) return r;
         if (final_block) break;
     }
-    if (produced) *produced = out.pos;
-    else if (out.pos != out.size) return BxInflateResult::output_mismatch;
+    if (produced) *produced = out.produced();
     // RFC 1950: the Adler-32 trailer follows the deflate data, byte-aligned, most significant first.
     in.align_to_byte();
     const size_t trailer = in.pos - static_cast<size_t>(in.count / 8);
@@ -234,16 +288,34 @@ BxInflateResult inflate_impl(const uint8_t* input, size_t input_size, uint8_t* o
     const uint8_t* t = in.data + trailer;
     const uint32_t expected = (static_cast<uint32_t>(t[0]) << 24) | (static_cast<uint32_t>(t[1]) << 16) |
                               (static_cast<uint32_t>(t[2]) << 8) | t[3];
-    return adler32(output, out.pos) == expected ? BxInflateResult::ok : BxInflateResult::bad_checksum;
+    return out.adler() == expected ? BxInflateResult::ok : BxInflateResult::bad_checksum;
 }
 
 BxInflateResult bx_zlib_inflate(const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size) {
-    return inflate_impl(input, input_size, output, output_size, nullptr);
+    if (!output && output_size) return BxInflateResult::bad_header;
+    Output out{output, output_size};
+    size_t produced = 0;
+    const BxInflateResult r = inflate_stream(input, input_size, out, &produced);
+    if (r == BxInflateResult::ok && produced != output_size) return BxInflateResult::output_mismatch;
+    return r;
 }
 
 BxInflateResult bx_zlib_inflate_any(const uint8_t* input, size_t input_size, uint8_t* output, size_t capacity, size_t* produced) {
     *produced = 0;
-    return inflate_impl(input, input_size, output, capacity, produced);
+    if (!output && capacity) return BxInflateResult::bad_header;
+    Output out{output, capacity};
+    return inflate_stream(input, input_size, out, produced);
+}
+
+BxInflateResult bx_zlib_inflate_prefix(const uint8_t* input, size_t input_size, uint8_t* output, size_t prefix_size,
+                                       size_t* produced) {
+    *produced = 0;
+    if (!output && prefix_size) return BxInflateResult::bad_header;
+    auto* out = new (std::nothrow) PrefixOutput{output, prefix_size};
+    if (!out) return BxInflateResult::output_mismatch;
+    const BxInflateResult r = inflate_stream(input, input_size, *out, produced);
+    delete out;
+    return r;
 }
 
 const char* bx_inflate_result_name(BxInflateResult result) {

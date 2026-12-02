@@ -243,7 +243,8 @@ struct BxTextureUploads {
     ID3D12GraphicsCommandList* list;
     ID3D12Fence* fence;
     UINT64 value;
-    bool recorded;   // set when a copy was recorded on `list`
+    bool recorded;               // set when a copy was recorded on `list`
+    ID3D12CommandQueue* queue;   // the submitting queue: texture memory is mapped on it first
 };
 /* The resource a view of `host` should read so that it sees the texture's contents in title memory
    (placed_x.cpp, #745): for a texture placed in title memory, a copy of its host texture filled
@@ -252,6 +253,9 @@ struct BxTextureUploads {
    backed-off interval); `host` itself for everything else, without `uploads`, and until a copy
    has been recorded (failures are logged). */
 ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads* uploads);
+/* Before a title's GPU copy or resolve writes `host` (a host resource): a texture whose memory is
+   mapped at first use (placed_x.cpp, #782) gets it now, so the write is kept. */
+void bx_xbox_texture_memory_for_write(ID3D12Resource* host);
 
 /* Logs a host call that failed (`host_call_failed`), so a refusal is never silent. */
 void bx_xbox_log_host_failure(const char* iface, const char* method, HRESULT hr);
@@ -477,6 +481,9 @@ void bx_xbox_placed_note_submission();
 /* Command-list slots whose structures carry interface pointers, unwrapped before the host call.
    The Xbox ResourceBarrier also returns the actions it took; 0 is returned. */
 UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, const D3D12_RESOURCE_BARRIER* barriers);
+void STDMETHODCALLTYPE bx_xbox_list_copy_resource(void* self, ID3D12Resource* dst, ID3D12Resource* src);
+void STDMETHODCALLTYPE bx_xbox_list_resolve_subresource(void* self, ID3D12Resource* dst, UINT dst_sub, ID3D12Resource* src,
+                                                        UINT src_sub, DXGI_FORMAT format);
 void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
                                                         UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
                                                         const D3D12_BOX* box);

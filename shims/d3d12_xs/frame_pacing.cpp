@@ -31,7 +31,9 @@ constexpr UINT kScheduleDisableSignal = 0x1;
 constexpr UINT kWaitAll = 0x1;
 constexpr UINT kWaitProcessTokenOnTimeout = 0x2;
 constexpr UINT kIntervalFlag60FpsPlus = 0x1;
+// D3D12XBOX_SIGNALED_OBJECT_INDEX_NONE / _PRIMARY (authorized GDK header d3d12_xs.h).
 constexpr UINT kSignaledNone = 0xFFFFFFFF;
+constexpr UINT kSignaledPrimary = 0xFFFFFFFE;
 constexpr UINT kInfinite = 0xFFFFFFFF;
 
 struct Scheduled {
@@ -203,8 +205,11 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_wait_frame_event_x(void*, UINT type, UI
                                                 timeout_ms == kInfinite ? INFINITE : timeout_ms);
     const bool satisfied = result < WAIT_OBJECT_0 + 1 + ancillary;
     if (waits && waits->pSignaledObjectIndex) {
-        *waits->pSignaledObjectIndex = satisfied && !(flags & kWaitAll) && result > WAIT_OBJECT_0
-            ? result - WAIT_OBJECT_0 - 1 : kSignaledNone;
+        // WaitFrameEventX reference: NONE when the wait timed out, PRIMARY when the frame event
+        // itself was signalled (a satisfied WAIT_ALL included), otherwise the index of the first
+        // signalled ancillary object (#772).
+        *waits->pSignaledObjectIndex = !satisfied ? kSignaledNone
+            : result == WAIT_OBJECT_0 ? kSignaledPrimary : result - WAIT_OBJECT_0 - 1;
     }
     if (type == kOrigin && token && (satisfied || (flags & kWaitProcessTokenOnTimeout))) {
         std::lock_guard<std::mutex> guard(g_lock);

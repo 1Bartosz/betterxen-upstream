@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <new>
 #include <unordered_map>
@@ -24,10 +25,22 @@ public:
         size_t workers = 0;
         bool serial_running = false;
         bool closed = false;
+        // Delayed callbacks wait here, by due time, and enter the FIFO when due (#775). In the
+        // GDK the delay elapses before the callback is submitted, so a callback submitted later
+        // without a delay runs first; holding a delayed task at the FIFO's head instead blocked
+        // every later callback of the port for the whole delay.
+        std::multimap<uint64_t, std::unique_ptr<Task>> delayed;
+        PTP_TIMER timer = nullptr;
+        QueueRef timer_owner;   // keeps the queue alive while delayed tasks wait
 
         Lane(Queue* owner, DispatchMode mode) : owner(owner), mode(mode) {}
 
         ~Lane() {
+            // The last reference can be dropped inside the timer callback, so do not wait for it.
+            if (timer) {
+                SetThreadpoolTimer(timer, nullptr, 0, 0);
+                CloseThreadpoolTimer(timer);
+            }
             if (worker) CloseThreadpoolWork(worker);
             while (first) pop();
         }
@@ -36,6 +49,10 @@ public:
             if (mode == DispatchMode::parallel || mode == DispatchMode::serialized) {
                 worker = CreateThreadpoolWork(run_worker, this, nullptr);
                 if (!worker) return HRESULT_FROM_WIN32(GetLastError());
+            }
+            if (mode != DispatchMode::immediate) {
+                timer = CreateThreadpoolTimer(on_timer, this, nullptr);
+                if (!timer) return HRESULT_FROM_WIN32(GetLastError());
             }
             return S_OK;
         }
@@ -52,6 +69,21 @@ public:
                 task->run(owner->shared_from_this());
                 return true;
             }
+            if (task->due_ms != 0 && GetTickCount64() < task->due_ms && !closed) {
+                const uint64_t due_ms = task->due_ms;
+                const bool earliest = delayed.empty() || due_ms < delayed.begin()->first;
+                delayed.emplace(due_ms, std::move(task));
+                if (!timer_owner) timer_owner = owner->shared_from_this();
+                if (earliest) arm_timer_locked();
+                return true;
+            }
+            task->due_ms = 0;
+            enqueue_locked(std::move(task));
+            return true;
+        }
+
+        // Appends a due task to the FIFO and starts a worker for it. The caller holds `mutex`.
+        void enqueue_locked(std::unique_ptr<Task> task) {
             auto* tail = task.get();
             (last ? last->next : first) = std::move(task);
             last = tail;
@@ -59,7 +91,45 @@ public:
 
             if (mode == DispatchMode::parallel) schedule();
             schedule_serial();
-            return true;
+        }
+
+        // Moves every due delayed task (or, with `all`, every delayed task) into the FIFO, in
+        // due order. The caller holds `mutex`.
+        void release_delayed_locked(bool all) {
+            const uint64_t now = GetTickCount64();
+            while (!delayed.empty() && (all || delayed.begin()->first <= now)) {
+                auto task = std::move(delayed.begin()->second);
+                delayed.erase(delayed.begin());
+                task->due_ms = 0;
+                enqueue_locked(std::move(task));
+            }
+        }
+
+        // Points the timer at the earliest delayed task. The caller holds `mutex`.
+        void arm_timer_locked() {
+            if (!timer) return;   // immediate lanes (and composite queues) hold no delayed tasks
+            if (delayed.empty()) {
+                SetThreadpoolTimer(timer, nullptr, 0, 0);
+                return;
+            }
+            const uint64_t now = GetTickCount64();
+            const uint64_t left = delayed.begin()->first > now ? delayed.begin()->first - now : 0;
+            // A negative FILETIME is relative, in 100 ns units.
+            const int64_t relative = -static_cast<int64_t>(std::max<uint64_t>(left, 1) * 10000);
+            FILETIME due{static_cast<DWORD>(relative & 0xFFFFFFFF), static_cast<DWORD>(relative >> 32)};
+            SetThreadpoolTimer(timer, &due, 0, 0);
+        }
+
+        static void CALLBACK on_timer(PTP_CALLBACK_INSTANCE, void* context, PTP_TIMER) {
+            auto& lane = *static_cast<Lane*>(context);
+            QueueRef keep;   // released after the lock, since it may destroy the lane
+            {
+                std::lock_guard lock(lane.mutex);
+                keep = lane.timer_owner;
+                lane.release_delayed_locked(false);
+                lane.arm_timer_locked();
+                if (lane.delayed.empty()) lane.timer_owner.reset();
+            }
         }
 
         void schedule() {
@@ -83,8 +153,8 @@ public:
             }
         }
 
-        // FIFO: the head holds the lane until it is due, so a later task never
-        // overtakes a delayed one. Wait only until that deadline, never spin.
+        // Tasks enter the FIFO only when due (delayed ones through `delayed`), so the head is
+        // normally due already; the wait below is kept for safety and never spins.
         std::chrono::steady_clock::time_point head_due() const {
             const uint64_t now = GetTickCount64();
             const uint64_t left = first->due_ms > now ? first->due_ms - now : 0;
@@ -106,6 +176,10 @@ public:
 
         void close(const QueueRef& queue) {
             std::unique_lock lock(mutex);
+            // Delayed tasks join the FIFO, so closing drains or cancels them as it does the rest.
+            release_delayed_locked(true);
+            arm_timer_locked();
+            timer_owner.reset();   // the caller holds its own reference
             closed = true;
             ready.notify_all();
             if (mode != DispatchMode::manual) return;

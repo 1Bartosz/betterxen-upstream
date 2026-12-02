@@ -197,8 +197,11 @@ bool check_physical_pages() {
     ULONG_PTR part_pages[2]{};
     CHECK(XMemAllocatePhysicalPages(kXMemGpuOptimalBandwidthRequired, &two, part_pages));
     CHECK(XMemMapPhysicalPages(part, 2, part_pages) == part);
+    // A slot is mapped on its first touch (#754): until then it is still the placeholder.
+    CHECK(state_of(part) == MEM_RESERVE && state_of(part + kPage) == MEM_RESERVE);
     part[kPage + 5] = 0x6c;
-    CHECK(part[kPage + 5] == 0x6c && state_of(part) == MEM_COMMIT);
+    CHECK(part[kPage + 5] == 0x6c && state_of(part + kPage) == MEM_COMMIT && state_of(part) == MEM_RESERVE);
+    CHECK(part[5] == 0 && state_of(part) == MEM_COMMIT);
     CHECK(state_of(region + 2 * kPage) == MEM_RESERVE);
     // Replacing a range that is not a placeholder fails.
     CHECK(!XMemVirtualAlloc(part, kPage, MEM_RESERVE | kMemReplacePlaceholder | kMem64KPages, kXMemMappable,

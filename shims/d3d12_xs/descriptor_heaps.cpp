@@ -15,6 +15,7 @@
 #include "xbox_facade.h"
 
 #include "console_pipelines.h"
+#include "title_memory.h"
 
 #include <atomic>
 #include <cstdio>
@@ -274,11 +275,7 @@ namespace {
 
 /* How much of the title memory at `address` is readable, up to `limit` bytes. */
 UINT64 readable_extent(D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 limit) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info))) return 0;
-    if (info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
-    const UINT64 end = reinterpret_cast<UINT64>(info.BaseAddress) + info.RegionSize;
-    return end - address < limit ? end - address : limit;
+    return bx_title_memory_readable_extent(address, limit);
 }
 
 /* A root CBV or SRV. A root buffer has no size (a console shader reads it unchecked), so plain

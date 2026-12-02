@@ -379,6 +379,10 @@ ID3DBlob* widen(const void* blob, size_t size) {
 
 } // namespace
 
+bool bx_console_compile_hlsl(const char* source, bool pixel, std::vector<uint8_t>& out, std::string& why) {
+    return compile(reinterpret_cast<const uint8_t*>(source), std::strlen(source), pixel, out, why);
+}
+
 bool bx_console_shaders_enabled() {
     static const bool enabled = [] {
         const bool on = env_is_one("BX_CONSOLE_SHADERS");
@@ -436,6 +440,7 @@ struct BxConsolePipeline {
     size_t vs_at = SIZE_MAX, ps_at = SIZE_MAX, layout_at = SIZE_MAX, rt_at = SIZE_MAX, ds_at = SIZE_MAX;
     std::vector<uint8_t> vs_code, ps_code; // the title's stages
     std::vector<D3D12_INPUT_ELEMENT_DESC> title_elements;
+    std::vector<std::pair<std::string, UINT>> title_semantics;   // each element's semantic name and index
 
     std::mutex lock;
     enum class State { Untried, Ready, Failed } state = State::Untried;
@@ -453,6 +458,83 @@ struct BxConsolePipeline {
         if (device) device->Release();
     }
 };
+
+/* One element of a shader's input signature (DXBC ISGN or ISG1 chunk). */
+struct SignatureInput {
+    std::string name;
+    UINT index = 0;
+    UINT system_value = 0;
+    UINT reg = 0;
+};
+
+/* The input signature of a shader container, or false if it has none (or it is malformed). */
+bool input_signature(const std::vector<uint8_t>& code, std::vector<SignatureInput>* out) {
+    auto u32 = [&](size_t at, uint32_t* v) {
+        if (at + 4 > code.size()) return false;
+        std::memcpy(v, &code[at], 4);
+        return true;
+    };
+    uint32_t chunks = 0;
+    if (code.size() < 32 || std::memcmp(code.data(), "DXBC", 4) != 0 || !u32(28, &chunks)) return false;
+    for (uint32_t c = 0; c < chunks; ++c) {
+        uint32_t at = 0, size = 0;
+        if (!u32(32 + 4 * c, &at) || !u32(at + 4, &size) || at + 8ull + size > code.size()) return false;
+        const bool v1 = std::memcmp(&code[at], "ISG1", 4) == 0;
+        if (!v1 && std::memcmp(&code[at], "ISGN", 4) != 0) continue;
+        const size_t base = at + 8, stride = v1 ? 32 : 24;
+        uint32_t count = 0;
+        if (!u32(base, &count) || 8 + count * stride > size) return false;
+        out->clear();
+        for (uint32_t i = 0; i < count; ++i) {
+            const size_t e = base + 8 + i * stride + (v1 ? 4 : 0);   // ISG1 begins each element with its stream
+            uint32_t name = 0, index = 0, sv = 0, reg = 0;
+            if (!u32(e, &name) || !u32(e + 4, &index) || !u32(e + 8, &sv) || !u32(e + 16, &reg) || name >= size) return false;
+            const char* text = reinterpret_cast<const char*>(&code[base + name]);
+            const size_t len = strnlen(text, size - name);
+            if (len == size - name) return false;
+            out->push_back({std::string(text, len), index, sv, reg});
+        }
+        return true;
+    }
+    return false;
+}
+
+/*
+ * The host input layout of a translated pipeline. The translated vertex shader reads its fetched
+ * attributes as ATTR<r>, r being the input register (attribute r is in v[4 + 4r] on the console).
+ * Direct3D 12 links input elements to vertex-shader inputs by semantic name (case-insensitive) and
+ * index, not by their order in the layout, so each register gets the title's element whose semantic
+ * is the one the shader's input signature gives that register. A container without a signature
+ * keeps the elements in layout order. Returns why the pipeline cannot be drawn, or "".
+ */
+std::string bind_inputs(BxConsolePipeline& p, unsigned fetch) {
+    std::vector<SignatureInput> signature;
+    if (!input_signature(p.vs_code, &signature)) {
+        p.elements.assign(p.title_elements.begin(), p.title_elements.begin() + fetch);
+        return {};
+    }
+    p.elements.clear();
+    for (unsigned r = 0; r < fetch; ++r) {
+        const SignatureInput* input = nullptr;
+        for (const SignatureInput& s : signature) {
+            if (s.reg == r && s.system_value == 0) input = &s;
+        }
+        if (!input) return "the vertex shader fetches input register " + std::to_string(r) + ", which its signature does not name";
+        size_t k = 0;
+        while (k < p.title_semantics.size() && !(p.title_semantics[k].second == input->index &&
+                                                  _stricmp(p.title_semantics[k].first.c_str(), input->name.c_str()) == 0)) {
+            ++k;
+        }
+        if (k == p.title_semantics.size()) {
+            return "the input layout has no element for the vertex shader's " + input->name + std::to_string(input->index);
+        }
+        D3D12_INPUT_ELEMENT_DESC e = p.title_elements[k];
+        e.SemanticIndex = r;
+        p.elements.push_back(e);
+    }
+    return {};
+}
+
 
 std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* device, const std::vector<uint8_t>& stream,
                                                               const std::vector<size_t>& stage_offsets,
@@ -513,6 +595,7 @@ std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* devi
             // The translated vertex shader names its inputs ATTR<k> in element order. The title's
             // semantic names are not kept: their strings need not outlive the creation call.
             D3D12_INPUT_ELEMENT_DESC e = layout.pInputElementDescs[k];
+            p->title_semantics.emplace_back(e.SemanticName ? e.SemanticName : "", e.SemanticIndex);
             e.SemanticName = "ATTR";
             e.SemanticIndex = k;
             e.Format = bx_host_format(e.Format);
@@ -612,7 +695,7 @@ void prepare(BxConsolePipeline* p) {
                               p->title_elements.size());
                 why = text;
             } else {
-                p->elements.assign(p->title_elements.begin(), p->title_elements.begin() + fetch);
+                why = bind_inputs(*p, fetch);
             }
         }
         if (compiled && why.empty()) {

@@ -74,7 +74,7 @@ fn usage_text() -> &'static str {
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
        bx-cli shader translate <vs> <ps> --out <dir> [--root <layout>]   Translate a console VS/PS pair to HLSL (gfx10-translate); <layout> is the root signature's parameters, e.g. T,S:0:0,C2:1:0,B:2:0[,mem]\n\
        bx-cli shader coverage <dir>          Rank what blocks translation across a folder of *_VS.* / *_PS.* shaders\n\
-       bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>] [--ghidra-results <dir>]   Remember where the target build, the GDK and the target build's Ghidra results are on this machine (saved outside the repository); --find searches the home folder for them\n\
+       bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>] [--ghidra-results <dir>] [--dxc-dir <dir>]   Remember where the target build, the GDK, the target build's Ghidra results and open-source DXC are on this machine (saved outside the repository); --find searches the home folder for them\n\
        bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, the Ghidra results, disk space. Fails if anything is missing\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
        bx-cli report <log.jsonl>...          Run report per log (one log = one run), then a summary with blocker signatures\n\
@@ -245,6 +245,7 @@ fn local_setting(env_name: &str, key: &str, config: &BTreeMap<String, String>) -
 const TARGET_EXE_KEY: &str = "target_exe";
 const GDK_ROOT_KEY: &str = "gdk_root";
 const GHIDRA_RESULTS_KEY: &str = "ghidra_results";
+const DXC_DIR_KEY: &str = "dxc_dir";
 
 /// The static-analysis results of the target build, recognised by structure: a folder with the
 /// run's `RUN_REPORT.md`, a `decompiled/` folder, and `exports/<program>/` folders each holding a
@@ -580,6 +581,7 @@ fn cmd_setup(args: &[String]) -> ExitCode {
             "--target-exe" => (TARGET_EXE_KEY, check_target_exe),
             "--gdk-root" => (GDK_ROOT_KEY, check_gdk_root),
             "--ghidra-results" => (GHIDRA_RESULTS_KEY, check_ghidra_results),
+            "--dxc-dir" => (DXC_DIR_KEY, check_dxc_dir),
             other => {
                 eprintln!("error: unknown argument: {other}");
                 return ExitCode::FAILURE;
@@ -624,6 +626,7 @@ fn cmd_setup(args: &[String]) -> ExitCode {
         "  Ghidra results: {}",
         state(GHIDRA_RESULTS_KEY, check_ghidra_results)
     );
+    println!("  DXC          : {}", state(DXC_DIR_KEY, check_dxc_dir));
     println!("They are kept outside the repository. Run `bx-cli preflight` to check everything.");
     ExitCode::SUCCESS
 }
@@ -666,6 +669,22 @@ fn check_ghidra_for_target(results: Option<&str>, target: Option<&str>) -> Resul
             Err("the results do not cover the configured target build's executable".to_owned())
         }
         None => Err("cannot be matched: the target build is not set".to_owned()),
+    }
+}
+
+/// Open-source DXC: the setting must be a folder that contains a PC `dxcompiler.dll`
+/// exporting `DxcCreateInstance`.
+fn check_dxc_dir(value: Option<&str>) -> Result<String, String> {
+    let dir = value.filter(|v| !v.is_empty()).ok_or(
+        "not set (optional; GDK dxcompiler.dll used as fallback, or run `bx-cli setup --dxc-dir <folder with dxcompiler.dll>`)",
+    )?;
+    let path = Path::new(dir);
+    if !path.is_dir() {
+        return Err("the saved path is not a folder".to_owned());
+    }
+    match gdk_libs::find_dxc(path) {
+        Some(_) => Ok("present (dxcompiler.dll found)".to_owned()),
+        None => Err("no PC dxcompiler.dll exporting DxcCreateInstance under it".to_owned()),
     }
 }
 
@@ -1623,8 +1642,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut abs_shims = fs::canonicalize(&shims_dir).unwrap_or(shims_dir);
     let abs_exe = fs::canonicalize(&exe).unwrap_or(exe);
 
-    // The GDK's texture libraries (gdk_libs.rs, ADR 0010): staged for the configured target
-    // build, or with --gdk-libraries, from the GDK configured on this machine.
+    // Runtime texture and shader-compiler libraries (gdk_libs.rs, ADR 0010): staged for the
+    // configured target build, or with --gdk-libraries. Open-source DXC (`--dxc-dir` /
+    // `BX_DXC_DIR`) takes precedence for `dxcompiler.dll`, with the GDK as fallback.
     let config = local_config_path()
         .map(|p| read_local_config(&p))
         .unwrap_or_default();
@@ -1634,31 +1654,45 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut staged_bcpack: Option<PathBuf> = None;
     let mut gdk_shims_dir: Option<PathBuf> = None;
     if gdk_libraries.unwrap_or(is_target) {
-        match local_setting("BX_GDK_ROOT", GDK_ROOT_KEY, &config) {
-            Some(root) => {
-                let libs = gdk_libs::find(Path::new(&root));
-                let out = env::temp_dir().join(format!("bx-gdk-shims-{}", std::process::id()));
-                match gdk_libs::merge_shims(&abs_shims, &libs, &out) {
-                    Ok(bcpack) => {
-                        let state = |found: bool| if found { "staged" } else { "not found" };
-                        diag(format_args!(
-                            "bx-cli: GDK libraries: XG {}, BCPack {}, DXC {}",
-                            state(libs.xg.is_some()),
-                            state(bcpack.is_some()),
-                            state(libs.dxc.is_some())
-                        ));
-                        staged_bcpack = bcpack;
-                        abs_shims = out.clone();
-                        gdk_shims_dir = Some(out);
-                    }
-                    Err(e) => diag(format_args!(
-                        "warning: GDK texture libraries not staged: {e}"
-                    )),
+        let dxc_dir = local_setting("BX_DXC_DIR", DXC_DIR_KEY, &config);
+        let gdk_root = local_setting("BX_GDK_ROOT", GDK_ROOT_KEY, &config);
+        if dxc_dir.is_none() && gdk_root.is_none() {
+            diag(
+                "warning: GDK texture libraries and DXC not staged: neither GDK nor DXC configured (bx-cli setup --find / --dxc-dir)",
+            );
+        } else {
+            let libs = gdk_libs::resolve(
+                dxc_dir.as_deref().map(Path::new),
+                gdk_root.as_deref().map(Path::new),
+            );
+            let dxc_from_oss = dxc_dir
+                .as_deref()
+                .is_some_and(|dir| libs.dxc.as_ref().is_some_and(|p| p.starts_with(dir)));
+            let out = env::temp_dir().join(format!("bx-gdk-shims-{}", std::process::id()));
+            match gdk_libs::merge_shims(&abs_shims, &libs, &out) {
+                Ok(bcpack) => {
+                    let state = |found: bool| if found { "staged" } else { "not found" };
+                    let dxc_state = if libs.dxc.is_none() {
+                        "not found"
+                    } else if dxc_from_oss {
+                        "staged (open-source)"
+                    } else {
+                        "staged (GDK fallback)"
+                    };
+                    diag(format_args!(
+                        "bx-cli: runtime libraries: XG {}, BCPack {}, DXC {}",
+                        state(libs.xg.is_some()),
+                        state(bcpack.is_some()),
+                        dxc_state
+                    ));
+                    staged_bcpack = bcpack;
+                    abs_shims = out.clone();
+                    gdk_shims_dir = Some(out);
                 }
+                Err(e) => diag(format_args!(
+                    "warning: GDK texture libraries not staged: {e}"
+                )),
             }
-            None => diag(
-                "warning: GDK texture libraries not staged: no GDK configured (bx-cli setup --find)",
-            ),
         }
     }
     struct RemoveOnDrop(Option<PathBuf>);
@@ -3085,15 +3119,49 @@ sub setup_bottle_wineprefix {
             "free space is measurable for an existing folder"
         );
 
+        // Open-source DXC: unset, not a folder, folder without dxcompiler.dll, folder with valid PE32+ dxcompiler.dll.
+        assert!(check_dxc_dir(None).unwrap_err().contains("not set"));
+        assert!(
+            check_dxc_dir(pe.to_str())
+                .unwrap_err()
+                .contains("not a folder")
+        );
+        let dxc_dir = dir.join("dxc");
+        fs::create_dir_all(&dxc_dir).unwrap();
+        assert!(
+            check_dxc_dir(dxc_dir.to_str())
+                .unwrap_err()
+                .contains("no PC dxcompiler.dll")
+        );
+        let mut fake_dxc = vec![0u8; 0x200];
+        fake_dxc[0..2].copy_from_slice(b"MZ");
+        fake_dxc[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        fake_dxc[0x40..0x44].copy_from_slice(b"PE\0\0");
+        fake_dxc[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        fake_dxc[0x54..0x56].copy_from_slice(&240u16.to_le_bytes());
+        fake_dxc[0x58..0x5A].copy_from_slice(&0x020Bu16.to_le_bytes());
+        fake_dxc[0x58 + 108..0x58 + 112].copy_from_slice(&16u32.to_le_bytes());
+        fake_dxc.extend_from_slice(b"DxcCreateInstance\0");
+        fs::write(dxc_dir.join("dxcompiler.dll"), &fake_dxc).unwrap();
+        assert!(check_dxc_dir(dxc_dir.to_str()).unwrap().contains("found"));
+
         // Local settings: written, read back, unknown keys kept, comments ignored; the
         // environment variable wins over the saved value.
         let conf = dir.join("conf/local.conf");
         let mut values = BTreeMap::new();
         values.insert(TARGET_EXE_KEY.to_owned(), pe.to_string_lossy().into_owned());
+        values.insert(
+            DXC_DIR_KEY.to_owned(),
+            dxc_dir.to_string_lossy().into_owned(),
+        );
         values.insert("future_key".to_owned(), "kept".to_owned());
         write_local_config(&conf, &values).unwrap();
         let read = read_local_config(&conf);
         assert_eq!(read, values);
+        assert_eq!(
+            local_setting("BX_TEST_UNSET_VARIABLE_FOR_PREFLIGHT", DXC_DIR_KEY, &read).as_deref(),
+            dxc_dir.to_str()
+        );
         assert!(
             fs::read_to_string(&conf)
                 .unwrap()

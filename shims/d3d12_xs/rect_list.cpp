@@ -22,6 +22,7 @@
  * loops are not emulated.
  */
 #include "xbox_facade.h"
+#include "title_memory.h"
 
 #include <atomic>
 #include <cstdio>
@@ -52,17 +53,7 @@ std::unordered_map<const void*, ListState> g_lists;
 std::unordered_map<const void*, std::vector<Element>> g_layouts;   // host pipeline -> input elements
 
 bool readable(uint64_t address, uint64_t size) {
-    uint64_t cursor = address;
-    const uint64_t end = address + size;
-    while (cursor < end) {
-        MEMORY_BASIC_INFORMATION region{};
-        if (!VirtualQuery(reinterpret_cast<void*>(cursor), &region, sizeof(region)) || region.State != MEM_COMMIT ||
-            (region.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
-            return false;
-        }
-        cursor = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
-    }
-    return true;
+    return bx_title_memory_present(address, size);
 }
 
 /* Space for generated vertices: one upload buffer used as a ring. A position is reused after the

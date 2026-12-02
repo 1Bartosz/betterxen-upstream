@@ -10,6 +10,12 @@ Guest execution uses original, purpose-built test programs. Commercial Xbox game
 remains unsupported.
 
 ### Added
+- **Console compute shader translation and lazy dispatch compilation (#746, #755).**
+  - `gfx10-translate` adds `Stage::Compute` (`translate_compute_rooted`, `translate_compute_blob_rooted`): ACO compute entry ABI (`s4` root base, `SV_GroupID`, `SV_GroupThreadID`, `SV_GroupIndex`), `ACCC`/`FSPX` v1 section-6 code extraction and `PSV0` `[numthreads]` parsing, UAV buffer/image stores (`buffer_store_*`, `global_load`/`store_*`, `image_store`), buffer atomics (`buffer_atomic_*` including `glc` return values), groupshared LDS (`ds_read_*`/`ds_write_*`, `s_barrier`), and `groupshared`-backed Wave64-on-Wave32 emulation (`v_mbcnt`, `v_readlane`, `v_readfirstlane`, `v_permlane*16`, `s_bcnt1`/`s_ff1`/`s_flbit`, `v_cmp_class_f16`, and 64-bit wave ballots/reductions).
+  - `abi/include/bx_shader_bridge.h`, `abi/defs/bx_shader_bridge.def`, and `dxbc-accc` (`bx_shader_bridge.dll`) add `bx_shader_translate_compute_rooted` and `bx_shader_free_compute_translation`.
+  - `d3d12_xs.dll` retains refused console compute pipelines (`CreateComputePipelineState`, `CreateComputePipelineStateX`, and CS streams in `CreatePipelineState`) when `BX_CONSOLE_SHADERS=1`, widens root signatures with UAV descriptor ranges, tracks compute descriptor tables and UAV view markers (`CreateUnorderedAccessView`, `CreatePlacedUnorderedAccessViewX`, `CreatePlacedRawUnorderedAccessViewX`), handles plain-memory compute root CBVs/SRVs (`SetComputeRootConstantBufferView`/`SetComputeRootShaderResourceView`), compiles translated HLSL (`cs_6_0`, disk-cached) lazily at first `Dispatch`/`DispatchX`/`ExecuteIndirect`, and populates `[numthreads]` for `DispatchX(USE_THREAD_DIMENSIONS)`.
+  - `docs/research/console-shader-abi.md` documents the ACO compute entry register ABI.
+  - Tests: `gfx10-translate` compute unit/integration tests, `dxbc-accc` C ABI compute test, updated `test_shim_exports`, and new `test_d3d12_console_compute` (verified live on Apple Silicon D3DMetal across synthetic cases and all 8 ACCC-only corpus compute kernels).
 - **Ghidra first: unimplemented calls name their callers, and `bx-cli ghidra` finds the function.**
   - `runtime_veh` logs a `stub_caller` event once for each unimplemented call (signature, stub, direct caller): the stub, its caller and one more frame, as `module+offset`. The stub's own event is unchanged, so report signatures don't change.
   - `bx-cli report` lists those caller chains under each unimplemented call.

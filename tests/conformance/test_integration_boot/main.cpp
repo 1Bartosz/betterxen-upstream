@@ -741,10 +741,11 @@ void* stage_xg_xs() {
     uint32_t mode_a = 0, mode_b = 0;
     const HRESULT hr_a = XGSuggestSwizzleMode(&desc, 0, &mode_a);
     const HRESULT hr_b = XGSuggestSwizzleMode(&desc, 0, &mode_b);
-    if (hr_a == S_OK && hr_b == S_OK && mode_a == kXgLayoutSwizzleLinear && mode_b == mode_a) {
-        checkpoint("xg_xs_swizzle_mode", Status::Pass, "XGSuggestSwizzleMode suggests linear and is deterministic (layout=0x%x)", mode_a);
+    // The GDK's XG suggests SW_4KB_S (0x105) for this 256x256 RGBA8 texture.
+    if (hr_a == S_OK && hr_b == S_OK && mode_a == 0x105u && mode_b == mode_a) {
+        checkpoint("xg_xs_swizzle_mode", Status::Pass, "XGSuggestSwizzleMode suggests 4KB_S and is deterministic (layout=0x%x)", mode_a);
     } else {
-        checkpoint("xg_xs_swizzle_mode", Status::Fail, "XGSuggestSwizzleMode hr=0x%08lx/0x%08lx layout=0x%x then 0x%x, expected linear",
+        checkpoint("xg_xs_swizzle_mode", Status::Fail, "XGSuggestSwizzleMode hr=0x%08lx/0x%08lx layout=0x%x then 0x%x, expected 0x105 (4KB_S)",
                    static_cast<unsigned long>(hr_a), static_cast<unsigned long>(hr_b), mode_a, mode_b);
     }
 

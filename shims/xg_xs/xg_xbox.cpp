@@ -767,8 +767,11 @@ __declspec(dllexport) HRESULT WINAPI XGSuggestSwizzleMode(const XgResourceDesc* 
         *layout = kLayoutSwizzleLinear;
         return S_OK;
     }
+    // Colour textures: SW_4KB_S (0x105), the mode the GDK's PC xg_xs.dll suggests for 2D colour
+    // textures from 4x4 up to 1920x1080, one mip or a full chain, 4 KB or default alignment
+    // (measured against that library; #790). Depth/stencil keeps the stencil-capable mode.
     FormatInfo fi{1, 1, 0};
-    const uint32_t mode = format_info(desc->Format, &fi) && fi.stencil ? 8u : kSwizzleMode64KbS;
+    const uint32_t mode = format_info(desc->Format, &fi) && fi.stencil ? 8u : 5u;
     *layout = kLayoutSwizzleFlag | mode;
     return S_OK;
 }

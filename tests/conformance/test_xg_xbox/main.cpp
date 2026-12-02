@@ -343,8 +343,9 @@ void test_refusals_and_suggest(SuggestFn suggest) {
     }
     check(g_create(nullptr, &c) == E_INVALIDARG && g_create(&d, nullptr) == E_INVALIDARG, "null arguments");
     uint32_t layout = 0;
-    check(suggest && suggest(&d, 0, &layout) == S_OK && layout == kLayout64KbS,
-          "a 2D colour texture is suggested as 64KB_S");
+    // The GDK's XG suggests SW_4KB_S (0x105) for 2D colour textures (measured, #790).
+    check(suggest && suggest(&d, 0, &layout) == S_OK && layout == 0x105u,
+          "a 2D colour texture is suggested as 4KB_S, as the GDK's XG suggests");
 }
 
 }  // namespace

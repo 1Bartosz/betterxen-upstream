@@ -477,6 +477,27 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_
 void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region_x(void* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
                                                           UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
                                                           const D3D12_BOX* box, UINT flags);
+
+/* The same unwrap as ResourceBarrier, for structures a plain forward would pass through.
+   Interface pointers become the hosted object, descriptor handles and GPU addresses are
+   translated. CreateStateObject is not here: its subobject payloads are untyped. */
+void STDMETHODCALLTYPE bx_xbox_list_barrier(void* self, UINT32 count, const D3D12_BARRIER_GROUP* groups);
+void STDMETHODCALLTYPE bx_xbox_list_begin_render_pass(void* self, UINT count,
+                                                      const D3D12_RENDER_PASS_RENDER_TARGET_DESC* render_targets,
+                                                      const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* depth_stencil,
+                                                      D3D12_RENDER_PASS_FLAGS flags);
+void STDMETHODCALLTYPE bx_xbox_list_dispatch_rays(void* self, const D3D12_DISPATCH_RAYS_DESC* desc);
+void STDMETHODCALLTYPE bx_xbox_list_build_raytracing_acceleration_structure(
+    void* self, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC* desc, UINT post_count,
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC* post);
+void STDMETHODCALLTYPE bx_xbox_list_emit_raytracing_postbuild_info(
+    void* self, const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC* desc, UINT source_count,
+    const D3D12_GPU_VIRTUAL_ADDRESS* sources);
+void STDMETHODCALLTYPE bx_xbox_list_write_buffer_immediate(void* self, UINT count,
+                                                           const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER* params,
+                                                           const D3D12_WRITEBUFFERIMMEDIATE_MODE* modes);
+void STDMETHODCALLTYPE bx_xbox_list_so_set_targets(void* self, UINT start, UINT count,
+                                                   const D3D12_STREAM_OUTPUT_BUFFER_VIEW* views);
 }
 
 #include "xbox_tables_generated.h"

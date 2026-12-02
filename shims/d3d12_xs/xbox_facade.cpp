@@ -24,6 +24,30 @@ Entry* g_entries = nullptr;
 size_t g_count = 0;
 size_t g_capacity = 0;
 
+void translate_ending_access(D3D12_RENDER_PASS_ENDING_ACCESS* access) {
+    if (!access) return;
+    if (access->Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE) {
+        access->Resolve.pSrcResource = bx_xbox_unwrap_as(access->Resolve.pSrcResource);
+        access->Resolve.pDstResource = bx_xbox_unwrap_as(access->Resolve.pDstResource);
+        return;
+    }
+    // The union only carries Resolve. Clearing its pointers keeps a wrapper out of the host
+    // when the title left one in an access that does not resolve.
+    access->Resolve.pSrcResource = nullptr;
+    access->Resolve.pDstResource = nullptr;
+}
+
+void translate_geometry(D3D12_RAYTRACING_GEOMETRY_DESC* geometry) {
+    if (!geometry) return;
+    if (geometry->Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
+        geometry->Triangles.Transform3x4 = bx_xbox_host_gpu_va(geometry->Triangles.Transform3x4);
+        geometry->Triangles.IndexBuffer = bx_xbox_host_gpu_va(geometry->Triangles.IndexBuffer);
+        geometry->Triangles.VertexBuffer.StartAddress = bx_xbox_host_gpu_va(geometry->Triangles.VertexBuffer.StartAddress);
+    } else if (geometry->Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS) {
+        geometry->AABBs.AABBs.StartAddress = bx_xbox_host_gpu_va(geometry->AABBs.AABBs.StartAddress);
+    }
+}
+
 bool same_iid(REFIID a, REFIID b) {
     return std::memcmp(&a, &b, sizeof(IID)) == 0;
 }
@@ -324,6 +348,218 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region_x(void* self, const D3D1
                                                           const D3D12_BOX* box, UINT /*flags*/) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "CopyTextureRegionX");
     bx_xbox_list_copy_texture_region(self, dst, x, y, z, src, box);
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_barrier(void* self, UINT32 count, const D3D12_BARRIER_GROUP* groups) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "Barrier");
+    if (!count || !groups) {
+        bx_xbox_host<ID3D12GraphicsCommandList7>(self)->Barrier(count, groups);
+        return;
+    }
+    UINT ntex = 0, nbuf = 0;
+    for (UINT32 i = 0; i < count; ++i) {
+        if (!groups[i].NumBarriers) continue;
+        if (groups[i].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[i].pTextureBarriers) ntex += groups[i].NumBarriers;
+        else if (groups[i].Type == D3D12_BARRIER_TYPE_BUFFER && groups[i].pBufferBarriers) nbuf += groups[i].NumBarriers;
+    }
+    auto* copy = new (std::nothrow) D3D12_BARRIER_GROUP[count];
+    auto* tex = ntex ? new (std::nothrow) D3D12_TEXTURE_BARRIER[ntex] : nullptr;
+    auto* buf = nbuf ? new (std::nothrow) D3D12_BUFFER_BARRIER[nbuf] : nullptr;
+    if (!copy || (ntex && !tex) || (nbuf && !buf)) {
+        delete[] copy;
+        delete[] tex;
+        delete[] buf;
+        return;
+    }
+    UINT ti = 0, bi = 0;
+    for (UINT32 i = 0; i < count; ++i) {
+        copy[i] = groups[i];
+        if (groups[i].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[i].NumBarriers && groups[i].pTextureBarriers) {
+            for (UINT j = 0; j < groups[i].NumBarriers; ++j) {
+                tex[ti + j] = groups[i].pTextureBarriers[j];
+                tex[ti + j].pResource = bx_xbox_unwrap_as(tex[ti + j].pResource);
+            }
+            copy[i].pTextureBarriers = tex + ti;
+            ti += groups[i].NumBarriers;
+        } else if (groups[i].Type == D3D12_BARRIER_TYPE_BUFFER && groups[i].NumBarriers && groups[i].pBufferBarriers) {
+            for (UINT j = 0; j < groups[i].NumBarriers; ++j) {
+                buf[bi + j] = groups[i].pBufferBarriers[j];
+                buf[bi + j].pResource = bx_xbox_unwrap_as(buf[bi + j].pResource);
+            }
+            copy[i].pBufferBarriers = buf + bi;
+            bi += groups[i].NumBarriers;
+        }
+    }
+    bx_xbox_host<ID3D12GraphicsCommandList7>(self)->Barrier(count, copy);
+    delete[] copy;
+    delete[] tex;
+    delete[] buf;
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_begin_render_pass(void* self, UINT count,
+                                                      const D3D12_RENDER_PASS_RENDER_TARGET_DESC* render_targets,
+                                                      const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* depth_stencil,
+                                                      D3D12_RENDER_PASS_FLAGS flags) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "BeginRenderPass");
+    D3D12_RENDER_PASS_RENDER_TARGET_DESC* targets = nullptr;
+    if (count && render_targets) {
+        targets = new (std::nothrow) D3D12_RENDER_PASS_RENDER_TARGET_DESC[count];
+        if (!targets) return;
+        for (UINT i = 0; i < count; ++i) {
+            targets[i] = render_targets[i];
+            targets[i].cpuDescriptor = bx_xbox_host_cpu_handle(render_targets[i].cpuDescriptor);
+            translate_ending_access(&targets[i].EndingAccess);
+        }
+    }
+    D3D12_RENDER_PASS_DEPTH_STENCIL_DESC depth{};
+    if (depth_stencil) {
+        depth = *depth_stencil;
+        depth.cpuDescriptor = bx_xbox_host_cpu_handle(depth_stencil->cpuDescriptor);
+        translate_ending_access(&depth.DepthEndingAccess);
+        translate_ending_access(&depth.StencilEndingAccess);
+    }
+    bx_xbox_host<ID3D12GraphicsCommandList4>(self)->BeginRenderPass(count, targets, depth_stencil ? &depth : nullptr, flags);
+    delete[] targets;
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_dispatch_rays(void* self, const D3D12_DISPATCH_RAYS_DESC* desc) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "DispatchRays");
+    if (!desc) {
+        bx_xbox_host<ID3D12GraphicsCommandList4>(self)->DispatchRays(nullptr);
+        return;
+    }
+    D3D12_DISPATCH_RAYS_DESC copy = *desc;
+    copy.RayGenerationShaderRecord.StartAddress = bx_xbox_host_gpu_va(desc->RayGenerationShaderRecord.StartAddress);
+    copy.MissShaderTable.StartAddress = bx_xbox_host_gpu_va(desc->MissShaderTable.StartAddress);
+    copy.HitGroupTable.StartAddress = bx_xbox_host_gpu_va(desc->HitGroupTable.StartAddress);
+    copy.CallableShaderTable.StartAddress = bx_xbox_host_gpu_va(desc->CallableShaderTable.StartAddress);
+    bx_xbox_host<ID3D12GraphicsCommandList4>(self)->DispatchRays(&copy);
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_build_raytracing_acceleration_structure(
+    void* self, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC* desc, UINT post_count,
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC* post) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "BuildRaytracingAccelerationStructure");
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC copy{};
+    D3D12_RAYTRACING_GEOMETRY_DESC* geometries = nullptr;
+    const D3D12_RAYTRACING_GEOMETRY_DESC** geometry_ptrs = nullptr;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC* post_copy = nullptr;
+    bool failed = false;
+    if (desc) {
+        copy = *desc;
+        copy.DestAccelerationStructureData = bx_xbox_host_gpu_va(desc->DestAccelerationStructureData);
+        copy.SourceAccelerationStructureData = bx_xbox_host_gpu_va(desc->SourceAccelerationStructureData);
+        copy.ScratchAccelerationStructureData = bx_xbox_host_gpu_va(desc->ScratchAccelerationStructureData);
+        const UINT n = desc->Inputs.NumDescs;
+        if (desc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
+            copy.Inputs.InstanceDescs = bx_xbox_host_gpu_va(desc->Inputs.InstanceDescs);
+        } else if (desc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL && n) {
+            if (desc->Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY && desc->Inputs.pGeometryDescs) {
+                geometries = new (std::nothrow) D3D12_RAYTRACING_GEOMETRY_DESC[n];
+                if (!geometries) failed = true;
+                else {
+                    for (UINT i = 0; i < n; ++i) {
+                        geometries[i] = desc->Inputs.pGeometryDescs[i];
+                        translate_geometry(&geometries[i]);
+                    }
+                    copy.Inputs.pGeometryDescs = geometries;
+                }
+            } else if (desc->Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS && desc->Inputs.ppGeometryDescs) {
+                geometries = new (std::nothrow) D3D12_RAYTRACING_GEOMETRY_DESC[n];
+                geometry_ptrs = new (std::nothrow) const D3D12_RAYTRACING_GEOMETRY_DESC*[n];
+                if (!geometries || !geometry_ptrs) failed = true;
+                else {
+                    for (UINT i = 0; i < n; ++i) {
+                        if (!desc->Inputs.ppGeometryDescs[i]) {
+                            geometry_ptrs[i] = nullptr;
+                            continue;
+                        }
+                        geometries[i] = *desc->Inputs.ppGeometryDescs[i];
+                        translate_geometry(&geometries[i]);
+                        geometry_ptrs[i] = &geometries[i];
+                    }
+                    copy.Inputs.ppGeometryDescs = geometry_ptrs;
+                }
+            }
+        }
+    }
+    if (!failed && post && post_count) {
+        post_copy = new (std::nothrow) D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC[post_count];
+        if (!post_copy) failed = true;
+        else {
+            for (UINT i = 0; i < post_count; ++i) {
+                post_copy[i] = post[i];
+                post_copy[i].DestBuffer = bx_xbox_host_gpu_va(post[i].DestBuffer);
+            }
+        }
+    }
+    if (!failed) {
+        bx_xbox_host<ID3D12GraphicsCommandList4>(self)->BuildRaytracingAccelerationStructure(
+            desc ? &copy : nullptr, post_count, post_copy);
+    }
+    delete[] geometries;
+    delete[] geometry_ptrs;
+    delete[] post_copy;
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_emit_raytracing_postbuild_info(
+    void* self, const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC* desc, UINT source_count,
+    const D3D12_GPU_VIRTUAL_ADDRESS* sources) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "EmitRaytracingAccelerationStructurePostbuildInfo");
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC copy{};
+    if (desc) {
+        copy = *desc;
+        copy.DestBuffer = bx_xbox_host_gpu_va(desc->DestBuffer);
+    }
+    D3D12_GPU_VIRTUAL_ADDRESS* translated = nullptr;
+    if (sources && source_count) {
+        translated = new (std::nothrow) D3D12_GPU_VIRTUAL_ADDRESS[source_count];
+        if (!translated) return;
+        for (UINT i = 0; i < source_count; ++i) translated[i] = bx_xbox_host_gpu_va(sources[i]);
+    }
+    bx_xbox_host<ID3D12GraphicsCommandList4>(self)->EmitRaytracingAccelerationStructurePostbuildInfo(
+        desc ? &copy : nullptr, source_count, translated);
+    delete[] translated;
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_write_buffer_immediate(void* self, UINT count,
+                                                           const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER* params,
+                                                           const D3D12_WRITEBUFFERIMMEDIATE_MODE* modes) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "WriteBufferImmediate");
+    if (!count || !params) {
+        bx_xbox_host<ID3D12GraphicsCommandList2>(self)->WriteBufferImmediate(count, params, modes);
+        return;
+    }
+    constexpr UINT kInline = 16;
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER inline_copy[kInline];
+    auto* copy = count <= kInline ? inline_copy : new (std::nothrow) D3D12_WRITEBUFFERIMMEDIATE_PARAMETER[count];
+    if (!copy) return;
+    for (UINT i = 0; i < count; ++i) {
+        copy[i] = params[i];
+        copy[i].Dest = bx_xbox_host_gpu_va(params[i].Dest);
+    }
+    bx_xbox_host<ID3D12GraphicsCommandList2>(self)->WriteBufferImmediate(count, copy, modes);
+    if (copy != inline_copy) delete[] copy;
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_so_set_targets(void* self, UINT start, UINT count,
+                                                   const D3D12_STREAM_OUTPUT_BUFFER_VIEW* views) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SOSetTargets");
+    if (!count || !views) {
+        bx_xbox_host<ID3D12GraphicsCommandList>(self)->SOSetTargets(start, count, views);
+        return;
+    }
+    constexpr UINT kInline = 4;
+    D3D12_STREAM_OUTPUT_BUFFER_VIEW inline_copy[kInline];
+    auto* copy = count <= kInline ? inline_copy : new (std::nothrow) D3D12_STREAM_OUTPUT_BUFFER_VIEW[count];
+    if (!copy) return;
+    for (UINT i = 0; i < count; ++i) {
+        copy[i] = views[i];
+        copy[i].BufferLocation = bx_xbox_host_gpu_va(views[i].BufferLocation);
+        copy[i].BufferFilledSizeLocation = bx_xbox_host_gpu_va(views[i].BufferFilledSizeLocation);
+    }
+    bx_xbox_host<ID3D12GraphicsCommandList>(self)->SOSetTargets(start, count, copy);
+    if (copy != inline_copy) delete[] copy;
 }
 
 } // extern "C"

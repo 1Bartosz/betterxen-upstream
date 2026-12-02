@@ -90,6 +90,15 @@ const uint32_t kLdsAtomicWaveCs[] = {0x34020082u, 0x4a0400ffu, 0x00000064u, 0xd8
 /* Case 6: image_store through untracked s[20:27] — refused by the translator. */
 const uint32_t kUntranslatableCs[] = {0xf0200108u, 0x00050001u, 0xbf810000u};
 
+/* Case 8: [numthreads(8,8,1)], DescriptorTable(UAV/SRV(0)) in s4, RootUAV(u0) in s[5:6].
+ *   c = image_load(t0, v0, v1); idx = (v1 * 8 + v0) * 16; u0[idx..idx+16] = c.
+ *   Tests reading a UAV-bound RWTexture2D via image_load (resolved as SRV) and skipping dispatches
+ *   when the bound descriptor table slot holds no view created by d3d12_xs. */
+const uint32_t kTexFromUavCs[] = {0xbe880304u, 0xbe890380u, 0xf40c0304u, 0xfa000000u, 0xbf8cc07fu,
+                                  0xf0000f08u, 0x00030400u, 0xbf8c3f70u, 0xd7460008u, 0x04010701u,
+                                  0x34101084u, 0xbe800305u, 0xbe810306u, 0xbe8203c1u, 0xbe8303ffu,
+                                  0x31014facu, 0xe0781000u, 0x80000408u, 0xbf810000u};
+
 int g_checks = 0;
 int g_failed = 0;
 
@@ -1016,6 +1025,127 @@ int main() {
     const DWORD cn = GetEnvironmentVariableA("BX_CORPUS_DIR", corpus_dir, sizeof(corpus_dir));
     if (cn > 0 && cn < sizeof(corpus_dir)) {
         run_corpus_suite(dev, queue, allocator, list, fence, fence_val, serialize, corpus_dir);
+    }
+
+    // Case 8: image_load against a UAV-bound texture (resolved as SRV) + unbound table slot guard.
+    {
+        D3D12_DESCRIPTOR_RANGE r{};
+        r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        r.NumDescriptors = 1;
+        r.BaseShaderRegister = 0;
+        r.RegisterSpace = 0;
+        D3D12_ROOT_PARAMETER p[2] = {};
+        p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[0].DescriptorTable = {1, &r};
+        p[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        p[1].Descriptor = {0, 0};
+        p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsd{};
+        rsd.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+        rsd.Desc_1_0.NumParameters = 2;
+        rsd.Desc_1_0.pParameters = p;
+        ID3DBlob* b = nullptr;
+        void* root8 = nullptr;
+        if (SUCCEEDED(serialize(&rsd, &b, nullptr)) && b) {
+            slot<CreateRootFn>(dev, kDevCreateRootSignature)(dev, 0, b->GetBufferPointer(), b->GetBufferSize(),
+                                                             __uuidof(ID3D12RootSignature), &root8);
+            b->Release();
+        }
+        const std::vector<uint8_t> cs8 = compute_container(kTexFromUavCs, sizeof(kTexFromUavCs) / 4, 8, 8, 1);
+        void* pso8 = nullptr;
+        if (root8) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+            d.pRootSignature = static_cast<ID3D12RootSignature*>(root8);
+            d.CS = {cs8.data(), cs8.size()};
+            slot<CreateComputeXFn>(dev, kDevCreateComputePipelineStateX)(dev, &d, 0, nullptr,
+                                                                         __uuidof(ID3D12PipelineState), &pso8);
+        }
+        CHECK(root8 && pso8, "CreateComputePipelineStateX(image_load on UAV texture)");
+        if (root8 && pso8) {
+            void* buf8 = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, kBufBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                     D3D12_RESOURCE_STATE_COPY_DEST);
+            void* rb8 = make_buffer(dev, D3D12_HEAP_TYPE_READBACK, kBufBytes, D3D12_RESOURCE_FLAG_NONE,
+                                    D3D12_RESOURCE_STATE_COPY_DEST);
+            const D3D12_GPU_VIRTUAL_ADDRESS buf8_va = slot<GetGpuVaFn>(buf8, kResGetGpuVirtualAddress)(buf8);
+
+            // 8a. Unmarked descriptor slot 6 -> skipped cleanly without writing buf8.
+            const std::string pre8 = read_log();
+            slot<ResetAllocFn>(allocator, 8)(allocator);
+            slot<ResetListFn>(list, kListReset)(list, allocator, nullptr);
+            slot<CopyBufferFn>(list, kListCopyBufferRegion)(list, buf8, 0, zero3, 0, kBufBytes);
+            transition(list, buf8, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            transition(list, tex2, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            void* heaps8[] = {heap};
+            slot<SetHeapsFn>(list, kListSetDescriptorHeaps)(list, 1, heaps8);
+            slot<SetObjectFn>(list, kListSetComputeRootSignature)(list, root8);
+            slot<SetTableFn>(list, kListSetComputeRootDescriptorTable)(list, 0, {heap_start.ptr + 6 * 32});
+            slot<SetRootVaFn>(list, kListSetComputeRootUnorderedAccessView)(list, 1, buf8_va);
+            slot<SetObjectFn>(list, kListSetPipelineState)(list, pso8);
+            slot<DispatchFn>(list, kListDispatch)(list, 1, 1, 1);
+            transition(list, buf8, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            slot<CopyBufferFn>(list, kListCopyBufferRegion)(list, rb8, 0, buf8, 0, kBufBytes);
+            CHECK(execute_and_wait(queue, list, fence, fence_val), "Case 8a unbound dispatch completed");
+
+            void* raw8 = nullptr;
+            const D3D12_RANGE all8{0, static_cast<SIZE_T>(kBufBytes)};
+            slot<MapFn>(rb8, kResMap)(rb8, 0, &all8, &raw8);
+            bool stayed_zero = raw8 != nullptr;
+            for (size_t i = 0; stayed_zero && i < 64 * 4; ++i) {
+                if (static_cast<const uint32_t*>(raw8)[i] != 0) stayed_zero = false;
+            }
+            CHECK(stayed_zero, "Case 8a: dispatch with unmarked descriptor slot was skipped");
+            const std::string log8a = read_log();
+            if (!log8a.empty()) {
+                const std::string delta = log8a.substr(pre8.size() <= log8a.size() ? pre8.size() : 0);
+                CHECK(delta.find("console_dispatch_unbound") != std::string::npos,
+                      "Case 8a: console_dispatch_unbound logged");
+            }
+
+            using UnmapFn = void(STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RANGE*);
+            const D3D12_RANGE empty_range{0, 0};
+            if (raw8) slot<UnmapFn>(rb8, 9)(rb8, 0, &empty_range);
+            raw8 = nullptr;
+
+            // 8b. UAV-marked slot (uav_table) -> resolved as SRV and reads Case 4's gradient.
+            slot<ResetAllocFn>(allocator, 8)(allocator);
+            slot<ResetListFn>(list, kListReset)(list, allocator, nullptr);
+            transition(list, buf8, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            slot<SetHeapsFn>(list, kListSetDescriptorHeaps)(list, 1, heaps8);
+            slot<SetObjectFn>(list, kListSetComputeRootSignature)(list, root8);
+            slot<SetTableFn>(list, kListSetComputeRootDescriptorTable)(list, 0, uav_table);
+            slot<SetRootVaFn>(list, kListSetComputeRootUnorderedAccessView)(list, 1, buf8_va);
+            slot<SetObjectFn>(list, kListSetPipelineState)(list, pso8);
+            slot<DispatchFn>(list, kListDispatch)(list, 1, 1, 1);
+            uav_barrier(list, buf8);
+            transition(list, buf8, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            slot<CopyBufferFn>(list, kListCopyBufferRegion)(list, rb8, 0, buf8, 0, kBufBytes);
+            CHECK(execute_and_wait(queue, list, fence, fence_val), "Case 8b UAV-as-SRV dispatch completed");
+
+            slot<MapFn>(rb8, kResMap)(rb8, 0, &all8, &raw8);
+            const auto* floats = static_cast<const float*>(raw8);
+            UINT wrong8 = 0;
+            if (floats) {
+                for (UINT y = 0; y < 8; ++y) {
+                    for (UINT x = 0; x < 8; ++x) {
+                        const float* px = floats + (y * 8 + x) * 4;
+                        const float wx = static_cast<float>(x) / 16.0f;
+                        const float wy = static_cast<float>(y) / 16.0f;
+                        if (std::fabs(px[0] - wx) > 0.02f || std::fabs(px[1] - wy) > 0.02f ||
+                            std::fabs(px[2] - 0.5f) > 0.02f || std::fabs(px[3] - 1.0f) > 0.02f) {
+                            ++wrong8;
+                        }
+                    }
+                }
+            }
+            CHECK(floats && wrong8 == 0, "Case 8b: image_load read 8x8 texels from UAV-bound RWTexture2D (%u wrong)",
+                  wrong8);
+
+            slot<ReleaseFn>(rb8, kRelease)(rb8);
+            slot<ReleaseFn>(buf8, kRelease)(buf8);
+        }
+        if (pso8) slot<ReleaseFn>(pso8, kRelease)(pso8);
+        if (root8) slot<ReleaseFn>(root8, kRelease)(root8);
     }
 
     for (void* obj :

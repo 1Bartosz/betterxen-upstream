@@ -188,6 +188,8 @@ pub const VOP2_UINT: &[(&str, &str)] = &[
     ("v_mul_u32_u24", "(({a} & 0xffffffu) * ({b} & 0xffffffu))"),
     ("v_min_u32", "min({a}, {b})"),
     ("v_max_u32", "max({a}, {b})"),
+    ("v_min_i32", "(uint)min((int){a}, (int){b})"),
+    ("v_max_i32", "(uint)max((int){a}, (int){b})"),
     ("v_mul_lo_u32", "({a} * {b})"),
     (
         "v_mul_hi_u32",
@@ -275,6 +277,15 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
     ("v_xor3_b32", "({a} ^ {b} ^ {c})"),
     ("v_xad_u32", "(({a} ^ {b}) + {c})"),
     ("v_add3_u32", "({a} + {b} + {c})"),
+    ("v_min3_u32", "min(min({a}, {b}), {c})"),
+    ("v_max3_u32", "max(max({a}, {b}), {c})"),
+    ("v_med3_u32", "max(min({a}, {b}), min(max({a}, {b}), {c}))"),
+    ("v_min3_i32", "(uint)min(min((int){a}, (int){b}), (int){c})"),
+    ("v_max3_i32", "(uint)max(max((int){a}, (int){b}), (int){c})"),
+    (
+        "v_med3_i32",
+        "(uint)max(min((int){a}, (int){b}), min(max((int){a}, (int){b}), (int){c}))",
+    ),
     ("v_bfi_b32", "(({a} & {b}) | (~{a} & {c}))"),
     (
         "v_bfe_u32",
@@ -342,6 +353,7 @@ fn select_register_write(line: &str) -> Option<String> {
 fn needs_structure(name: &str) -> bool {
     name.starts_with("v_cmp")
         || name.starts_with("s_cmp_")
+        || name.starts_with("s_cmpk_")
         || name.starts_with("s_cbranch")
         || name == "s_branch"
         || name.starts_with("v_cndmask")
@@ -400,7 +412,9 @@ fn is_lane_instruction(inst: &Inst, stage: Stage) -> bool {
         if inst.name.starts_with("v_permlane")
             || matches!(inst.ext, Some(Extension::Dpp(_)))
             || (inst.format == Format::Ds
-                && (inst.name.contains("write") || inst.name.contains("store")))
+                && (inst.name.contains("write")
+                    || inst.name.contains("store")
+                    || inst.name.contains("swizzle")))
         {
             return false;
         }
@@ -685,6 +699,8 @@ pub struct Translator {
     tmps: Vec<(usize, usize)>,
     /// Structured mode (compares, masks or branches present): see `run_structured`.
     structured: bool,
+    /// Whether the bit-field helpers (`bx_bfe_u`, `bx_bfe_i`) are needed.
+    uses_bfe: bool,
     /// SGPRs (first register of a pair) holding a per-lane mask, declared `bool m{n}`.
     masks: BTreeSet<u16>,
     /// Every SGPR that held a mask at some point (each gets a `bool m{n}` declaration).
@@ -751,6 +767,7 @@ impl Translator {
             ntmp: 0,
             tmps: Vec::new(),
             structured: false,
+            uses_bfe: false,
             masks: BTreeSet::new(),
             mask_decls: BTreeSet::new(),
             hoisted: Vec::new(),
@@ -1193,8 +1210,14 @@ impl Translator {
                         "s_cbranch_execnz" => self.wave_any("exec"),
                         _ => return refuse(format!("instruction '{inst}'")),
                     };
-                    self.lines
-                        .push(format!("    blk = ({taken}) ? {t}u : {next_word};"));
+                    if self.stage == Stage::Compute && taken.contains("bx_any64(") {
+                        self.lines.push(format!("    bool bx_br = {taken};"));
+                        self.lines
+                            .push(format!("    blk = (bx_br) ? {t}u : {next_word};"));
+                    } else {
+                        self.lines
+                            .push(format!("    blk = ({taken}) ? {t}u : {next_word};"));
+                    }
                     open = false;
                 }
                 _ => {
@@ -1223,7 +1246,8 @@ impl Translator {
             && self.group_threads() > 64;
         if multi_wave {
             self.uses_gi = true;
-            out.push("    [loop] while (true) {".into());
+            out.push("    uint bx_iter = 0u;".into());
+            out.push("    [loop] while (++bx_iter < 65536u) {".into());
             out.push("        uint bx_cur = bx_group_min(blk, bx_gi);".into());
             out.push("        if (bx_cur == 0xffffffffu) { break; }".into());
             out.push("        bool bx_run = (blk == bx_cur);".into());
@@ -1234,17 +1258,60 @@ impl Translator {
                     "        {}if (bx_cur == {id}u) {{",
                     if k == 0 { "" } else { "else " }
                 ));
+                let mut depth = 0i32;
                 for l in lines {
-                    if l.trim_start().starts_with("blk = ") {
-                        out.push(format!("        if (bx_run) {{ {} }}", l.trim()));
+                    let trimmed = l.trim();
+                    let has_sync = trimmed.contains("GroupMemoryBarrierWithGroupSync")
+                        || trimmed.contains("bx_any64(")
+                        || trimmed.contains("bx_ballot64(")
+                        || trimmed.contains("bx_readlane64(")
+                        || trimmed.contains("bx_readfirstlane64(")
+                        || trimmed.contains("bx_w64_data");
+                    // A whole statement on one line (balanced braces) runs for the threads at this
+                    // block only; group-wide operations are handled below.
+                    let whole = !has_sync
+                        && !trimmed.starts_with('}')
+                        && trimmed.matches('{').count() == trimmed.matches('}').count();
+                    if depth == 0 && (trimmed.starts_with("blk = ") || whole) {
+                        out.push(format!("            if (bx_run) {{ {trimmed} }}"));
+                    } else if depth == 0 && has_sync && trimmed.starts_with("scc = ") {
+                        let rhs = trimmed.trim_start_matches("scc = ").trim_end_matches(';');
+                        out.push(format!(
+                            "            {{ bool bx_sc = {rhs}; if (bx_run) scc = bx_sc; }}"
+                        ));
+                    } else if depth == 0
+                        && has_sync
+                        && (trimmed.contains(" = bx_readlane64(")
+                            || trimmed.contains(" = bx_readfirstlane64("))
+                    {
+                        let (lhs, rhs) = trimmed.split_once(" = ").expect("assign");
+                        let rhs = rhs.trim_end_matches(';');
+                        out.push(format!(
+                            "            {{ uint bx_rl = {rhs}; if (bx_run) {lhs} = bx_rl; }}"
+                        ));
                     } else {
                         out.push(format!("        {l}"));
                     }
+                    depth += trimmed.matches('{').count() as i32;
+                    depth -= trimmed.matches('}').count() as i32;
                 }
                 out.push("        }".into());
             }
             out.push("        else { if (bx_run) { blk = 0xffffffffu; } }".into());
             out.push("        if (!bx_run) { exec = bx_saved_exec; }".into());
+            out.push("    }".into());
+        } else if self.stage == Stage::Compute {
+            out.push("    uint bx_iter = 0u;".into());
+            out.push("    [loop] while (blk != 0xffffffffu && ++bx_iter < 65536u) {".into());
+            for (k, (id, lines)) in blocks.iter().enumerate() {
+                out.push(format!(
+                    "        {}if (blk == {id}u) {{",
+                    if k == 0 { "" } else { "else " }
+                ));
+                out.extend(lines.iter().map(|l| format!("        {l}")));
+                out.push("        }".into());
+            }
+            out.push("        else { blk = 0xffffffffu; }".into());
             out.push("    }".into());
         } else {
             out.push("    [loop] while (blk != 0xffffffffu) {".into());
@@ -1464,8 +1531,9 @@ impl Translator {
         }
         match name {
             "v_cndmask_b32_e32" | "v_cndmask_b32_e64" => {
-                let a = self.source(inst, 0, false)?;
-                let b = self.source(inst, 1, false)?;
+                let fmod = inst.mods.neg != 0 || inst.mods.abs != 0;
+                let a = self.source(inst, 0, fmod)?;
+                let b = self.source(inst, 1, fmod)?;
                 let m = if inst.format == Format::Vop3 {
                     let op = ops[inst.first_src + 2].clone();
                     self.mask_src(&op)?
@@ -1473,7 +1541,11 @@ impl Translator {
                     "vcc".into()
                 };
                 let d = self.dst(&ops[0])?;
-                self.emit(format!("{d} = {m} ? {b} : {a};"));
+                if fmod {
+                    self.emit(format!("{d} = asuint({m} ? ({b}) : ({a}));"));
+                } else {
+                    self.emit(format!("{d} = {m} ? {b} : {a};"));
+                }
                 Ok(true)
             }
             "s_cselect_b32" if !self.is_mask(&ops[1]) && !self.is_mask(&ops[2]) => {
@@ -1492,6 +1564,28 @@ impl Translator {
                 if let Some(d) = self.mask_dst(&ops[0].clone())? {
                     self.emit(format!("{d} = scc ? {a} : {b};"));
                 }
+                Ok(true)
+            }
+            _ if name.starts_with("s_cmpk_") => {
+                // SOPK compare: SCC = sN <op> SIMM16, sign-extended for the i32 forms and
+                // zero-extended for the u32 ones.
+                let rest = &name["s_cmpk_".len()..];
+                let (op, ty) = rest
+                    .rsplit_once('_')
+                    .ok_or_else(|| Unsupported(format!("instruction '{inst}'")))?;
+                let Operand::Imm(v) = ops[1] else {
+                    return refuse(format!("instruction '{inst}'"));
+                };
+                let a = self.src(&ops[0], false, false)?;
+                let (a, b) = match ty {
+                    "i32" => (format!("asint({a})"), format!("{}", v as u16 as i16)),
+                    "u32" => (a, format!("{}u", v as u16)),
+                    _ => return refuse(format!("instruction '{inst}'")),
+                };
+                let op = if op == "lg" { "ne" } else { op };
+                let cond = compare(op, &a, &b, false)
+                    .ok_or_else(|| Unsupported(format!("instruction '{inst}'")))?;
+                self.emit(format!("scc = {cond};"));
                 Ok(true)
             }
             _ if name.starts_with("s_cmp_") => {
@@ -1597,19 +1691,32 @@ impl Translator {
             return refuse(format!("instruction '{inst}'"));
         }
         if base == "s_wqm" {
-            // Whole-quad mode: a lane is set if any lane of its 2x2 quad is.
-            if self.stage != Stage::Pixel {
-                return refuse(format!("instruction '{inst}' outside a pixel shader"));
+            // Whole-quad mode: a lane is set if any lane of its 4-lane quad is.
+            if self.stage == Stage::Pixel {
+                let m = self.mask_src(&ops[1])?;
+                if let Some(d) = self.mask_dst(&ops[0])? {
+                    self.emit(format!(
+                        "{d} = {m} || QuadReadAcrossX(uint({m})) != 0u || QuadReadAcrossY(uint({m})) != 0u || QuadReadAcrossDiagonal(uint({m})) != 0u;"
+                    ));
+                    let any = self.wave_any(&d);
+                    self.emit(format!("scc = {any};"));
+                }
+                return Ok(true);
             }
-            let m = self.mask_src(&ops[1])?;
-            if let Some(d) = self.mask_dst(&ops[0])? {
-                self.emit(format!(
-                    "{d} = {m} || QuadReadAcrossX(uint({m})) != 0u || QuadReadAcrossY(uint({m})) != 0u || QuadReadAcrossDiagonal(uint({m})) != 0u;"
-                ));
-                let any = self.wave_any(&d);
-                self.emit(format!("scc = {any};"));
+            if self.stage == Stage::Compute {
+                let m = self.mask_src(&ops[1])?;
+                self.uses_wave64 = true;
+                self.uses_gi = true;
+                if let Some(d) = self.mask_dst(&ops[0])? {
+                    self.emit(format!(
+                        "{{ uint2 bx_qb = bx_ballot64({m}, bx_gi); uint bx_ql = bx_gi & 63u; uint bx_qw = (bx_ql < 32u) ? bx_qb.x : bx_qb.y; {d} = ((bx_qw >> (bx_ql & 28u)) & 0xfu) != 0u; scc = (bx_qb.x | bx_qb.y) != 0u; }}"
+                    ));
+                }
+                return Ok(true);
             }
-            return Ok(true);
+            return refuse(format!(
+                "instruction '{inst}' outside a pixel or compute shader"
+            ));
         }
         if let Some(kind) = base.strip_suffix("_wrexec") {
             // RDNA2 ISA: EXEC = op(S0, EXEC); D = EXEC; SCC = (EXEC != 0).
@@ -2200,6 +2307,20 @@ impl Translator {
                         ));
                     }
                 }
+                (true, false, Operand::Vgpr { count: 1, .. })
+                    if inst.mods.offset % 4 == 0 && scalar_expr.is_none() =>
+                {
+                    // Element `index` (16 bytes each, as above) plus a byte offset: a member
+                    // of the element, or an array that begins part-way into the buffer.
+                    let idx = self.src(&inst.ops[1].clone(), false, false)?;
+                    let first = inst.mods.offset / 4;
+                    for i in 0..u32::from(count) {
+                        self.emit(format!(
+                            "t{t}_{i} = cb{cb}_word(({idx} << 2) + {}u);",
+                            first + i
+                        ));
+                    }
+                }
                 (false, false, Operand::Off)
                     if inst.mods.offset % 16 == 0 && scalar_expr.is_none() =>
                 {
@@ -2283,8 +2404,38 @@ impl Translator {
         if let Some((n, _)) = inst.ops[0].sgpr() {
             self.sprov.insert(n, Prov::Unknown);
         }
+        // SCC, read by a later s_cbranch_scc/s_cselect (only present in structured mode). It is
+        // computed from the sources before the destination, which may be one of them, is written.
+        let before = match inst.name {
+            _ if !self.structured => None,
+            "s_add_u32" => Some(format!("(({a} + {b}) < {a})")), // carry out
+            "s_sub_u32" => Some(format!("({b} > {a})")),         // borrow
+            "s_add_i32" => Some(format!(
+                "(((({a} ^ ({a} + {b})) & ({b} ^ ({a} + {b}))) >> 31) != 0u)"
+            )), // signed overflow
+            "s_sub_i32" => Some(format!(
+                "(((({a} ^ {b}) & ({a} ^ ({a} - {b}))) >> 31) != 0u)"
+            )),
+            // Minimum and maximum: whether the first source was the one chosen.
+            "s_min_u32" => Some(format!("({a} < {b})")),
+            "s_max_u32" => Some(format!("({a} > {b})")),
+            "s_min_i32" => Some(format!("((int){a} < (int){b})")),
+            "s_max_i32" => Some(format!("((int){a} > (int){b})")),
+            _ => None,
+        };
+        if let Some(scc) = before {
+            self.emit(format!("scc = {scc};"));
+        }
         let d = self.dst(&inst.ops[0])?;
         self.emit(format!("{d} = {};", fill(template, &a, &b)));
+        if self.structured
+            && matches!(
+                inst.name,
+                "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_lshr_b32" | "s_ashr_i32"
+            )
+        {
+            self.emit(format!("scc = {d} != 0u;"));
+        }
         Ok(())
     }
 
@@ -2360,7 +2511,8 @@ impl Translator {
 
         match name {
             "s_mov_b32" => {
-                if ops[0] == Operand::Special("m0") {
+                // m0 is not modelled; a write to `null` is discarded by the hardware.
+                if matches!(ops[0], Operand::Special("m0" | "null")) {
                     return Ok(());
                 }
                 // Saving the 32-lane execution mask before s_wqm_b32 (as s_mov_b64 does for exec).
@@ -2479,6 +2631,26 @@ impl Translator {
                 let d = self.dst(&ops[0])?;
                 self.emit(format!("{d} = {v}u;"));
             }
+            "s_addk_i32" => {
+                // sN += SIMM16 (sign-extended). SCC (signed overflow) is not modelled, as for
+                // s_add_i32.
+                let Operand::Imm(v) = ops[1] else {
+                    return refuse(format!("'{inst}'"));
+                };
+                let v = i32::from(v as u16 as i16) as u32;
+                let a = self.src(&ops[0], false, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = {a} + {v}u;"));
+            }
+            "v_cvt_f32_f16_e32" | "v_cvt_f32_f16_e64" => {
+                // The half is the low 16 bits of the source.
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = asuint(f16tof32({a} & 0xffffu));"));
+            }
             "s_lshl_b32" => {
                 if let Some((n, _)) = ops[0].sgpr() {
                     self.sprov.insert(n, Prov::Unknown);
@@ -2487,8 +2659,64 @@ impl Translator {
                 let b = self.source(inst, 1, false)?;
                 let d = self.dst(&ops[0])?;
                 self.emit(format!("{d} = {a} << ({b} & 31u);"));
+                if self.structured {
+                    self.emit(format!("scc = {d} != 0u;"));
+                }
             }
-            "s_bfe_u32" => {} // masks the high half of a copied table pointer; provenance is unchanged
+            "s_bfe_u32" | "s_bfe_i32" => {
+                // Masking the high half of a copied table pointer in place: provenance is unchanged.
+                let pointer_mask = name == "s_bfe_u32"
+                    && ops[0] == ops[1]
+                    && matches!(ops[2], Operand::Literal(0x18_0000))
+                    && ops[0].sgpr().is_some_and(|(n, _)| {
+                        !matches!(
+                            self.sprov.get(&n),
+                            None | Some(Prov::Unknown) | Some(Prov::Imm(_))
+                        )
+                    });
+                if !pointer_mask {
+                    // D = `width` bits of S0 from bit `offset` (S1[22:16] and S1[4:0]), sign-extended
+                    // by s_bfe_i32; SCC = D != 0.
+                    let a = self.source(inst, 0, false)?;
+                    let b = self.source(inst, 1, false)?;
+                    if let Some((n, _)) = ops[0].sgpr() {
+                        self.sprov.insert(n, Prov::Unknown);
+                    }
+                    let d = self.dst(&ops[0])?;
+                    if name == "s_bfe_u32" {
+                        self.emit(format!("{d} = bx_bfe_u({a}, {b});"));
+                    } else {
+                        self.emit(format!("{d} = bx_bfe_i({a}, {b});"));
+                    }
+                    self.uses_bfe = true;
+                    if self.structured {
+                        self.emit(format!("scc = {d} != 0u;"));
+                    }
+                }
+            }
+            "s_ff1_i32_b32" => {
+                let a = self.source(inst, 0, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = firstbitlow({a});")); // 0xffffffff when no bit is set
+            }
+            "v_ffbl_b32_e32" | "v_ffbl_b32_e64" => {
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = firstbitlow({a});")); // 0xffffffff when no bit is set
+            }
+            "v_not_b32_e32" | "v_not_b32_e64" => {
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = ~{a};"));
+            }
+            "v_bfrev_b32_e32" | "v_bfrev_b32_e64" => {
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = reversebits({a});"));
+            }
             "s_load_dword" => self.smem_load(inst, 1)?,
             "s_load_dwordx2" => self.smem_load(inst, 2)?,
             "s_load_dwordx4" => self.smem_load(inst, 4)?,
@@ -2722,6 +2950,29 @@ impl Translator {
                 let c = self.source(inst, 2, true)?;
                 self.emit(format!("{d} = asuint(mad({a}, {b}, {c}));"));
             }
+            "v_fma_legacy_f32" => {
+                let d = self.dst(&ops[0])?;
+                let a = self.source(inst, 0, true)?;
+                let b = self.source(inst, 1, true)?;
+                let c = self.source(inst, 2, true)?;
+                self.emit(format!(
+                    "{d} = asuint((({a}) == 0.0f || ({b}) == 0.0f) ? ({c}) : mad({a}, {b}, {c}));"
+                ));
+            }
+            "v_max3_f32" => {
+                let d = self.dst(&ops[0])?;
+                let a = self.source(inst, 0, true)?;
+                let b = self.source(inst, 1, true)?;
+                let c = self.source(inst, 2, true)?;
+                self.emit(format!("{d} = asuint(max(max({a}, {b}), {c}));"));
+            }
+            "v_min3_f32" => {
+                let d = self.dst(&ops[0])?;
+                let a = self.source(inst, 0, true)?;
+                let b = self.source(inst, 1, true)?;
+                let c = self.source(inst, 2, true)?;
+                self.emit(format!("{d} = asuint(min(min({a}, {b}), {c}));"));
+            }
             "v_mov_b32_e32" | "v_mov_b32_e64" => {
                 let d = self.dst(&ops[0])?;
                 let a = self.source(inst, 0, false)?;
@@ -2919,6 +3170,9 @@ impl Translator {
             _ => {
                 let a = self.source(inst, 0, false)?;
                 self.emit(format!("{d} = countbits({a});"));
+                if self.structured {
+                    self.emit(format!("scc = {d} != 0u;"));
+                }
                 Ok(())
             }
         }
@@ -3166,6 +3420,33 @@ impl Translator {
         self.uses_lds = true;
         let off = inst.mods.offset;
         match inst.name {
+            "ds_swizzle_b32" => {
+                // Public RDNA 2 ISA: offset[15]==0 is 4-lane quad permute; offset[15]==1 is
+                // 32-lane bitwise (and_mask=off[4:0], or_mask=off[9:5], xor_mask=off[14:10]).
+                let (d, _) = inst.ops[0]
+                    .vgpr()
+                    .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+                let src = self.src(&inst.ops[1].clone(), false, false)?;
+                self.uses_wave64 = true;
+                self.uses_gi = true;
+                let lane_expr = if off & 0x8000 != 0 {
+                    let and_m = off & 0x1f;
+                    let or_m = (off >> 5) & 0x1f;
+                    let xor_m = (off >> 10) & 0x1f;
+                    format!("((bx_gi & 32u) | ((((bx_gi & 31u) & {and_m}u) | {or_m}u) ^ {xor_m}u))")
+                } else {
+                    format!("((bx_gi & 60u) | (({off}u >> ((bx_gi & 3u) * 2u)) & 3u))")
+                };
+                if self.structured {
+                    self.emit(format!(
+                        "{{ uint bx_sw = bx_readlane64({src}, {lane_expr}, bx_gi); if (exec) {{ v{d} = bx_sw; }} }}"
+                    ));
+                } else {
+                    self.emit(format!("v{d} = bx_readlane64({src}, {lane_expr}, bx_gi);"));
+                }
+                self.write_v(d);
+                Ok(())
+            }
             "ds_write_b32" | "ds_write_b64" | "ds_write_b128" => {
                 let count = match inst.name {
                     "ds_write_b64" => 2u16,
@@ -3849,6 +4130,21 @@ impl Translator {
             out.push(format!(
                 "{kind}<float4> uavtex{n} : register(u{entry}, space{space});"
             ));
+        }
+        if self.uses_bfe {
+            // Bit-field extract: offset = s[4:0], width = s[22:16]; a width of 0 gives 0, and
+            // one reaching past bit 31 takes what is there.
+            out.push(
+                "uint bx_bfe_u(uint v, uint s) { uint o = s & 31u; uint w = (s >> 16) & 127u; \
+if (w == 0u) return 0u; uint r = v >> o; return (w >= 32u - o) ? r : (r & ((1u << w) - 1u)); }"
+                    .into(),
+            );
+            out.push(
+                "uint bx_bfe_i(uint v, uint s) { uint o = s & 31u; uint w = (s >> 16) & 127u; \
+if (w == 0u) return 0u; if (w >= 32u - o) return (uint)((int)v >> o); \
+uint k = 32u - w; return (uint)((int)((v >> o) << k) >> k); }"
+                    .into(),
+            );
         }
         if self.uses_lds {
             // 28 KiB LDS leaves headroom under Apple Silicon's 32 KiB threadgroup memory limit

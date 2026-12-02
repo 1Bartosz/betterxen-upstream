@@ -7,6 +7,19 @@
 //! verification. Section 6 is a byte range only; this module does not
 //! disassemble it.
 //!
+//! Version-1 entries are 12 or 16 bytes. The 12-byte form stays because this
+//! repository's own synthetic fixtures use it: the tests in this crate and
+//! `tests/conformance/test_shader_gate`. The 16-byte form `{id, offset, size, 0}`
+//! is used only when every entry's fourth word is 0 and the first section's
+//! offset equals `16 + count * 16`, so the first section begins where the
+//! header and the table end. Any other table keeps the 12-byte parse. For
+//! 16-byte tables, section 1 is treated as opaque (its bounds are validated and
+//! recorded in `sections`, while `stage_config` stays `None` and the stage
+//! remains unknown) rather than requiring the 12-byte synthetic stage layout.
+//! An offset inside the header plus the table of the stride in use is a layout
+//! mismatch, including a 16-byte table whose first section starts inside
+//! `16 + count * 16`.
+//!
 //! A version-1 table holds at most [`FSPX_MAX_SECTIONS`] descriptors. A larger
 //! count is rejected before any descriptor is compared with another, so
 //! inspection stays allocation-free and the pairwise check stays bounded.
@@ -110,7 +123,14 @@ pub(crate) enum FspxError {
 }
 
 const HEADER_LEN: usize = 16;
+/// 12-byte `{id, offset, size}`.
+///
+/// Kept because this repository's own synthetic fixtures use it: the tests
+/// in this crate and `tests/conformance/test_shader_gate`.
 const DESCRIPTOR_LEN: usize = 12;
+/// 16-byte `{id, offset, size, 0}`. Selected when every fourth word is 0 and
+/// the first section begins at `16 + count * 16`. Otherwise [`DESCRIPTOR_LEN`].
+const WIDE_DESCRIPTOR_LEN: usize = 16;
 const STAGE_CONFIG_LEN: usize = 12;
 
 fn stage_from_abi(raw: u32) -> Option<ShaderStage> {
@@ -160,13 +180,13 @@ fn stage_from_body(body: &[u8]) -> Result<(ShaderStage, u8, u8), FspxError> {
     Ok((stage, shader_model_major, shader_model_minor))
 }
 
-fn descriptor_at(payload: &[u8], index: usize) -> Result<(u32, u32, u32), FspxError> {
+fn descriptor_at(
+    payload: &[u8],
+    index: usize,
+    stride: usize,
+) -> Result<(u32, u32, u32), FspxError> {
     let at = HEADER_LEN
-        .checked_add(
-            index
-                .checked_mul(DESCRIPTOR_LEN)
-                .ok_or(FspxError::Truncated)?,
-        )
+        .checked_add(index.checked_mul(stride).ok_or(FspxError::Truncated)?)
         .ok_or(FspxError::Truncated)?;
     let id = read_u32_le(payload, at).ok_or(FspxError::Truncated)?;
     let offset = read_u32_le(payload, at + 4).ok_or(FspxError::Truncated)?;
@@ -174,10 +194,49 @@ fn descriptor_at(payload: &[u8], index: usize) -> Result<(u32, u32, u32), FspxEr
     Ok((id, offset, size))
 }
 
+/// 16-byte when the table itself says so; otherwise the 12-byte fixture stride.
+///
+/// Every entry's fourth `u32` must be 0, and the first section's offset must
+/// equal `16 + count * 16`. A table that fails either check keeps today's
+/// 12-byte parse, which still rejects an offset inside its own header and
+/// table. A 16-byte stride whose first section does start on that boundary
+/// still rejects a later entry that points inside it.
+fn descriptor_stride(payload: &[u8], count: usize) -> usize {
+    let Some(wide_end) = count
+        .checked_mul(WIDE_DESCRIPTOR_LEN)
+        .and_then(|bytes| HEADER_LEN.checked_add(bytes))
+    else {
+        return DESCRIPTOR_LEN;
+    };
+    if count == 0 || wide_end > payload.len() {
+        return DESCRIPTOR_LEN;
+    }
+    let Ok(wide_end_u32) = u32::try_from(wide_end) else {
+        return DESCRIPTOR_LEN;
+    };
+    for index in 0..count {
+        let Some(pad_at) = index
+            .checked_mul(WIDE_DESCRIPTOR_LEN)
+            .and_then(|bytes| HEADER_LEN.checked_add(bytes))
+            .and_then(|start| start.checked_add(12))
+        else {
+            return DESCRIPTOR_LEN;
+        };
+        if read_u32_le(payload, pad_at) != Some(0) {
+            return DESCRIPTOR_LEN;
+        }
+    }
+    match read_u32_le(payload, HEADER_LEN + 4) {
+        Some(offset) if offset == wide_end_u32 => WIDE_DESCRIPTOR_LEN,
+        _ => DESCRIPTOR_LEN,
+    }
+}
+
 struct FspxHeader {
     version: u32,
     flags: u32,
     count: usize,
+    stride: usize,
     table_end: usize,
 }
 
@@ -200,6 +259,7 @@ fn read_fspx_header(payload: &[u8]) -> Result<Option<FspxHeader>, FspxError> {
             version,
             flags,
             count: 0,
+            stride: DESCRIPTOR_LEN,
             table_end: HEADER_LEN,
         }));
     }
@@ -210,9 +270,8 @@ fn read_fspx_header(payload: &[u8]) -> Result<Option<FspxHeader>, FspxError> {
     if count > FSPX_MAX_SECTIONS {
         return Err(FspxError::TooManySections(section_count));
     }
-    let table_bytes = count
-        .checked_mul(DESCRIPTOR_LEN)
-        .ok_or(FspxError::Truncated)?;
+    let stride = descriptor_stride(payload, count);
+    let table_bytes = count.checked_mul(stride).ok_or(FspxError::Truncated)?;
     let table_end = HEADER_LEN
         .checked_add(table_bytes)
         .ok_or(FspxError::Truncated)?;
@@ -223,6 +282,7 @@ fn read_fspx_header(payload: &[u8]) -> Result<Option<FspxHeader>, FspxError> {
         version,
         flags,
         count,
+        stride,
         table_end,
     }))
 }
@@ -236,9 +296,9 @@ fn walk_sections(
     mut on_section: impl FnMut(FspxSection, &[u8]) -> Result<(), FspxError>,
 ) -> Result<(), FspxError> {
     for index in 0..header.count {
-        let (id, offset, size) = descriptor_at(payload, index)?;
+        let (id, offset, size) = descriptor_at(payload, index, header.stride)?;
         if usize::try_from(offset).is_ok_and(|start| start < header.table_end) {
-            // `table_end` is at most 16 + 64 * 12 bytes, so it fits in u32.
+            // `table_end` is at most 16 + 64 * 16 bytes, so it fits in u32.
             let table_end = u32::try_from(header.table_end).unwrap_or(u32::MAX);
             return Err(FspxError::LayoutMismatch {
                 section_id: id,
@@ -249,7 +309,7 @@ fn walk_sections(
         let end = section_end(offset, size, header.table_end, payload.len())
             .ok_or(FspxError::SectionOutOfBounds { section_id: id })?;
         for prev in 0..index {
-            let (prev_id, prev_off, prev_size) = descriptor_at(payload, prev)?;
+            let (prev_id, prev_off, prev_size) = descriptor_at(payload, prev, header.stride)?;
             if prev_id == id {
                 return Err(FspxError::DuplicateSection { section_id: id });
             }
@@ -282,7 +342,7 @@ pub(crate) fn scan_fspx(payload: &[u8]) -> Result<Option<FspxStageScan>, FspxErr
     };
     let mut stage = None;
     walk_sections(payload, &header, |section, body| {
-        if section.id == 1 {
+        if section.id == 1 && header.stride == DESCRIPTOR_LEN {
             stage = Some(stage_from_body(body)?);
         }
         Ok(())
@@ -307,7 +367,7 @@ pub(crate) fn parse_fspx(payload: &[u8]) -> Result<Option<FspxInfo>, FspxError> 
     walk_sections(payload, &header, |section, body| {
         match section.id {
             0 => section0 = Some(section),
-            1 => {
+            1 if header.stride == DESCRIPTOR_LEN => {
                 let (stage, shader_model_major, shader_model_minor) = stage_from_body(body)?;
                 stage_config = Some(FspxStageConfig {
                     offset: section.offset,

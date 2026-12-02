@@ -14,10 +14,15 @@ script reads two headers:
 For every slot of the chosen Xbox interfaces it emits one of:
   * a typed forwarder to the PC method of the same name, when the Xbox and PC signatures are
     equivalent (the PC types are used, so the compiler handles struct returns and the calling
-    convention); interface-pointer parameters are unwrapped and (REFIID, void**) results wrapped;
+    convention); interface-pointer parameters are unwrapped and (REFIID, void**) results wrapped.
+    A forward is refused when a parameter is a structure, or a pointer or array of one, that
+    contains an interface pointer, a GPU virtual address, or a CPU or GPU descriptor handle
+    (nested structures included). State-object subobjects are included: their payload pointer is
+    untyped and the payload structures hold interface pointers. Those slots are logged stubs
+    unless CUSTOM names a hand-written function;
   * a shared IUnknown/GetDevice slot implemented in xbox_facade.cpp;
-  * a stub that logs BX_VTABLE_STUB_LOG and returns a neutral value, for Xbox-only methods and for
-    methods whose signatures differ.
+  * a stub that logs BX_VTABLE_STUB_LOG and returns a neutral value, for Xbox-only methods, for
+    methods whose signatures differ, and for the refused forwards above.
 
 Usage: python3 shims/d3d12_xs/tools/gen_xbox_tables.py /path/to/d3d12_xs.h [path/to/pc/d3d12.h]
 """
@@ -108,6 +113,13 @@ CUSTOM = {
     "GraphicsCommandList": {"ResourceBarrier": "bx_xbox_list_resource_barrier",
                             "CopyTextureRegion": "bx_xbox_list_copy_texture_region",
                             "CopyTextureRegionX": "bx_xbox_list_copy_texture_region_x",
+                            "Barrier": "bx_xbox_list_barrier",
+                            "BeginRenderPass": "bx_xbox_list_begin_render_pass",
+                            "DispatchRays": "bx_xbox_list_dispatch_rays",
+                            "BuildRaytracingAccelerationStructure": "bx_xbox_list_build_raytracing_acceleration_structure",
+                            "EmitRaytracingAccelerationStructurePostbuildInfo": "bx_xbox_list_emit_raytracing_postbuild_info",
+                            "WriteBufferImmediate": "bx_xbox_list_write_buffer_immediate",
+                            "SOSetTargets": "bx_xbox_list_so_set_targets",
                             "OMSetRenderTargets": "bx_xbox_list_om_set_render_targets",
                             "IASetVertexBuffers": "bx_xbox_list_ia_set_vertex_buffers",
                             "IASetPrimitiveTopology": "bx_xbox_list_ia_set_primitive_topology",
@@ -305,6 +317,85 @@ def failure_value(ret):
 
 STRUCT_TYPES = set()   # filled from the Xbox header's `typedef struct` names
 
+# A field of one of these shapes, anywhere inside a parameter structure, would be copied
+# unchanged by a plain forward: a wrapper object or a title GPU address would reach the host.
+_UNFORWARDABLE_FIELD = re.compile(
+    r"\b(?:ID3D12\w+|IUnknown)\s*\*"
+    r"|\bD3D12_GPU_VIRTUAL_ADDRESS\b"
+    r"|\bD3D12_CPU_DESCRIPTOR_HANDLE\b"
+    r"|\bD3D12_GPU_DESCRIPTOR_HANDLE\b"
+)
+# Subobject payloads (root signatures, collections) are not named by a field; pDesc is void*.
+_STATE_SUBOBJECT = "D3D12_STATE_SUBOBJECT"
+# Methods whose input structs contain D3D12_GPU_VIRTUAL_ADDRESS fields that D3D12 never
+# dereferences (it only inspects counts, formats, flags, and null vs. non-null).
+ALLOW_UNTRANSLATED_STRUCT_FORWARD = {
+    ("Device", "GetRaytracingAccelerationStructurePrebuildInfo"),
+}
+
+
+def _braced_body(text, open_at):
+    """text[open_at] is '{'. Returns the interior and the index just past the matching '}'."""
+    depth = 0
+    i = open_at
+    while i < len(text):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_at + 1:i], i + 1
+        i += 1
+    return None, len(text)
+
+
+def struct_bodies(text):
+    """Struct name -> field text, from the Xbox header. Comments are dropped; SAL is not meaningful."""
+    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+    found = {}
+    for m in re.finditer(r"typedef\s+struct\s+(?:\w+\s*)?\{", cleaned):
+        body, end = _braced_body(cleaned, m.end() - 1)
+        tail = re.match(r"\s*(\w+)\s*;", cleaned[end:])
+        if body is not None and tail:
+            found[tail.group(1)] = strip_sal(body)
+    for m in re.finditer(r"\bstruct\s+(\w+)\s*\{", cleaned):
+        body, _end = _braced_body(cleaned, m.end() - 1)
+        if body is not None:
+            found.setdefault(m.group(1), strip_sal(body))
+    return found
+
+
+def sensitive_structs(bodies):
+    """Structures that (directly or through nested structures) hold an unforwardable field."""
+    if not bodies:
+        return set()
+    name_re = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(bodies, key=len, reverse=True)) + r")\b")
+    memo = {}
+
+    def holds(name, stack):
+        if name in memo:
+            return memo[name]
+        if name in stack or name not in bodies:
+            return False
+        body = bodies[name]
+        if _UNFORWARDABLE_FIELD.search(body) or (name == _STATE_SUBOBJECT and re.search(r"\bvoid\s*\*", body)):
+            memo[name] = True
+            return True
+        stack.add(name)
+        hit = any(other != name and holds(other, stack) for other in set(name_re.findall(body)))
+        stack.discard(name)
+        memo[name] = hit
+        return hit
+
+    return {name for name in bodies if holds(name, set())}
+
+
+def unforwardable_param(sensitive):
+    if not sensitive:
+        return None
+    return re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(sensitive, key=len, reverse=True)) + r")\b")
+
 
 def emit_stub(family, slot, name, xret, reason):
     stub = f'BX_VTABLE_STUB_LOG("Xbox{family}", {slot}u, "{name}");'
@@ -345,6 +436,8 @@ def main():
     iids, bases, tables = parse_xbox(xtext)
     STRUCT_TYPES.update(re.findall(r"typedef\s+struct\s+(\w+)", xtext))
     STRUCT_TYPES.update(t for t in re.findall(r"^struct\s+(\w+)\s*$", xtext, re.M))
+    blocked = unforwardable_param(sensitive_structs(struct_bodies(xtext)))
+    blocked_reason = "parameter structure holds an interface pointer, GPU address, or descriptor handle"
 
     note = ("// Generated by shims/d3d12_xs/tools/gen_xbox_tables.py from the Xbox Series D3D12 header (slot\n"
             "// order, names and types only) and the toolchain's <d3d12.h>. Do not edit by hand.")
@@ -366,11 +459,22 @@ def main():
                 counts["shared"] += 1
                 continue
             kind = classify(xret, xparams, pc[name]) if name in pc else None
-            if kind:
+            # xparams[0] is the Xbox `this`. A structure after it that holds a wrapper or a title
+            # address must not be forwarded; CUSTOM (already handled) is the hand-written path.
+            holds = bool(
+                kind
+                and blocked
+                and (family, name) not in ALLOW_UNTRANSLATED_STRUCT_FORWARD
+                and any(blocked.search(t) for t in xparams[1:])
+            )
+            if kind and not holds:
                 c += emit_forward(family, slot, name, pc[name], kind[1])
                 counts["forward"] += 1
             else:
-                reason = "signature differs from the PC method" if name in pc else "Xbox-only method"
+                if holds:
+                    reason = blocked_reason
+                else:
+                    reason = "signature differs from the PC method" if name in pc else "Xbox-only method"
                 c += emit_stub(family, slot, name, xret, reason)
                 counts["stub"] += 1
             names.append(f"reinterpret_cast<const void*>(&x_{family}_{slot})")

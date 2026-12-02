@@ -600,6 +600,12 @@ HRESULT LayoutComputer::create(const XgResourceDesc& d, XGTextureAddressComputer
     const uint32_t height_el = (height + fi.block - 1) / fi.block;
     Sw64kbS sw{};
     const bool requested = (d.Layout & kLayoutSwizzleFlag) && d.Layout != kLayoutSwizzleLinear;
+    // XG refuses SW_4KB_R_X (0x17) for colour textures (E_INVALIDARG; compared against the GDK's
+    // PC xg_xs.dll on 2D colour formats), so a title takes its own fallback.
+    if (d.Layout == (kLayoutSwizzleFlag | 0x17u) && !fi.stencil) {
+        c->Release();
+        return E_INVALIDARG;
+    }
     const bool single_tile_s = d.Layout == (kLayoutSwizzleFlag | kSwizzleMode64KbS) && d.Dimension == kDimTexture2D &&
                                mips == 1 && depth_or_array == 1 && samples == 1 && !fi.stencil &&
                                sw64kb_s_params(fi.bytes, &sw) && width_el <= sw.tile_x && height_el <= sw.tile_y;

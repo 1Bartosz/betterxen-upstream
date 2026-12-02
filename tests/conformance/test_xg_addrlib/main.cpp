@@ -149,6 +149,32 @@ int main() {
         c->Release();
     }
 
+    // Block-compressed sizes count 4x4 blocks, not pixels (#765 review). Expected values from the
+    // block math: 128x128 BC1 is 32x32 blocks of 8 bytes = 8,192 bytes, one 4 KB-tile's worth twice;
+    // in 4KB_S that is exactly 8,192. 64x64 BC1 is 16x16 blocks = 2,048 bytes, inside one 4 KB tile.
+    // 128x128 BC7 is 32x32 blocks of 16 bytes = 16,384 bytes.
+    struct BcCase { uint32_t format; uint64_t w; uint32_t h; uint32_t mode; uint64_t size; const char* what; };
+    const BcCase bc_cases[] = {
+        {DXGI_FORMAT_BC1_UNORM, 128, 128, 5, 8192, "128x128 BC1 4KB_S = 8,192 bytes"},
+        {DXGI_FORMAT_BC1_UNORM, 64, 64, 5, 4096, "64x64 BC1 4KB_S = one 4 KB tile"},
+        {DXGI_FORMAT_BC7_UNORM, 128, 128, 5, 16384, "128x128 BC7 4KB_S = 16,384 bytes"},
+        {DXGI_FORMAT_BC1_UNORM, 256, 256, 9, 65536, "256x256 BC1 64KB_S = one 64 KB tile"},
+    };
+    for (const BcCase& k : bc_cases) {
+        auto d = tex(k.format, k.w, k.h, 1, k.mode);
+        c = nullptr;
+        const HRESULT hr = create(&d, &c);
+        char what[128];
+        std::snprintf(what, sizeof(what), "%s (got %llu)", k.what, c ? static_cast<unsigned long long>(c->GetResourceSizeBytes()) : 0ull);
+        check(hr == S_OK && c && c->GetResourceSizeBytes() == k.size, what);
+        if (c) c->Release();
+    }
+
+    // XG refuses SW_4KB_R_X (0x17) for a 2D colour texture.
+    auto rx = tex(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 0x17);
+    c = nullptr;
+    check(create(&rx, &c) == E_INVALIDARG && !c, "4KB_R_X on a 2D colour texture is refused");
+
     if (g_failures) {
         std::printf("FAIL: test_xg_addrlib (%d of %d checks failed)\n", g_failures, g_checks);
         return 1;

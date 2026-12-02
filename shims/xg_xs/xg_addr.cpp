@@ -73,9 +73,12 @@ bool one_plane(ADDR_HANDLE h, const XgAddrRequest& req, const PlaneIn& plane, Xg
     info.pMipInfo = mips;
     in.swizzleMode = static_cast<AddrSwizzleMode>(req.swizzle);
     in.resourceType = static_cast<AddrResourceType>(resource_type(req.dimension));
+    // Sizes in elements: a block-compressed format's element is one block (bpp is the block's
+    // bits), so the extent is counted in blocks, not pixels.
+    const uint32_t block = req.block ? req.block : 1;
     in.bpp = plane.bytes * 8;
-    in.width = req.dimension == 2 ? static_cast<UINT_32>(req.width) : static_cast<UINT_32>(req.width);
-    in.height = req.dimension == 2 ? 1 : req.height;
+    in.width = static_cast<UINT_32>((req.width + block - 1) / block);
+    in.height = req.dimension == 2 ? 1 : (req.height + block - 1) / block;
     in.numSlices = req.dimension == 4 ? req.depth_or_array : (req.depth_or_array ? req.depth_or_array : 1);
     if (req.dimension == 2) in.numSlices = 1;
     in.numMipLevels = req.mips ? req.mips : 1;

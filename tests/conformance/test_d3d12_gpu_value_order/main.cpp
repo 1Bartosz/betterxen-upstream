@@ -198,6 +198,37 @@ int main() {
     execute(queue, 1, &lists[3]);
     CHECK(becomes(e, 2u, 5000), "case 3: E=%u, expected 2", *e);
 
+    // 5. A two-queue handshake: queue 0's list writes F, then waits for G, then writes H; queue 1's
+    // list waits for F, then writes G. On the console this completes at once. Treating every wait
+    // as at its list's start made queue 0 wait for G before writing F: each queue held the other
+    // until the 10 s release (seen on the target build).
+    void* queue1 = nullptr;
+    slot<CreateQueueXFn>(dev, kDevCreateCommandQueueX)(dev, &qdesc, __uuidof(ID3D12CommandQueue), &queue1);
+    void* hs_allocators[2] = {};
+    void* hs_lists[2] = {make_list(dev, &hs_allocators[0]), make_list(dev, &hs_allocators[1])};
+    CHECK(queue1 && hs_lists[0] && hs_lists[1], "case 5: second queue and lists");
+    volatile uint64_t* f = cells + 5;
+    volatile uint64_t* g = cells + 6;
+    volatile uint64_t* h = cells + 7;
+    double case5_ms = -1;
+    if (queue1 && hs_lists[0] && hs_lists[1]) {
+        slot<Write64Fn>(hs_lists[0], kListWrite64Bop)(hs_lists[0], va(f), 1, 0, 0);
+        slot<Wait64Fn>(hs_lists[0], kListWait64)(hs_lists[0], va(g), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1, 0);
+        slot<Write64Fn>(hs_lists[0], kListWrite64Bop)(hs_lists[0], va(h), 1, 0, 0);
+        CHECK(slot<CloseFn>(hs_lists[0], kListClose)(hs_lists[0]) == S_OK, "case 5: list on queue 0 Close");
+        slot<Wait64Fn>(hs_lists[1], kListWait64)(hs_lists[1], va(f), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1, 0);
+        slot<Write64Fn>(hs_lists[1], kListWrite64Bop)(hs_lists[1], va(g), 1, 0, 0);
+        CHECK(slot<CloseFn>(hs_lists[1], kListClose)(hs_lists[1]) == S_OK, "case 5: list on queue 1 Close");
+        const ULONGLONG t0 = GetTickCount64();
+        execute(queue, 1, &hs_lists[0]);
+        slot<ExecuteFn>(queue1, kQueueExecuteCommandLists)(queue1, 1, &hs_lists[1]);
+        CHECK(becomes(h, uint64_t{1}, 3000), "case 5: the handshake did not complete within 3 s (F=%llu G=%llu H=%llu)",
+              static_cast<unsigned long long>(*f), static_cast<unsigned long long>(*g), static_cast<unsigned long long>(*h));
+        case5_ms = static_cast<double>(GetTickCount64() - t0);
+        CHECK(*f == 1 && *g == 1, "case 5: F=%llu G=%llu, expected 1 and 1", static_cast<unsigned long long>(*f),
+              static_cast<unsigned long long>(*g));
+    }
+
     // 4. No wait ran into the 10 s limit.
     const std::string log = read_log();
     if (!log.empty()) {
@@ -207,7 +238,12 @@ int main() {
         std::printf("note: no BX_LOG_FILE; case 4 did not run\n");
     }
 
-    std::printf("case 1 Execute: %.1f ms, case 2 Execute: %.1f ms\n", case1_ms, case2_ms);
+    std::printf("case 1 Execute: %.1f ms, case 2 Execute: %.1f ms, case 5 handshake: %.0f ms\n", case1_ms, case2_ms, case5_ms);
+    for (int i = 1; i >= 0; --i) {
+        if (hs_lists[i]) slot<ReleaseFn>(hs_lists[i], kRelease)(hs_lists[i]);
+        if (hs_allocators[i]) slot<ReleaseFn>(hs_allocators[i], kRelease)(hs_allocators[i]);
+    }
+    if (queue1) slot<ReleaseFn>(queue1, kRelease)(queue1);
     for (int i = 3; i >= 0; --i) {
         slot<ReleaseFn>(lists[i], kRelease)(lists[i]);
         slot<ReleaseFn>(allocators[i], kRelease)(allocators[i]);

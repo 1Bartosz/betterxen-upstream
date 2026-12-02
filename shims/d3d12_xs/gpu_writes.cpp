@@ -16,10 +16,15 @@
  *    A wait the worker cannot satisfy within 10 s is released anyway (logged), as is a GPU fence
  *    that does not complete; a host queue never stays blocked for good.
  *
- * Accepted difference: inside one list, its waits are treated as being at its start and its
- * writes at its end (a host command list cannot be split once recorded). A write is never seen
- * before the work in front of it; a wait in a list on a write earlier in the same list is
- * released after 10 s.
+ * Accepted difference: a host command list cannot be split once recorded, so inside one list a
+ * write is stored at the list's end, and a wait is placed at the list's start when no write was
+ * recorded before it in that list, or at the list's end (after that list's writes are stored) when
+ * one was. A write is never seen before the work in front of it. A wait recorded after a write
+ * stays after it: a two-queue handshake, where one list writes then waits for the other queue
+ * while the other waits then writes, completes instead of each queue holding the other for the
+ * 10 s release (target build, #806 follow-up). Writes recorded after such a wait are stored only
+ * once it holds. The price is that GPU work recorded after such a wait in the same list may run
+ * before the wait holds.
  */
 #include "xbox_facade.h"
 
@@ -272,25 +277,45 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     std::lock_guard<std::mutex> guard(s->submit);
     UINT start = 0;
     for (UINT i = 0; i < count; ++i) {
-        bool has_wait = false, has_write = false;
-        for (const Write& w : ops[i]) (w.wait ? has_wait : has_write) = true;
-        if (has_wait) {
+        // In recording order: waits before the list's first write go in front of the list; the
+        // writes and any later waits go after it, the writes first.
+        bool has_pre_wait = false, has_write = false, has_post_wait = false;
+        for (const Write& w : ops[i]) {
+            if (!w.wait) has_write = true;
+            else if (has_write) has_post_wait = true;
+            else has_pre_wait = true;
+        }
+        if (has_pre_wait) {
             if (i > start) queue->ExecuteCommandLists(i - start, host.data() + start);
             start = i;
             for (const Write& w : ops[i]) {
-                if (w.wait) enqueue_wait(s, w);
+                if (!w.wait) break;
+                enqueue_wait(s, w);
             }
         }
         if (has_write) {
             queue->ExecuteCommandLists(i + 1 - start, host.data() + start);
             start = i + 1;
+            // The writes up to the list's first later wait are stored when the GPU has finished
+            // the list; each later wait follows, and the writes recorded after it are stored only
+            // once it holds (same GPU fence value: the list is already done by then).
+            const uint64_t done = ++s->gpu_value;
+            queue->Signal(s->gpu, done);
             QueueState::Item item;
-            item.value = ++s->gpu_value;
+            item.value = done;
+            bool seen_write = false;
             for (const Write& w : ops[i]) {
-                if (!w.wait) item.writes.push_back(w);
+                if (!w.wait) {
+                    seen_write = true;
+                    item.writes.push_back(w);
+                } else if (seen_write) {
+                    if (!item.writes.empty()) s->push(std::move(item));
+                    item = QueueState::Item{};
+                    item.value = done;
+                    enqueue_wait(s, w);
+                }
             }
-            queue->Signal(s->gpu, item.value);
-            s->push(std::move(item));
+            if (!item.writes.empty()) s->push(std::move(item));
         }
     }
     if (start < count) queue->ExecuteCommandLists(count - start, host.data() + start);

@@ -964,12 +964,6 @@ static HRESULT STDMETHODCALLTYPE x_CommandAllocator_6(void* self, const WCHAR * 
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxCommandAllocator", "SetName", hr);
     return hr;
 }
-static HRESULT STDMETHODCALLTYPE x_CommandAllocator_8(void* self) {
-    BX_D3D_TRACE("XboxCommandAllocator", "Reset");
-    HRESULT hr = bx_xbox_host<ID3D12CommandAllocator>(self)->Reset();
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxCommandAllocator", "Reset", hr);
-    return hr;
-}
 
 const void* const kCommandAllocatorTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_query_interface),
@@ -980,7 +974,7 @@ const void* const kCommandAllocatorTable[] = {
     reinterpret_cast<const void*>(&x_CommandAllocator_5),
     reinterpret_cast<const void*>(&x_CommandAllocator_6),
     reinterpret_cast<const void*>(&bx_xbox_get_device),
-    reinterpret_cast<const void*>(&x_CommandAllocator_8),
+    reinterpret_cast<const void*>(&bx_xbox_allocator_reset),
     reinterpret_cast<const void*>(&bx_xbox_allocator_set_callback_x),
 };
 
@@ -991,7 +985,7 @@ const IID kCommandAllocatorIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12CommandAllocator: 10 slots (5 forwarded, 5 shared, 0 stubs); hosted on ID3D12CommandAllocator. */
+/* ID3D12CommandAllocator: 10 slots (4 forwarded, 6 shared, 0 stubs); hosted on ID3D12CommandAllocator. */
 const IID kHostCommandAllocator = __uuidof(ID3D12CommandAllocator);
 
 static HRESULT STDMETHODCALLTYPE x_QueryHeap_3(void* self, REFGUID a0, UINT * a1, void * a2) {
@@ -1569,8 +1563,6 @@ static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_145(void*) { BX_VTABLE_STU
 /* Xbox-only method */
 static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_147(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 147u, "OMSetFrontAndBackStencilRef"); return 0; }
 /* Xbox-only method */
-static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_148(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 148u, "AllocateFromCommandAllocatorX"); return 0; }
-/* Xbox-only method */
 static HRESULT STDMETHODCALLTYPE x_GraphicsCommandList_149(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 149u, "RehydrateRaytracingAccelerationStructureBatchedX"); return E_NOTIMPL; }
 
 const void* const kGraphicsCommandListTable[] = {
@@ -1722,7 +1714,7 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&x_GraphicsCommandList_145),
     reinterpret_cast<const void*>(&bx_xbox_list_barrier),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_147),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_148),
+    reinterpret_cast<const void*>(&bx_xbox_list_allocate_from_command_allocator_x),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_149),
 };
 
@@ -1741,7 +1733,7 @@ const IID kGraphicsCommandListIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12GraphicsCommandList8: 150 slots (53 forwarded, 38 shared, 59 stubs); hosted on ID3D12GraphicsCommandList7. */
+/* ID3D12GraphicsCommandList8: 150 slots (53 forwarded, 39 shared, 58 stubs); hosted on ID3D12GraphicsCommandList7. */
 const IID kHostGraphicsCommandList = __uuidof(ID3D12GraphicsCommandList7);
 
 } // namespace

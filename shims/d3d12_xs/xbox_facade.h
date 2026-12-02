@@ -230,6 +230,10 @@ bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUA
 void bx_xbox_bound_memory_reset(IUnknown* host_list);
 void bx_xbox_refresh_bound_memory(ID3D12CommandList* const* host_lists, UINT count);
 UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type);
+/* Command-allocator memory (pipelines.cpp, #806): which allocator a host list records with, and
+   the release of an allocator's (or a list's own) memory. */
+void bx_xbox_list_note_allocator(const void* host_list, const void* host_allocator);
+void bx_xbox_command_memory_forget(const void* host);
 void bx_xbox_descriptor_heap_forget(IUnknown* host);
 /* Records title-visible memory (from XMemAlloc) for a host resource; freed when it is released. */
 bool bx_xbox_title_memory_attach(ID3D12Resource* host, uint64_t title_va, uint64_t size, ULONGLONG attributes);
@@ -325,6 +329,8 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset_x(void* self, ID3D12CommandAllocato
 void STDMETHODCALLTYPE bx_xbox_list_sync_x(void* self, UINT sync_flags, UINT control_flags, D3D12_GPU_VIRTUAL_ADDRESS base,
                                            SIZE_T size);
 void STDMETHODCALLTYPE bx_xbox_allocator_set_callback_x(void* self, void* callback, UINT64 context);
+void* STDMETHODCALLTYPE bx_xbox_list_allocate_from_command_allocator_x(void* self, UINT size, UINT alignment);
+HRESULT STDMETHODCALLTYPE bx_xbox_allocator_reset(void* self);
 void STDMETHODCALLTYPE bx_xbox_list_draw_instanced(void* self, UINT vertices, UINT instances, UINT first_vertex,
                                                    UINT first_instance);
 void STDMETHODCALLTYPE bx_xbox_list_draw_indexed_instanced(void* self, UINT indices, UINT instances, UINT first_index,

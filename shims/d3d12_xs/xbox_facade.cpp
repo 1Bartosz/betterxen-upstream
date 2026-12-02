@@ -236,6 +236,9 @@ ULONG STDMETHODCALLTYPE bx_xbox_release(void* self) {
     erase_locked(object);
     guard.unlock();
     if (object->iface == &bx_xbox_Resource) bx_xbox_placed_forget(object->host);
+    if (object->iface == &bx_xbox_CommandAllocator || object->iface == &bx_xbox_GraphicsCommandList) {
+        bx_xbox_command_memory_forget(object->host);
+    }
     if (object->iface == &bx_xbox_DescriptorHeap) bx_xbox_descriptor_heap_forget(object->host);
     if (object->iface == &bx_xbox_Fence) bx_xbox_fence_forget(object->host);
     if (object->iface == &bx_xbox_PipelineState) bx_xbox_pipeline_forget(object->host);
@@ -290,6 +293,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_list_x(void* self, const
         desc->NodeMask, desc->Type, bx_xbox_unwrap_as(allocator),
         bx_xbox_pipeline_is_null(initial_state) ? nullptr : bx_xbox_unwrap_as(initial_state), riid, ppv);
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateCommandListX", hr);
+    if (SUCCEEDED(hr) && *ppv) bx_xbox_list_note_allocator(*ppv, bx_xbox_unwrap_as(allocator));
     return bx_xbox_wrap_result(hr, riid, ppv);
 }
 

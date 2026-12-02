@@ -366,6 +366,7 @@ void STDMETHODCALLTYPE bx_xbox_list_barrier(void* self, UINT32 count, const D3D1
     auto* tex = ntex ? new (std::nothrow) D3D12_TEXTURE_BARRIER[ntex] : nullptr;
     auto* buf = nbuf ? new (std::nothrow) D3D12_BUFFER_BARRIER[nbuf] : nullptr;
     if (!copy || (ntex && !tex) || (nbuf && !buf)) {
+        bx_log_emit(BX_LOG_ERROR, "d3d12_xs", "Barrier", "out of memory translating arguments; call dropped");
         delete[] copy;
         delete[] tex;
         delete[] buf;
@@ -404,7 +405,10 @@ void STDMETHODCALLTYPE bx_xbox_list_begin_render_pass(void* self, UINT count,
     D3D12_RENDER_PASS_RENDER_TARGET_DESC* targets = nullptr;
     if (count && render_targets) {
         targets = new (std::nothrow) D3D12_RENDER_PASS_RENDER_TARGET_DESC[count];
-        if (!targets) return;
+        if (!targets) {
+            bx_log_emit(BX_LOG_ERROR, "d3d12_xs", "BeginRenderPass", "out of memory translating arguments; call dropped");
+            return;
+        }
         for (UINT i = 0; i < count; ++i) {
             targets[i] = render_targets[i];
             targets[i].cpuDescriptor = bx_xbox_host_cpu_handle(render_targets[i].cpuDescriptor);
@@ -452,7 +456,12 @@ void STDMETHODCALLTYPE bx_xbox_list_build_raytracing_acceleration_structure(
         copy.ScratchAccelerationStructureData = bx_xbox_host_gpu_va(desc->ScratchAccelerationStructureData);
         const UINT n = desc->Inputs.NumDescs;
         if (desc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
-            copy.Inputs.InstanceDescs = bx_xbox_host_gpu_va(desc->Inputs.InstanceDescs);
+            /* Instance descriptors live in GPU memory and hold nested BLAS title GPU VAs;
+               forwarding them untranslated would hand D3DMetal invalid GPU addresses. */
+            BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 119u, "BuildRaytracingAccelerationStructure(TLAS)");
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "BuildRaytracingAccelerationStructure",
+                        "TLAS instance descriptors contain nested title GPU VAs in GPU memory; build skipped");
+            return;
         } else if (desc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL && n) {
             if (desc->Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY && desc->Inputs.pGeometryDescs) {
                 geometries = new (std::nothrow) D3D12_RAYTRACING_GEOMETRY_DESC[n];
@@ -493,7 +502,10 @@ void STDMETHODCALLTYPE bx_xbox_list_build_raytracing_acceleration_structure(
             }
         }
     }
-    if (!failed) {
+    if (failed) {
+        bx_log_emit(BX_LOG_ERROR, "d3d12_xs", "BuildRaytracingAccelerationStructure",
+                    "out of memory translating arguments; call dropped");
+    } else {
         bx_xbox_host<ID3D12GraphicsCommandList4>(self)->BuildRaytracingAccelerationStructure(
             desc ? &copy : nullptr, post_count, post_copy);
     }
@@ -514,7 +526,11 @@ void STDMETHODCALLTYPE bx_xbox_list_emit_raytracing_postbuild_info(
     D3D12_GPU_VIRTUAL_ADDRESS* translated = nullptr;
     if (sources && source_count) {
         translated = new (std::nothrow) D3D12_GPU_VIRTUAL_ADDRESS[source_count];
-        if (!translated) return;
+        if (!translated) {
+            bx_log_emit(BX_LOG_ERROR, "d3d12_xs", "EmitRaytracingAccelerationStructurePostbuildInfo",
+                        "out of memory translating arguments; call dropped");
+            return;
+        }
         for (UINT i = 0; i < source_count; ++i) translated[i] = bx_xbox_host_gpu_va(sources[i]);
     }
     bx_xbox_host<ID3D12GraphicsCommandList4>(self)->EmitRaytracingAccelerationStructurePostbuildInfo(
@@ -533,7 +549,11 @@ void STDMETHODCALLTYPE bx_xbox_list_write_buffer_immediate(void* self, UINT coun
     constexpr UINT kInline = 16;
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER inline_copy[kInline];
     auto* copy = count <= kInline ? inline_copy : new (std::nothrow) D3D12_WRITEBUFFERIMMEDIATE_PARAMETER[count];
-    if (!copy) return;
+    if (!copy) {
+        bx_log_emit(BX_LOG_ERROR, "d3d12_xs", "WriteBufferImmediate",
+                    "out of memory translating arguments; call dropped");
+        return;
+    }
     for (UINT i = 0; i < count; ++i) {
         copy[i] = params[i];
         copy[i].Dest = bx_xbox_host_gpu_va(params[i].Dest);
@@ -552,7 +572,10 @@ void STDMETHODCALLTYPE bx_xbox_list_so_set_targets(void* self, UINT start, UINT 
     constexpr UINT kInline = 4;
     D3D12_STREAM_OUTPUT_BUFFER_VIEW inline_copy[kInline];
     auto* copy = count <= kInline ? inline_copy : new (std::nothrow) D3D12_STREAM_OUTPUT_BUFFER_VIEW[count];
-    if (!copy) return;
+    if (!copy) {
+        bx_log_emit(BX_LOG_ERROR, "d3d12_xs", "SOSetTargets", "out of memory translating arguments; call dropped");
+        return;
+    }
     for (UINT i = 0; i < count; ++i) {
         copy[i] = views[i];
         copy[i].BufferLocation = bx_xbox_host_gpu_va(views[i].BufferLocation);

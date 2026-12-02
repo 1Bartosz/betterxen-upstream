@@ -276,8 +276,10 @@ static HRESULT STDMETHODCALLTYPE x_Device_100(void* self, REFGUID a0, UINT a1, c
 }
 /* parameter structure holds an interface pointer, GPU address, or descriptor handle */
 static HRESULT STDMETHODCALLTYPE x_Device_101(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 101u, "CreateStateObject"); return E_NOTIMPL; }
-/* parameter structure holds an interface pointer, GPU address, or descriptor handle */
-static UINT64 STDMETHODCALLTYPE x_Device_102(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 102u, "GetRaytracingAccelerationStructurePrebuildInfo"); return 0; }
+static void STDMETHODCALLTYPE x_Device_102(void* self, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS * a0, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO * a1) {
+    BX_D3D_TRACE("XboxDevice", "GetRaytracingAccelerationStructurePrebuildInfo");
+    bx_xbox_host<ID3D12Device5>(self)->GetRaytracingAccelerationStructurePrebuildInfo(a0, a1);
+}
 static D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE x_Device_103(void* self, D3D12_SERIALIZED_DATA_TYPE a0, const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER * a1) {
     BX_D3D_TRACE("XboxDevice", "CheckDriverMatchingIdentifier");
     return bx_xbox_host<ID3D12Device5>(self)->CheckDriverMatchingIdentifier(a0, a1);
@@ -537,7 +539,7 @@ const IID kDeviceIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12Device11: 139 slots (49 forwarded, 48 shared, 42 stubs); hosted on ID3D12Device10. */
+/* ID3D12Device11: 139 slots (50 forwarded, 48 shared, 41 stubs); hosted on ID3D12Device10. */
 const IID kHostDevice = __uuidof(ID3D12Device10);
 
 static HRESULT STDMETHODCALLTYPE x_Resource_3(void* self, REFGUID a0, UINT * a1, void * a2) {

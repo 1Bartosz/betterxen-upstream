@@ -327,6 +327,11 @@ _UNFORWARDABLE_FIELD = re.compile(
 )
 # Subobject payloads (root signatures, collections) are not named by a field; pDesc is void*.
 _STATE_SUBOBJECT = "D3D12_STATE_SUBOBJECT"
+# Methods whose input structs contain D3D12_GPU_VIRTUAL_ADDRESS fields that D3D12 never
+# dereferences (it only inspects counts, formats, flags, and null vs. non-null).
+ALLOW_UNTRANSLATED_STRUCT_FORWARD = {
+    ("Device", "GetRaytracingAccelerationStructurePrebuildInfo"),
+}
 
 
 def _braced_body(text, open_at):
@@ -456,7 +461,12 @@ def main():
             kind = classify(xret, xparams, pc[name]) if name in pc else None
             # xparams[0] is the Xbox `this`. A structure after it that holds a wrapper or a title
             # address must not be forwarded; CUSTOM (already handled) is the hand-written path.
-            holds = bool(kind and blocked and any(blocked.search(t) for t in xparams[1:]))
+            holds = bool(
+                kind
+                and blocked
+                and (family, name) not in ALLOW_UNTRANSLATED_STRUCT_FORWARD
+                and any(blocked.search(t) for t in xparams[1:])
+            )
             if kind and not holds:
                 c += emit_forward(family, slot, name, pc[name], kind[1])
                 counts["forward"] += 1

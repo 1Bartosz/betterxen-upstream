@@ -488,6 +488,14 @@ int main() {
     src.pResource = static_cast<ID3D12Resource*>(target);
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     slot<CopyTextureFn>(list, kListCopyTextureRegion)(list, &dst, 0, 0, 0, &src, nullptr);
+    // Back to the states the list starts from, so it can be submitted again below.
+    D3D12_RESOURCE_BARRIER restore[2] = {to_copy, to_sample};
+    for (D3D12_RESOURCE_BARRIER& b : restore) {
+        b.Transition.StateAfter = b.Transition.StateBefore;
+        b.Transition.StateBefore = &b == &restore[0] ? D3D12_RESOURCE_STATE_COPY_SOURCE
+                                                     : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    }
+    slot<BarrierFn>(list, kListResourceBarrier)(list, 2, restore);
     CHECK(slot<CloseFn>(list, kListClose)(list) == S_OK, "list Close");
 
     void* lists[] = {list};
@@ -511,6 +519,30 @@ int main() {
               "draw %u yielded RGBA (%u, %u, %u, %u), expected %s", i, p[0], p[1], p[2], p[3],
               i == 0 ? "red from wrap" : "blue from clamp");
     }
+
+    // Submits the list again and checks each draw's colour. The second submission finds both
+    // host sampler slots already holding the sampler their entry names, so submission leaves
+    // them alone (an earlier submission may still read them). The third follows a title-side
+    // change of entry 1 from clamp to wrap, so that slot is written again before the draw.
+    auto resubmit = [&](UINT64 value, bool second_wraps, const char* what) {
+        slot<ExecuteFn>(queue, kQueueExecuteCommandLists)(queue, 1, lists);
+        CHECK(slot<QueueSignalFn>(queue, kQueueSignal)(queue, fence, value) == S_OK, "%s: queue Signal", what);
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        CHECK(slot<FenceEventFn>(fence, kFenceSetEventOnCompletion)(fence, value, event) == S_OK, "%s: fence event", what);
+        CHECK(WaitForSingleObject(event, 20000) == WAIT_OBJECT_0, "%s: GPU work completes", what);
+        CloseHandle(event);
+        for (UINT i = 0; i < 2; ++i) {
+            const size_t x = kSize * (1 + 2 * i) / 4;
+            const auto* p = static_cast<const uint8_t*>(result) + (kSize / 2) * kRowPitch + x * 4;
+            const bool wraps = i == 0 || second_wraps;
+            CHECK(p[0] == (wraps ? 255 : 0) && p[1] == 0 && p[2] == (wraps ? 0 : 255) && p[3] == 255,
+                  "%s: draw %u yielded RGBA (%u, %u, %u, %u), expected %s", what, i, p[0], p[1], p[2], p[3],
+                  wraps ? "red from wrap" : "blue from clamp");
+        }
+    };
+    resubmit(2, false, "unchanged resubmission");
+    std::memcpy(reinterpret_cast<void*>(dest.ptr + kSamplerBytes), reinterpret_cast<void*>(source.ptr), kSamplerBytes);
+    resubmit(3, true, "entry 1 changed to wrap in title memory");
 
     const std::string log = read_log();
     if (!log.empty()) {

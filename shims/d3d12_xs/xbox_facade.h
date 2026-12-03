@@ -306,8 +306,11 @@ bool bx_xbox_title_descriptors(uint64_t address, UINT count, UINT stride = 32);
    translated console shaders are enabled; otherwise it is translated as before. */
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_shader_resource_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_constant_buffer_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_shader_resource_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_constant_buffer_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
 /* pipelines.cpp: the table handle is noted for translated console draws, then bound. */
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base);
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base);
 /* pipelines.cpp: root signatures, widened for translated console shaders when those are enabled. */
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_root_signature(void* self, UINT node_mask, const void* blob, SIZE_T size,
                                                                REFIID riid, void** ppv);

@@ -129,6 +129,9 @@ void bx_xbox_descriptor_heap_forget(IUnknown* host) {
             }
         }
     }
+    if (gone.base && gone.xbox_size == bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) {
+        bx_console_forget_sampler_slots(gone.base, UINT64{gone.count} * gone.xbox_size);
+    }
     if (gone.base) XMemFree(reinterpret_cast<void*>(gone.base), gone.attributes);
 }
 
@@ -337,6 +340,28 @@ void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_constant_buffer_view(void*
     if (root_buffer_address(list, address, kRootCbvBytes, "root CBV", "SetGraphicsRootConstantBufferView(title memory without a host buffer)",
                             &host)) {
         list->SetGraphicsRootConstantBufferView(param, host);
+    }
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_shader_resource_view(void* self, UINT param,
+                                                                          D3D12_GPU_VIRTUAL_ADDRESS address) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootShaderResourceView");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (root_buffer_address(list, address, kRootSrvBytes, "compute root SRV",
+                            "SetComputeRootShaderResourceView(title memory without a host buffer)", &host)) {
+        list->SetComputeRootShaderResourceView(param, host);
+    }
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_constant_buffer_view(void* self, UINT param,
+                                                                          D3D12_GPU_VIRTUAL_ADDRESS address) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootConstantBufferView");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (root_buffer_address(list, address, kRootCbvBytes, "compute root CBV",
+                            "SetComputeRootConstantBufferView(title memory without a host buffer)", &host)) {
+        list->SetComputeRootConstantBufferView(param, host);
     }
 }
 

@@ -235,9 +235,13 @@ void STDMETHODCALLTYPE bx_xbox_device_create_unordered_access_view(void* self, I
                                                                    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                                                    D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     BX_D3D_TRACE("XboxDevice", "CreateUnorderedAccessView");
-    bx_xbox_create_host_uav(bx_xbox_host<ID3D12Device>(self), bx_xbox_unwrap_as<ID3D12Resource>(resource),
-                            bx_xbox_unwrap_as<ID3D12Resource>(counter), desc, bx_xbox_host_cpu_handle(dest),
-                            "CreateUnorderedAccessView");
+    ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
+    ID3D12Resource* host_counter = bx_xbox_unwrap_as<ID3D12Resource>(counter);
+    BxHostFormat<D3D12_UNORDERED_ACCESS_VIEW_DESC> host_fmt;
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* host_desc = host_fmt.of(desc, "CreateUnorderedAccessView");
+    bx_xbox_create_host_uav(bx_xbox_host<ID3D12Device>(self), host_resource, host_counter, desc,
+                            bx_xbox_host_cpu_handle(dest), "CreateUnorderedAccessView");
+    bx_console_mark_uav(dest.ptr, host_resource, host_counter, host_desc);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_render_target_view(void* self, ID3D12Resource* resource,

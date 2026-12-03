@@ -978,7 +978,10 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const 
     if (!resource) return;
     D3D12_UNORDERED_ACCESS_VIEW_DESC pc{};
     std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
+    BxHostFormat<D3D12_UNORDERED_ACCESS_VIEW_DESC> host_fmt;
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* host_desc = host_fmt.of(&pc, "CreatePlacedRawUnorderedAccessViewX");
     bx_xbox_create_host_uav(device, resource, nullptr, &pc, bx_xbox_host_cpu_handle(dest), "CreatePlacedRawUnorderedAccessViewX");
+    bx_console_mark_uav(dest.ptr, resource, nullptr, host_desc);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_srv_x(void* self, ID3D12Resource* resource, const void* xbox_desc,
@@ -999,8 +1002,12 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Reso
     BX_D3D_TRACE("XboxDevice", "CreatePlacedUnorderedAccessViewX");
     D3D12_UNORDERED_ACCESS_VIEW_DESC pc{};
     if (xbox_desc) std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
-    bx_xbox_create_host_uav(bx_xbox_host<ID3D12Device>(self), bx_xbox_unwrap_as(resource), nullptr, xbox_desc ? &pc : nullptr,
+    ID3D12Resource* host_resource = bx_xbox_unwrap_as(resource);
+    BxHostFormat<D3D12_UNORDERED_ACCESS_VIEW_DESC> host_fmt;
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* host_desc = xbox_desc ? host_fmt.of(&pc, "CreatePlacedUnorderedAccessViewX") : nullptr;
+    bx_xbox_create_host_uav(bx_xbox_host<ID3D12Device>(self), host_resource, nullptr, xbox_desc ? &pc : nullptr,
                             bx_xbox_host_cpu_handle(dest), "CreatePlacedUnorderedAccessViewX");
+    bx_console_mark_uav(dest.ptr, host_resource, nullptr, host_desc);
 }
 
 bool bx_xbox_try_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, D3D12_GPU_VIRTUAL_ADDRESS* host) {

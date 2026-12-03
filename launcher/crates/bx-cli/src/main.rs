@@ -73,7 +73,7 @@ fn usage_text() -> &'static str {
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
        bx-cli shader translate <vs> <ps> --out <dir> [--root <layout>]   Translate a console VS/PS pair to HLSL (gfx10-translate); <layout> is the root signature's parameters, e.g. T,S:0:0,C2:1:0,B:2:0[,mem]\n\
-       bx-cli shader coverage <dir>          Rank what blocks translation across a folder of *_VS.* / *_PS.* shaders\n\
+       bx-cli shader coverage <dir>          Rank what blocks translation across a folder of *_VS.* / *_PS.* / *_CS.* shaders\n\
        bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>] [--ghidra-results <dir>] [--dxc-dir <dir>]   Remember where the target build, the GDK, the target build's Ghidra results and open-source DXC are on this machine (saved outside the repository); --find searches the home folder for them\n\
        bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, the Ghidra results, disk space. Fails if anything is missing\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
@@ -2295,7 +2295,7 @@ fn cmd_shader_translate(args: &[String]) -> ExitCode {
 /// `*_PS.*`) translate, and what blocks the rest, most frequent first.
 fn cmd_shader_coverage(args: &[String]) -> ExitCode {
     let [dir] = args else {
-        eprintln!("usage: bx-cli shader coverage <folder of *_VS.* / *_PS.* shaders>");
+        eprintln!("usage: bx-cli shader coverage <folder of *_VS.* / *_PS.* / *_CS.* shaders>");
         return ExitCode::FAILURE;
     };
     let cov = match gfx10_translate::coverage::scan(Path::new(dir)) {

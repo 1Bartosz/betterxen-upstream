@@ -90,6 +90,10 @@ void bx_console_note_table(ID3D12GraphicsCommandList* list, UINT param, uint64_t
 void bx_console_note_compute_table(ID3D12GraphicsCommandList* list, UINT param, uint64_t title_handle);
 void bx_console_record_draw(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline);
 void bx_console_record_dispatch(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline);
+/* False when a table entry the translated compute pipeline uses holds no view of the kind its
+   shader declares at the time of the dispatch: the dispatch is then skipped (logged) rather than
+   run on a binding the host leaves undefined. */
+bool bx_console_dispatch_bound(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline);
 void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list);
 /* Before `queue` executes `host_lists`: writes the views their translated draws/dispatches use. Texture
    contents copied for those views are uploaded by a list of the shim's own, executed on `queue`

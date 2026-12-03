@@ -1281,6 +1281,7 @@ impl Translator {
                         ));
                     } else if depth == 0
                         && has_sync
+                        && !trimmed.starts_with('{')
                         && (trimmed.contains(" = bx_readlane64(")
                             || trimmed.contains(" = bx_readfirstlane64("))
                     {
@@ -1355,9 +1356,11 @@ impl Translator {
                 let m = &inst.mods;
                 // v_permlane16 / v_permlanex16 use op_sel bits 0..1 for fi and bc.
                 let permlane = matches!(inst.name, "v_permlane16_b32" | "v_permlanex16_b32");
+                let float_sources = float_op || inst.name == "v_cndmask_b32_e64";
                 if (!permlane && m.op_sel != 0)
                     || (permlane && (m.op_sel & !0x3) != 0)
-                    || (!float_op && (m.clamp || m.omod != 0 || m.abs != 0))
+                    || (!float_op && (m.clamp || m.omod != 0))
+                    || (!float_sources && m.abs != 0)
                 {
                     return refuse(format!("modifier in '{inst}'"));
                 }
@@ -1708,8 +1711,13 @@ impl Translator {
                 self.uses_wave64 = true;
                 self.uses_gi = true;
                 if let Some(d) = self.mask_dst(&ops[0])? {
+                    let guard = if self.structured && self.group_threads() > 64 {
+                        "if (bx_run) "
+                    } else {
+                        ""
+                    };
                     self.emit(format!(
-                        "{{ uint2 bx_qb = bx_ballot64({m}, bx_gi); uint bx_ql = bx_gi & 63u; uint bx_qw = (bx_ql < 32u) ? bx_qb.x : bx_qb.y; {d} = ((bx_qw >> (bx_ql & 28u)) & 0xfu) != 0u; scc = (bx_qb.x | bx_qb.y) != 0u; }}"
+                        "{{ uint2 bx_qb = bx_ballot64({m}, bx_gi); uint bx_ql = bx_gi & 63u; uint bx_qw = (bx_ql < 32u) ? bx_qb.x : bx_qb.y; {guard}{{ {d} = ((bx_qw >> (bx_ql & 28u)) & 0xfu) != 0u; scc = (bx_qb.x | bx_qb.y) != 0u; }} }}"
                     ));
                 }
                 return Ok(true);

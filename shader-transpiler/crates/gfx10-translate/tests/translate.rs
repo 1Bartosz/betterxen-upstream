@@ -1301,13 +1301,15 @@ fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
     for expected in [
         "while (++bx_iter < 65536u)",
         "uint bx_cur = bx_group_min(blk, bx_gi);",
-        "bx_readlane64(v0, ((bx_gi & 32u) | ((((bx_gi & 31u) & 31u) | 0u) ^ 0u)), bx_gi)",
+        "{ uint bx_sw = bx_readlane64(v0, ((bx_gi & 32u) | ((((bx_gi & 31u) & 31u) | 0u) ^ 0u)), bx_gi); if (exec) { v0 = bx_sw; } }",
         "uint2 bx_qb = bx_ballot64(exec, bx_gi);",
-        "if (bx_run) { if (exec) { v3 = min(min(v0, v1), v2); } }",
-        "if (bx_run) { if (exec) { v4 = (uint)max(max((int)v0, (int)v1), (int)v2); } }",
-        "if (bx_run) { if (exec) { v5 = max(min(v0, v1), min(max(v0, v1), v2)); } }",
+        "if (bx_run) { m10 = ((bx_qw >> (bx_ql & 28u)) & 0xfu) != 0u; scc = (bx_qb.x | bx_qb.y) != 0u; }",
+        "if (!bx_run) { exec = false; }",
+        "if (exec) {\n                v3 = min(min(v0, v1), v2);",
+        "if (exec) {\n                v4 = (uint)max(max((int)v0, (int)v1), (int)v2);",
+        "if (exec) {\n                v5 = max(min(v0, v1), min(max(v0, v1), v2));",
         "((asfloat(v0)) == 0.0f || (asfloat(v1)) == 0.0f) ? (asfloat(v2)) : mad(asfloat(v0), asfloat(v1), asfloat(v2))",
-        "asuint(m10 ? (abs(asfloat(v1))) : (asfloat((asuint(-asfloat(v0))))))",
+        "asuint(m10 ? (asfloat((asuint(abs(asfloat(v1)))))) : (asfloat((asuint(-asfloat(v0))))))",
     ] {
         assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
     }

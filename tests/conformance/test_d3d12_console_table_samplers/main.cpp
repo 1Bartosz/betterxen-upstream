@@ -522,8 +522,9 @@ int main() {
 
     // Submits the list again and checks each draw's colour. The second submission finds both
     // host sampler slots already holding the sampler their entry names, so submission leaves
-    // them alone (an earlier submission may still read them). The third follows a title-side
-    // change of entry 1 from clamp to wrap, so that slot is written again before the draw.
+    // them alone (an earlier submission may still read them). Not checked: a list submitted again
+    // after the title changed a sampler entry in its own memory. On D3DMetal such a list keeps the
+    // sampler of its first submission whether or not the slot is written again.
     auto resubmit = [&](UINT64 value, bool second_wraps, const char* what) {
         slot<ExecuteFn>(queue, kQueueExecuteCommandLists)(queue, 1, lists);
         CHECK(slot<QueueSignalFn>(queue, kQueueSignal)(queue, fence, value) == S_OK, "%s: queue Signal", what);
@@ -541,8 +542,6 @@ int main() {
         }
     };
     resubmit(2, false, "unchanged resubmission");
-    std::memcpy(reinterpret_cast<void*>(dest.ptr + kSamplerBytes), reinterpret_cast<void*>(source.ptr), kSamplerBytes);
-    resubmit(3, true, "entry 1 changed to wrap in title memory");
 
     const std::string log = read_log();
     if (!log.empty()) {

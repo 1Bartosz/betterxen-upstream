@@ -5,7 +5,7 @@
 //! the translator has. Refusals are checked separately.
 
 use gfx10_translate::decode::decode;
-use gfx10_translate::translate::{Stage, Translator, translate_pair};
+use gfx10_translate::translate::{Stage, Translator, translate_compute_rooted, translate_pair};
 
 fn words(hex: &str) -> Vec<u32> {
     hex.split_whitespace()
@@ -1051,4 +1051,146 @@ fn f16_interpolation_refused() {
         err.to_string().contains("16-bit interpolation"),
         "expected the 16-bit interpolation refusal, got: {err}"
     );
+}
+
+/// Compute stage: root UAV buffer_store_dword, s4 root base, group ID after root data, v0 thread ID.
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn compute_root_uav_store_and_system_ids() {
+    let cs = decode(&words(
+        "d7460000 04010c06 be880404 be8a03c1 be8b03ff 31016fac 34000082 e0701000 80020000 bf810000",
+    ))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Uav,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let t =
+        translate_compute_rooted(&cs, [64, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(
+        h.contains("RWByteAddressBuffer rootbuf0 : register(u0, space0);"),
+        "{h}"
+    );
+    assert!(h.contains("[numthreads(64, 1, 1)]"), "{h}");
+    assert!(h.contains("uint3 bx_gid : SV_GroupID"), "{h}");
+    assert!(h.contains("uint3 bx_gtid : SV_GroupThreadID"), "{h}");
+    assert!(h.contains("uint s6 = bx_gid.x;"), "{h}");
+    assert!(h.contains("uint v0 = bx_gtid.x;"), "{h}");
+    assert!(h.contains("rootbuf0.Store((v0 + 0u) + 0u, v0);"), "{h}");
+    assert_eq!(t.layout, "USE ROOT 0\n");
+    assert_eq!(t.numthreads, [64, 1, 1]);
+}
+
+/// Compute stage: table UAV buffer (`USE UAVBUF`) and 2D RWTexture (`USE UAVTEX`, `image_store`).
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn compute_table_image_store_and_uav_buffer_store() {
+    let cs = decode(&words(
+        "be850380 f40c0202 fa000020 f4080402 fa000000 f0201f08 00020200 e0701000 80040200 bf810000",
+    ))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Table,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let t = translate_compute_rooted(&cs, [8, 8, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(
+        h.contains("RWByteAddressBuffer uavbuf0 : register(u0, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("RWTexture2D<float4> uavtex1 : register(u1, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains(
+            "uavtex1[uint2(v0, v1)] = float4(asfloat(v2), asfloat(v3), asfloat(v4), asfloat(v5));"
+        ),
+        "{h}"
+    );
+    assert!(h.contains("uavbuf0.Store((v0 + 0u) + 0u, v2);"), "{h}");
+    assert_eq!(t.layout, "USE UAVBUF 0\nUSE UAVTEX 1\n");
+    assert_eq!(Stage::Compute, Stage::Compute);
+}
+
+/// Compute stage: LDS (`ds_write_b32`, `s_barrier`, `ds_read2_b32`), wave64 (`v_mbcnt`,
+/// `v_cmp_class_f16`, `s_bcnt1` on `vcc_lo`/`vcc_hi`, `v_permlanex16`, `v_readlane`), and
+/// buffer atomics (`buffer_atomic_add ... glc` and `buffer_atomic_umax`).
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn compute_lds_atomics_and_wave64_ops() {
+    let cs = decode(&words(
+        "d8340000 00000100 bf8a0000 d8dc2000 02000000 d7650004 020100c1 d7660004 020208c1 \
+         7d1e02ff 00007c01 be880f6b be890f6a d7780005 02010101 d760000a 02017f05 \
+         be8c0404 be8e03c1 be8f03ff 31016fac e0c84000 80030200 e0e00004 80030300 bf810000",
+    ))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Uav,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let t =
+        translate_compute_rooted(&cs, [64, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(h.contains("groupshared uint bx_lds[7168];"), "{h}");
+    assert!(h.contains("groupshared uint bx_w64_data[64];"), "{h}");
+    assert!(h.contains("GroupMemoryBarrierWithGroupSync();"), "{h}");
+    assert!(h.contains("bx_lds[((v0) >> 2) + 32u]"), "{h}");
+    assert!(h.contains("bx_class_f16(0x7c01u, v1)"), "{h}");
+    assert!(h.contains("bx_ballot64(vcc, bx_gi)"), "{h}");
+    assert!(h.contains("bx_readlane64(v5, 63u, bx_gi)"), "{h}");
+    assert!(
+        h.contains("rootbuf0.InterlockedAdd(0u, v2, bx_orig); v2 = bx_orig;"),
+        "{h}"
+    );
+    assert!(h.contains("rootbuf0.InterlockedMax(4u, v3);"), "{h}");
+}
+
+/// 16-bit packed unsigned integer image coordinates (`a16`) on `image_load` and `image_store`.
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn compute_a16_image_load_and_store() {
+    let cs = decode(&words(
+        "be880304 be890380 f40c0304 fa000000 f40c0504 fa000020 bf8cc07f \
+         f0000308 40030200 bf8c3f70 f0200308 40050200 bf810000",
+    ))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Table,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let t = translate_compute_rooted(&cs, [8, 8, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(
+        h.contains("tex0.Load(int3(int(v0 & 0xffffu), int(v0 >> 16), 0))"),
+        "{h}"
+    );
+    assert!(
+        h.contains("uavtex1[uint2((v0 & 0xffffu), (v0 >> 16))] = float4(asfloat(v2), asfloat(v3), 0.0f, 0.0f);"),
+        "{h}"
+    );
+    assert!(t.layout.contains("USE TEX 0\n"), "{}", t.layout);
+    assert!(t.layout.contains("USE UAVTEX 1\n"), "{}", t.layout);
 }

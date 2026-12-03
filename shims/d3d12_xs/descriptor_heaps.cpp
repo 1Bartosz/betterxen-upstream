@@ -335,6 +335,28 @@ void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_constant_buffer_view(void*
     }
 }
 
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_shader_resource_view(void* self, UINT param,
+                                                                          D3D12_GPU_VIRTUAL_ADDRESS address) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootShaderResourceView");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (root_buffer_address(list, address, kRootSrvBytes, "compute root SRV",
+                            "SetComputeRootShaderResourceView(title memory without a host buffer)", &host)) {
+        list->SetComputeRootShaderResourceView(param, host);
+    }
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_constant_buffer_view(void* self, UINT param,
+                                                                          D3D12_GPU_VIRTUAL_ADDRESS address) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootConstantBufferView");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (root_buffer_address(list, address, kRootCbvBytes, "compute root CBV",
+                            "SetComputeRootConstantBufferView(title memory without a host buffer)", &host)) {
+        list->SetComputeRootConstantBufferView(param, host);
+    }
+}
+
 void STDMETHODCALLTYPE bx_xbox_list_ia_set_vertex_buffers(void* self, UINT start, UINT count,
                                                           const D3D12_VERTEX_BUFFER_VIEW* views) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "IASetVertexBuffers");

@@ -387,8 +387,8 @@ HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, 
         type = host_topology_type(type);
         std::memcpy(&stream[topology_at], &type, sizeof(type));
     }
-    D3D12_PIPELINE_STATE_STREAM_DESC admitted = *desc;
-    admitted.pPipelineStateSubobjectStream = stream.data();
+    // copy_stream renumbered the stream for the host and may have dropped Xbox-only records.
+    const D3D12_PIPELINE_STATE_STREAM_DESC admitted{stream.size(), stream.data()};
     // The shader gate refused a stage: console code. The pair is kept for its first draw.
     if (FAILED(hr)) return refused(device, hr, "stream", riid, ppv, bx_console_pipeline_create(device, stream, offsets, names, root_offset));
     hr = device->CreatePipelineState(&admitted, riid, ppv);

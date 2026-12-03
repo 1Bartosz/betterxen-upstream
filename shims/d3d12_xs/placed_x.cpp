@@ -178,7 +178,7 @@ void release_texture_memory(const void* host) {
 }
 
 // Copies between a buffer's title memory and its host resource, when the host is CPU-mappable.
-bool copy_buffer(const Shadow& s, bool to_host, uint64_t begin, uint64_t end) {
+bool copy_buffer(const Shadow& s, bool to_host, uint64_t begin, uint64_t end, BxTitleCopy path) {
     if (!s.buffer || end <= begin || end > s.size) return false;
     void* mapped = nullptr;
     const D3D12_RANGE none{0, 0};
@@ -187,6 +187,7 @@ bool copy_buffer(const Shadow& s, bool to_host, uint64_t begin, uint64_t end) {
     auto* title = reinterpret_cast<uint8_t*>(s.title_va) + begin;
     if (to_host) std::memcpy(host, title, static_cast<size_t>(end - begin));
     else std::memcpy(title, host, static_cast<size_t>(end - begin));
+    bx_title_copy_count(path, end - begin);
     const D3D12_RANGE written{static_cast<SIZE_T>(begin), static_cast<SIZE_T>(end)};
     s.host->Unmap(0, to_host ? &written : &none);
     return true;
@@ -385,6 +386,7 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
         if (SUCCEEDED(resource->Map(0, nullptr, &mapped)) && mapped) {
             if (readable(title, desc.Width)) {
                 std::memcpy(mapped, title, static_cast<size_t>(desc.Width));
+                bx_title_copy_count(BxTitleCopy::ShadowCreate, desc.Width);
             } else {
                 bx_log_emit(BX_LOG_WARN, "d3d12_xs", "placed_x_shadow", "title memory not readable; shadow left zeroed");
             }
@@ -977,7 +979,7 @@ void bx_xbox_refresh_bound_memory(ID3D12CommandList* const* host_lists, UINT cou
         const size_t i = buffer_holding_locked(r.va, r.size);
         if (i == SIZE_MAX) continue;
         const uint64_t begin = r.va - g_shadows[i].title_va;
-        copy_buffer(g_shadows[i], true, begin, begin + r.size);
+        copy_buffer(g_shadows[i], true, begin, begin + r.size, BxTitleCopy::BoundRefresh);
     }
 }
 
@@ -1124,9 +1126,11 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
             }
             subresources = 1;
             hr = S_OK;
+            bx_title_copy_count(BxTitleCopy::TextureUpload, static_cast<uint64_t>(row) * shadow.desc.Height);
         } else {
             hr = bx_gdk_xg_detile(shadow.desc, reinterpret_cast<const void*>(shadow.title_va), known.mapped, known.footprints.data(),
                                   known.rows.data(), static_cast<UINT>(known.footprints.size()), &subresources);
+            if (hr == S_OK) bx_title_copy_count(BxTitleCopy::TextureUpload, bytes);
         }
     }
     if (hr == S_OK && shadow.reserved) {
@@ -1323,7 +1327,7 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_resource_map(void* self, UINT subre
             title_va = s.title_va;
             // Make GPU results visible: refresh the read range of title memory from the host.
             const uint64_t begin = read ? read->Begin : 0, end = read ? read->End : s.size;
-            if (s.buffer && end > begin) copy_buffer(s, false, begin, end < s.size ? end : s.size);
+            if (s.buffer && end > begin) copy_buffer(s, false, begin, end < s.size ? end : s.size, BxTitleCopy::MapRead);
             ++s.mapped;
             g_mapped_hosts.insert(s.host);
         }
@@ -1354,7 +1358,7 @@ extern "C" void STDMETHODCALLTYPE bx_xbox_resource_unmap(void* self, UINT subres
             Shadow& s = g_shadows[i];
             // Hand the CPU's writes to the host resource (a null range means all of it).
             const uint64_t begin = written ? written->Begin : 0, end = written ? written->End : s.size;
-            if (s.buffer && end > begin) copy_buffer(s, true, begin, end < s.size ? end : s.size);
+            if (s.buffer && end > begin) copy_buffer(s, true, begin, end < s.size ? end : s.size, BxTitleCopy::UnmapWrite);
             if (s.mapped > 0) --s.mapped;
             if (!s.mapped) g_mapped_hosts.erase(s.host);
             return;
@@ -1385,6 +1389,6 @@ void bx_xbox_sync_mapped_buffers() {
             }
             continue;
         }
-        copy_buffer(s, true, 0, s.size);
+        copy_buffer(s, true, 0, s.size, BxTitleCopy::MappedSync);
     }
 }

@@ -399,8 +399,12 @@ fn is_wine_or_guest(command: &str) -> bool {
         return true;
     }
     // `ps` prints an image whose arguments are gone as `(wine)`, which is the whole command
-    // for that process. A later token of that form is the same marker.
-    command.split_whitespace().skip(1).any(wine_process_name)
+    // for that process. A later token of that form is the same marker. Other later tokens
+    // (such as an unrelated program's `.exe` argument) are not matched.
+    command
+        .split_whitespace()
+        .skip(1)
+        .any(|token| token.starts_with('(') && wine_process_name(token))
 }
 
 fn wine_process_name(token: &str) -> bool {
@@ -709,6 +713,7 @@ PID PGID STAT COMMAND
   112   112 S+   (wine)
   201   201 UE   /usr/libexec/UserEventAgent (System)
   202   202 E    /bin/zsh
+  203   203 E    /usr/bin/unzip installer.exe
 ";
         let stuck = stuck_exiting_wine(text);
         let flagged: Vec<(u32, &str)> = stuck

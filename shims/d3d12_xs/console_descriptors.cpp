@@ -40,6 +40,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -50,6 +51,8 @@
 namespace {
 
 constexpr uint32_t kMarkerMagic = 0x31445842u;   // "BXD1"
+constexpr uint32_t kSamplerMagic = 0x31535842u;   // "BXS1"
+constexpr UINT kSamplerSize = 16;
 constexpr UINT kDescriptorSize = 32;             // console CBV/SRV/UAV descriptor
 constexpr UINT kTables = 8;                      // root parameters followed per list
 
@@ -85,6 +88,14 @@ std::mutex g_view_lock;
 std::vector<View> g_views(1);   // id 0 is never used
 std::vector<std::string> g_view_keys(1);
 std::unordered_map<std::string, uint32_t> g_view_ids;
+std::mutex g_sampler_lock;
+std::vector<D3D12_SAMPLER_DESC> g_samplers(1);
+std::unordered_map<std::string, uint32_t> g_sampler_ids;
+// Sampler id each title sampler slot's host descriptor already holds, under g_sampler_lock.
+// Submission rewrites a host slot only when this differs, so a slot an earlier submission may
+// still be reading is not written again with the same sampler (#829 review). A slot whose id
+// changes was changed in title memory, which the title does only once the GPU is done with it.
+std::map<uint64_t, uint32_t> g_host_sampler;
 std::unordered_map<const ID3D12Resource*, std::vector<uint32_t>> g_views_of;   // resource -> ids of its views
 
 /* `owner`: the resource the view depends on, when the shim may release it early; an SRV/UAV's own
@@ -164,6 +175,35 @@ std::unordered_map<const void*, std::array<uint64_t, kTables>> g_compute_tables;
 
 std::atomic<uint64_t> g_resolved{0};
 std::atomic<uint64_t> g_unmarked{0};
+
+void resolve_sampler(ID3D12Device* device, const char* key, const BxConsoleUse& use, uint64_t entry) {
+    uint32_t words[4]{};
+    std::memcpy(words, reinterpret_cast<const void*>(entry), sizeof(words));
+    D3D12_SAMPLER_DESC desc{};
+    bool marked = false;
+    if (words[0] == kSamplerMagic && words[1] != 0 && words[2] == ~words[1]) {
+        std::lock_guard<std::mutex> guard(g_sampler_lock);
+        marked = words[1] < g_samplers.size();
+        if (marked) desc = g_samplers[words[1]];
+    }
+    if (marked) {
+        {
+            std::lock_guard<std::mutex> guard(g_sampler_lock);
+            auto [it, inserted] = g_host_sampler.try_emplace(entry, words[1]);
+            if (!inserted && it->second == words[1]) return;   // the host slot already holds it
+            it->second = words[1];
+        }
+        device->CreateSampler(&desc, bx_xbox_host_cpu_handle({static_cast<SIZE_T>(entry)}));
+        ++g_resolved;
+    } else {
+        uint64_t total = 0;
+        if (sampled(g_unmarked, &total)) {
+            log(BX_LOG_WARN, "console_descriptor",
+                "pipeline %s reads sampler entry %u of root parameter %u without a tracked sampler; left as the host heap has it; total=%llu",
+                key, use.entry, use.param, static_cast<unsigned long long>(total));
+        }
+    }
+}
 
 /* Writes the host view for one table entry a translated draw or dispatch uses. */
 void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uint64_t entry, BxTextureUploads* uploads) {
@@ -280,6 +320,21 @@ void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D1
     write_marker(title_handle, intern(key, view));
 }
 
+void bx_console_mark_sampler(uint64_t title_handle, const D3D12_SAMPLER_DESC& host_desc) {
+    if (!bx_console_shaders_enabled() || !bx_xbox_title_descriptors(title_handle, 1, kSamplerSize)) return;
+    uint32_t id;
+    {
+        const std::string key(reinterpret_cast<const char*>(&host_desc), sizeof(host_desc));
+        std::lock_guard<std::mutex> guard(g_sampler_lock);
+        auto [i, inserted] = g_sampler_ids.try_emplace(key, static_cast<uint32_t>(g_samplers.size()));
+        if (inserted) g_samplers.push_back(host_desc);
+        id = i->second;
+        g_host_sampler[title_handle] = id;   // the caller wrote this sampler to the host slot
+    }
+    const uint32_t words[4] = {kSamplerMagic, id, ~id, 0};
+    std::memcpy(reinterpret_cast<void*>(title_handle), words, sizeof(words));
+}
+
 void bx_console_mark_uav(uint64_t title_handle, ID3D12Resource* host, ID3D12Resource* counter,
                          const D3D12_UNORDERED_ACCESS_VIEW_DESC* host_desc) {
     if (!bx_console_shaders_enabled() || !title_handle || !host) return;
@@ -295,10 +350,32 @@ void bx_console_mark_uav(uint64_t title_handle, ID3D12Resource* host, ID3D12Reso
     write_marker(title_handle, intern(key, view));
 }
 
-void bx_console_copy_title(uint64_t dest, uint64_t src, UINT count) {
+void bx_console_copy_title(uint64_t dest, uint64_t src, UINT count, UINT stride) {
     if (!bx_console_shaders_enabled() || !count || dest == src) return;
-    if (!bx_xbox_title_descriptors(dest, count) || !bx_xbox_title_descriptors(src, count)) return;
-    std::memmove(reinterpret_cast<void*>(dest), reinterpret_cast<const void*>(src), static_cast<size_t>(kDescriptorSize) * count);
+    if (!bx_xbox_title_descriptors(dest, count, stride) || !bx_xbox_title_descriptors(src, count, stride)) {
+        // The host slots changed but their source is unknown: resolve them again at submission.
+        if (stride == kSamplerSize) bx_console_forget_sampler_slots(dest, UINT64{stride} * count);
+        return;
+    }
+    std::memmove(reinterpret_cast<void*>(dest), reinterpret_cast<const void*>(src), static_cast<size_t>(stride) * count);
+    if (stride != kSamplerSize) return;
+    // The host copy moved the host descriptors too: the destination slots hold what the sources did.
+    std::lock_guard<std::mutex> guard(g_sampler_lock);
+    std::vector<std::pair<bool, uint32_t>> held(count);
+    for (UINT i = 0; i < count; ++i) {
+        auto it = g_host_sampler.find(src + UINT64{stride} * i);
+        if (it != g_host_sampler.end()) held[i] = {true, it->second};
+    }
+    for (UINT i = 0; i < count; ++i) {
+        const uint64_t slot = dest + UINT64{stride} * i;
+        if (held[i].first) g_host_sampler[slot] = held[i].second;
+        else g_host_sampler.erase(slot);
+    }
+}
+
+void bx_console_forget_sampler_slots(uint64_t base, uint64_t bytes) {
+    std::lock_guard<std::mutex> guard(g_sampler_lock);
+    g_host_sampler.erase(g_host_sampler.lower_bound(base), g_host_sampler.lower_bound(base + bytes));
 }
 
 void bx_console_note_table(ID3D12GraphicsCommandList* list, UINT param, uint64_t title_handle) {
@@ -349,6 +426,8 @@ bool bx_console_dispatch_bound(ID3D12GraphicsCommandList* list, const std::share
     }
     for (size_t u = 0; u < use_count; ++u) {
         if (uses[u].param >= kTables || !tables[uses[u].param]) continue;
+        // Samplers live in their own heap and are resolved at submission; any entry dispatches.
+        if (uses[u].kind == BxConsoleUseKind::Sampler) continue;
         const uint64_t entry = tables[uses[u].param] + static_cast<uint64_t>(kDescriptorSize) * uses[u].entry;
         if (!bx_xbox_title_descriptors(entry, 1)) continue;
         uint32_t words[4] = {};
@@ -475,10 +554,13 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
         if (!bx_console_pipeline_info(draw.pipeline.get(), &device, &uses, &use_count, &key)) continue;
         for (size_t u = 0; u < use_count; ++u) {
             if (uses[u].param >= kTables || !draw.tables[uses[u].param]) continue;
-            const uint64_t entry = draw.tables[uses[u].param] + static_cast<uint64_t>(kDescriptorSize) * uses[u].entry;
-            if (!bx_xbox_title_descriptors(entry, 1)) continue;
-            if (!done.insert(entry * 4 + static_cast<uint64_t>(uses[u].kind)).second) continue;
-            resolve(device, key, uses[u], entry, uploads.list ? &uploads : nullptr);
+            const bool sampler = uses[u].kind == BxConsoleUseKind::Sampler;
+            const UINT stride = sampler ? kSamplerSize : kDescriptorSize;
+            const uint64_t entry = draw.tables[uses[u].param] + static_cast<uint64_t>(stride) * uses[u].entry;
+            if (!bx_xbox_title_descriptors(entry, 1, stride)) continue;
+            if (!done.insert(entry * 8 + static_cast<uint64_t>(uses[u].kind)).second) continue;
+            if (sampler) resolve_sampler(device, key, uses[u], entry);
+            else resolve(device, key, uses[u], entry, uploads.list ? &uploads : nullptr);
         }
     }
     if (uploads.list) {

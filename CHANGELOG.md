@@ -30,6 +30,7 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **Translated pixel shaders use their descriptor-table samplers (#750).** Fixed sampler-table offsets bind the matching host sampler, including descriptors copied by the title. A host sampler slot is written at submission only when the sampler its title entry names changed, so a slot an earlier submission may still read is not rewritten. Compute dispatches do not wait on sampler entries. Inline and dynamically indexed table samplers still use the existing fallback.
 - **Console shader translation and compute dispatch bindings (`gfx10-translate`, `d3d12_xs`, `bx-cli`).**
   - Scalar operations now write SCC for the branch or select that follows them: result != 0 for `s_and_b32`, `s_or_b32`, `s_xor_b32`, `s_lshl_b32`, `s_lshr_b32`, `s_ashr_i32`, `s_bfe_*` and `s_bcnt1_i32_b32`; carry, borrow and signed overflow for `s_add_u32`, `s_sub_u32`, `s_add_i32`, `s_sub_i32`; "the first source was chosen" for `s_min_*`/`s_max_*`. Before, only compares wrote it, so such a branch read a stale condition.
   - `s_bfe_u32` is translated (it was dropped unless it masked a copied table pointer in place), and `s_bfe_i32` is added. The `alu` golden gains the extract the Python prototype left out.

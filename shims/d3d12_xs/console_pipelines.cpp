@@ -18,10 +18,9 @@
  * pipelines than it draws.
  *
  * Translated shaders read entry k of root parameter i's descriptor table as register k of space
- * 100 + i (b for constant buffers, t for textures), and sample with s0 of space 100. Every root
- * signature is therefore widened with those ranges, overlapping the title's own, and with one
- * static sampler. That sampler is linear and wrapping whatever the title asked for: the console
- * sampler a shader names is not decoded yet.
+ * 100 + i (b for constant buffers, t for textures) or space 200 + i (s for samplers).
+ * The host root signature aliases those registers to the corresponding title table entries.
+ * The static sampler at s0 of space 100 remains the fallback for unmodelled samplers.
  *
  * Root signature layouts (#715). A console shader's root arguments are packed values in
  * root-parameter order, so which register holds which parameter depends on the parameter list
@@ -56,6 +55,7 @@
 namespace {
 
 constexpr UINT kWidenedEntries = 8;      // registers 0..7 of each widened space
+constexpr UINT kSamplerSpace = 200;      // space of root parameter 0's sampler table
 constexpr UINT kFirstSpace = 100;        // space of root parameter 0's table
 
 bool env_is_one(const char* name) {
@@ -292,7 +292,22 @@ Fn host_d3d12(const char* name) {
 }
 
 /* What the translator needs to know about a root signature: its parameters and flags. */
+unsigned sampler_mask(const D3D12_ROOT_DESCRIPTOR_TABLE1& table) {
+    unsigned mask = 0;
+    UINT64 next = 0;
+    for (UINT i = 0; i < table.NumDescriptorRanges; ++i) {
+        const auto& range = table.pDescriptorRanges[i];
+        if (range.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) return 0;
+        const auto begin = range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+                               ? next : range.OffsetInDescriptorsFromTableStart;
+        next = begin + range.NumDescriptors;
+        for (auto entry = begin; entry < next && entry < kWidenedEntries; ++entry) mask |= 1u << entry;
+    }
+    return mask;
+}
+
 struct RootLayout {
+    std::vector<unsigned> sampler_masks;
     std::vector<bx_shader_root_parameter_t> parameters;
     UINT flags = 0;
 };
@@ -326,6 +341,8 @@ std::shared_ptr<RootLayout> read_layout(const void* blob, size_t size) {
                 out.register_space = p.Descriptor.RegisterSpace;
             }
             layout->parameters.push_back(out);
+            layout->sampler_masks.push_back(p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
+                                                ? sampler_mask(p.DescriptorTable) : 0);
         }
     }
     d->Release();
@@ -350,18 +367,30 @@ ID3DBlob* widen(const void* blob, size_t size) {
         for (size_t i = 0; i < params.size(); ++i) {
             if (params[i].ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
             const auto& table = params[i].DescriptorTable;
-            if (table.NumDescriptorRanges && table.pDescriptorRanges[0].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) continue;
+            if (!table.NumDescriptorRanges) continue;
+            const bool sampler = table.pDescriptorRanges[0].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             ranges[i].assign(table.pDescriptorRanges, table.pDescriptorRanges + table.NumDescriptorRanges);
-            for (D3D12_DESCRIPTOR_RANGE_TYPE type :
-                 {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV}) {
-                D3D12_DESCRIPTOR_RANGE1 r{};
-                r.RangeType = type;
-                r.NumDescriptors = kWidenedEntries;
-                r.BaseShaderRegister = 0;
-                r.RegisterSpace = kFirstSpace + static_cast<UINT>(i);
-                r.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
-                r.OffsetInDescriptorsFromTableStart = 0;
-                ranges[i].push_back(r);
+            if (sampler) {
+                const unsigned mask = sampler_mask(table);
+                // Alias only entries declared by the title, including holes between ranges.
+                for (UINT entry = 0; entry < kWidenedEntries; ++entry) {
+                    if (!(mask & (1u << entry))) continue;
+                    ranges[i].push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, entry,
+                                         kSamplerSpace + static_cast<UINT>(i),
+                                         D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, entry});
+                }
+            } else {
+                for (D3D12_DESCRIPTOR_RANGE_TYPE type :
+                     {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV}) {
+                    D3D12_DESCRIPTOR_RANGE1 r{};
+                    r.RangeType = type;
+                    r.NumDescriptors = kWidenedEntries;
+                    r.BaseShaderRegister = 0;
+                    r.RegisterSpace = kFirstSpace + static_cast<UINT>(i);
+                    r.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+                    r.OffsetInDescriptorsFromTableStart = 0;
+                    ranges[i].push_back(r);
+                }
             }
             params[i].DescriptorTable.NumDescriptorRanges = static_cast<UINT>(ranges[i].size());
             params[i].DescriptorTable.pDescriptorRanges = ranges[i].data();
@@ -676,7 +705,7 @@ std::atomic<uint64_t> g_translated{0};
 std::atomic<uint64_t> g_untranslated{0};
 
 /* Parses `USE <kind> [param] <entry>` lines into `uses`, checking widened bounds. */
-void parse_use_line(const std::string& line, std::vector<BxConsoleUse>& uses, std::string& why) {
+void parse_use_line(const std::string& line, const RootLayout* root, std::vector<BxConsoleUse>& uses, std::string& why) {
     unsigned a = 0, b = 0;
     char kind[16] = {};
     const int got = std::sscanf(line.c_str(), "USE %15s %u %u", kind, &a, &b);
@@ -690,6 +719,8 @@ void parse_use_line(const std::string& line, std::vector<BxConsoleUse>& uses, st
         use_kind = BxConsoleUseKind::UavBuf;
     } else if (std::strcmp(kind, "UAVTEX") == 0) {
         use_kind = BxConsoleUseKind::UavTex;
+    } else if (std::strcmp(kind, "SMP") == 0 && got == 3) {
+        use_kind = BxConsoleUseKind::Sampler;
     } else {
         return;   // USE ROOT or unknown line
     }
@@ -699,6 +730,11 @@ void parse_use_line(const std::string& line, std::vector<BxConsoleUse>& uses, st
     if (entry >= kWidenedEntries) {
         char text[96];
         std::snprintf(text, sizeof(text), "it reads table entry %u, beyond the %u widened ones", entry, kWidenedEntries);
+        why = text;
+    } else if (use_kind == BxConsoleUseKind::Sampler &&
+               (!root || a >= root->sampler_masks.size() || !(root->sampler_masks[a] & (1u << entry)))) {
+        char text[112];
+        std::snprintf(text, sizeof(text), "it reads sampler entry %u, outside sampler table %u", entry, a);
         why = text;
     }
 }
@@ -750,7 +786,7 @@ void prepare(BxConsolePipeline* p) {
                 e.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
                 p->elements.push_back(e);
             } else {
-                parse_use_line(line, p->uses, why);
+                parse_use_line(line, root.get(), p->uses, why);
             }
         }
         if (compiled && why.empty() && fetched) {
@@ -822,7 +858,7 @@ void prepare_compute(BxConsolePipeline* p) {
             const size_t end = layout.find('\n', at);
             const std::string line = layout.substr(at, end == std::string::npos ? std::string::npos : end - at);
             at = end == std::string::npos ? layout.size() : end + 1;
-            parse_use_line(line, p->uses, why);
+            parse_use_line(line, root.get(), p->uses, why);
         }
         if (compiled && why.empty()) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};

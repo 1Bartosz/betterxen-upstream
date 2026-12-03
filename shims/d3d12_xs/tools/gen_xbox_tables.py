@@ -64,6 +64,7 @@ CUSTOM = {
                "CreateDescriptorHeap": "bx_xbox_device_create_descriptor_heap",
                "GetDescriptorHandleIncrementSize": "bx_xbox_device_get_descriptor_handle_increment_size",
                "CreateConstantBufferView": "bx_xbox_device_create_constant_buffer_view",
+               "CreateSampler": "bx_xbox_device_create_sampler",
                "CopyDescriptorsSimple": "bx_xbox_device_copy_descriptors_simple",
                "CopyDescriptors": "bx_xbox_device_copy_descriptors",
                "CreateCommandSignature": "bx_xbox_device_create_command_signature",

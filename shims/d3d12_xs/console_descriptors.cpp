@@ -145,6 +145,7 @@ bool constant_copy(ID3D12Device* device, uint64_t title_va, uint64_t size, D3D12
     if (cursor + aligned > kRing) cursor = 0;
     std::memset(mapped + cursor, 0, aligned);
     std::memcpy(mapped + cursor, reinterpret_cast<const void*>(title_va), size);
+    bx_title_copy_count(BxTitleCopy::ConstantCopy, size);
     out->BufferLocation = ring->GetGPUVirtualAddress() + cursor;
     out->SizeInBytes = static_cast<UINT>(aligned);
     cursor += aligned;

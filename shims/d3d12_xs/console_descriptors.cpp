@@ -198,6 +198,11 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
         ID3D12Resource* contents = released ? nullptr : bx_xbox_texture_contents(view.resource, uploads);
         device->CreateShaderResourceView(contents, view.has_srv_desc ? &view.srv : nullptr, host);
         ++g_resolved;
+    } else if (ok && use.kind == BxConsoleUseKind::Tex && view.kind == ViewKind::Uav && !released && view.resource) {
+        // A compute shader reading a RWTexture via image_load requests TEX while the title bound a UAV.
+        ID3D12Resource* contents = bx_xbox_texture_contents(view.resource, uploads);
+        device->CreateShaderResourceView(contents, nullptr, host);
+        ++g_resolved;
     } else if (ok && wants_uav && view.kind == ViewKind::Uav && !(released && !view.has_uav_desc)) {
         device->CreateUnorderedAccessView(released ? nullptr : view.resource, released ? nullptr : view.counter,
                                           view.has_uav_desc ? &view.uav : nullptr, host);
@@ -328,6 +333,50 @@ void bx_console_record_draw(ID3D12GraphicsCommandList* list, const std::shared_p
 
 void bx_console_record_dispatch(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline) {
     record_work(list, pipeline, g_compute_tables);
+}
+
+bool bx_console_dispatch_bound(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline) {
+    ID3D12Device* device = nullptr;
+    const BxConsoleUse* uses = nullptr;
+    size_t use_count = 0;
+    const char* key = "";
+    if (!bx_console_pipeline_info(pipeline.get(), &device, &uses, &use_count, &key)) return true;
+    std::array<uint64_t, kTables> tables{};
+    {
+        std::lock_guard<std::mutex> guard(g_list_lock);
+        auto bound = g_compute_tables.find(list);
+        if (bound != g_compute_tables.end()) tables = bound->second;
+    }
+    for (size_t u = 0; u < use_count; ++u) {
+        if (uses[u].param >= kTables || !tables[uses[u].param]) continue;
+        const uint64_t entry = tables[uses[u].param] + static_cast<uint64_t>(kDescriptorSize) * uses[u].entry;
+        if (!bx_xbox_title_descriptors(entry, 1)) continue;
+        uint32_t words[4] = {};
+        std::memcpy(words, reinterpret_cast<const void*>(entry), sizeof(words));
+        bool marked = words[0] == kMarkerMagic && words[2] == ~words[1];
+        ViewKind kind = ViewKind::Cbv;
+        if (marked) {
+            std::lock_guard<std::mutex> guard(g_view_lock);
+            marked = words[1] != 0 && words[1] < g_views.size();
+            if (marked) kind = g_views[words[1]].kind;
+        }
+        const BxConsoleUseKind want = uses[u].kind;
+        const bool fits = marked && (want == BxConsoleUseKind::Cb    ? kind == ViewKind::Cbv
+                                     : want == BxConsoleUseKind::Tex ? kind != ViewKind::Cbv
+                                                                     : kind == ViewKind::Uav);
+        if (fits) continue;
+        static std::atomic<uint64_t> unbound{0};
+        uint64_t total = 0;
+        if (sampled(unbound, &total)) {
+            log(BX_LOG_WARN, "console_dispatch_unbound",
+                "compute pipeline %s is not dispatched: %s entry %u of root parameter %u holds %s (%08x %08x); total=%llu", key,
+                want == BxConsoleUseKind::Cb ? "constant buffer" : want == BxConsoleUseKind::Tex ? "texture" : "UAV", uses[u].entry,
+                uses[u].param, marked ? "a view of another kind" : "no view this layer created", words[0], words[1],
+                static_cast<unsigned long long>(total));
+        }
+        return false;
+    }
+    return true;
 }
 
 void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list) {

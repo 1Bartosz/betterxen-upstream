@@ -178,7 +178,8 @@ bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = f
     if (console) {
         if (dispatch && bx_console_pipeline_is_compute(console.get())) {
             std::array<UINT, 3> threads{};
-            if (ID3D12PipelineState* host = bx_console_pipeline_for_dispatch(console.get(), &threads)) {
+            ID3D12PipelineState* host = bx_console_pipeline_for_dispatch(console.get(), &threads);
+            if (host && bx_console_dispatch_bound(list, console)) {
                 bx_console_record_dispatch(list, console);
                 list->SetPipelineState(host);
                 {

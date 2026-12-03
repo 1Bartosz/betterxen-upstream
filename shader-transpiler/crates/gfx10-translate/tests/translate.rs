@@ -1194,3 +1194,123 @@ fn compute_a16_image_load_and_store() {
     assert!(t.layout.contains("USE TEX 0\n"), "{}", t.layout);
     assert!(t.layout.contains("USE UAVTEX 1\n"), "{}", t.layout);
 }
+
+/// SOPK compares and add (`s_cmpk_*`, `s_addk_i32`: SIMM16 sign-extended for the i32 forms,
+/// zero-extended for the u32 compares), `v_cvt_f32_f16`, and an indexed table-buffer load with a
+/// byte offset. Encodings from llvm-mc (gfx1030); the expected HLSL follows the ISA's definitions.
+#[test]
+fn sopk_compares_half_conversion_and_indexed_offset_loads() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    // s_load_dwordx4 s[16:19], s[8:9], 0x20 (as typed_buffer_loads_refused_off_loads_translated)
+    // buffer_load_dword v7, v5, s[16:19], 0 idxen offset:12
+    // v_cvt_f32_f16_e32 v18, s0 ; v_cvt_f32_f16_e64 v18, v3
+    // s_addk_i32 s1, 0x108 ; s_addk_i32 s1, 0xfff0 ; s_mov_b32 null, 0 (discarded)
+    // s_cmpk_eq_i32 s2, 0x400 ; s_cselect_b32 s3, s1, s2
+    // s_cmpk_lt_i32 s2, 0xffff ; s_cselect_b32 s3, s1, s2
+    // s_cmpk_eq_u32 s2, 0xffff ; s_cselect_b32 s3, s1, s2
+    // s_cmpk_gt_u32 s2, 0x8000 ; s_cselect_b32 s3, s1, s2
+    let ps = decode(&words(
+        "f4080404 fa000020 e030200c 80040705 7e241600 d58b0012 02010103 b7810108 b781fff0 befd0380 \
+         b1820400 85030201 b382ffff 85030201 b482ffff 85030201 b5828000 85030201 \
+         f800080f 03020100 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    for expected in [
+        "cb1_word((v5 << 2) + 3u)",
+        "v18 = asuint(f16tof32(s0 & 0xffffu));",
+        "v18 = asuint(f16tof32(v3 & 0xffffu));",
+        "s1 = s1 + 264u;",
+        "s1 = s1 + 4294967280u;",
+        "scc = asint(s2) == 1024;",
+        "scc = asint(s2) < -1;",
+        "scc = s2 == 65535u;",
+        "scc = s2 > 32768u;",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+}
+
+/// Scalar operations write SCC, which a later `s_cselect`/`s_cbranch_scc` reads: result != 0 for
+/// the logic ops and shifts, signed overflow for `s_add_i32`, borrow for `s_sub_u32`, "the first
+/// source was chosen" for min/max. `s_bfe_u32`/`s_bfe_i32` extract `width` bits (S1[22:16]) from
+/// bit `offset` (S1[4:0]); `s_ff1`/`v_ffbl` give the lowest set bit or -1. Encodings from llvm-mc
+/// (gfx1030); the expected HLSL follows the ISA's definitions.
+#[test]
+fn scalar_condition_code_and_bit_fields() {
+    // s_and_b32 s3, s1, s2 ; s_cselect_b32 s4, s1, s2 ; s_add_i32 s3, s3, s1 ; s_sub_u32 s3, s1, s2
+    // s_max_u32 s3, s1, s2 ; s_lshl_b32 s3, s1, s2 ; s_bfe_u32 s5, s1, 0x4000c ; s_bfe_i32 s5, s1, s2
+    // s_ff1_i32_b32 s6, s1 ; v_ffbl_b32_e32 v1, v0 ; v_not_b32_e32 v1, v0 ; v_bfrev_b32_e32 v1, v0
+    // v_max_i32_e32 v1, v0, v1 ; exp mrt0 ; s_endpgm
+    let h = pixel_hlsl(
+        "87030201 85040201 81030103 80830201 84830201 8f030201 9385ff01 0004000c 94050201 \
+         be861301 7e027500 7e026f00 7e027100 24020300 f800080f 03020100 bf810000",
+    );
+    for expected in [
+        "s3 = (s1 & s2);\n            scc = s3 != 0u;",
+        "s4 = scc ? s1 : s2;",
+        "scc = ((((s3 ^ (s3 + s1)) & (s1 ^ (s3 + s1))) >> 31) != 0u);\n            s3 = (s3 + s1);",
+        "scc = (s2 > s1);\n            s3 = (s1 - s2);",
+        "scc = (s1 > s2);\n            s3 = max(s1, s2);",
+        "s3 = s1 << (s2 & 31u);\n            scc = s3 != 0u;",
+        "s5 = bx_bfe_u(s1, 0x4000cu);\n            scc = s5 != 0u;",
+        "s5 = bx_bfe_i(s1, s2);",
+        "s6 = firstbitlow(s1);",
+        "v1 = firstbitlow(v0);",
+        "v1 = ~v0;",
+        "v1 = reversebits(v0);",
+        "v1 = (uint)max((int)v0, (int)v1);",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+}
+
+/// Multi-wave compute structured control flow (`[numthreads(128,1,1)]` with `s_barrier` guards
+/// non-sync statements under `if (bx_run)` and bounds the block loop), plus `ds_swizzle_b32`,
+/// `s_wqm_b64` in compute, ternary `v_min3_u32` / `v_max3_i32` / `v_med3_u32`, `v_fma_legacy_f32`,
+/// and `v_cndmask_b32` with float source modifiers. Encodings from llvm-mc (gfx1030, +wavefrontsize64).
+#[test]
+fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
+    let cs = decode(&words(
+        "bf068004 bf85000d d8d4801f 02000000 be8a0a7e d5530003 040a0300 d5550004 040a0300 \
+         d5590005 040a0300 d5400006 040a0300 d5010207 202a0300 bf8a0000 be800305 be810306 \
+         be8203c1 be8303ff 31014fac e0701000 80000700 bf810000",
+    ))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![
+            RootParameter {
+                kind: RootKind::Constants,
+                values: 1,
+                register: 0,
+                space: 0,
+            },
+            RootParameter {
+                kind: RootKind::Uav,
+                values: 0,
+                register: 0,
+                space: 0,
+            },
+        ],
+        memory_based: false,
+    };
+    let t =
+        translate_compute_rooted(&cs, [128, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    for expected in [
+        "while (++bx_iter < 65536u)",
+        "uint bx_cur = bx_group_min(blk, bx_gi);",
+        "{ uint bx_sw = bx_readlane64(v0, ((bx_gi & 32u) | ((((bx_gi & 31u) & 31u) | 0u) ^ 0u)), bx_gi); if (exec) { v0 = bx_sw; } }",
+        "uint2 bx_qb = bx_ballot64(exec, bx_gi);",
+        "if (bx_run) { m10 = ((bx_qw >> (bx_ql & 28u)) & 0xfu) != 0u; scc = (bx_qb.x | bx_qb.y) != 0u; }",
+        "if (!bx_run) { exec = false; }",
+        "if (exec) {\n                v3 = min(min(v0, v1), v2);",
+        "if (exec) {\n                v4 = (uint)max(max((int)v0, (int)v1), (int)v2);",
+        "if (exec) {\n                v5 = max(min(v0, v1), min(max(v0, v1), v2));",
+        "((asfloat(v0)) == 0.0f || (asfloat(v1)) == 0.0f) ? (asfloat(v2)) : mad(asfloat(v0), asfloat(v1), asfloat(v2))",
+        "asuint(m10 ? (asfloat((asuint(abs(asfloat(v1)))))) : (asfloat((asuint(-asfloat(v0))))))",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+}

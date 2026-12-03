@@ -248,6 +248,24 @@ int main() {
         if (c) c->Release();
     }
 
+    // Layout 2 (64 KB, undefined swizzle) keeps whole 64 KiB tiles: 8x8 RGBA8 is 2,048 bytes of
+    // linear data but the request is for a 64 KB layout, so the size is 65,536.
+    {
+        XgResourceDesc d{};
+        d.Dimension = 3;
+        d.Width = 8;
+        d.Height = 8;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleCount = 1;
+        d.Layout = 2;
+        c = nullptr;
+        const HRESULT hr = create(&d, &c);
+        check(hr == S_OK && c && c->GetResourceSizeBytes() == 65536, "8x8 RGBA8 layout 2 = 65,536 bytes");
+        if (c) c->Release();
+    }
+
     // UNKNOWN (0) on a 2D colour texture is SW_4KB_S. 8x8 RGBA8 fits in one 4 KiB tile
     // (32x32 texels of 4 bytes), so the size is 4,096 and the reported mode is 5.
     // The linear size of the same texture is 2,048, so this is not the linear layout.

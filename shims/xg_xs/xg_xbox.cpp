@@ -47,6 +47,7 @@ enum : uint32_t {
 // XG_TEXTURE_LAYOUT: 0 default (the suggested swizzle; see suggested_layout), 1 row major,
 // 2 64 KB with an undefined swizzle, or 0x100 | XG_SWIZZLE_MODE to request one swizzle mode.
 constexpr uint32_t kLayoutSwizzleFlag = 0x100;
+constexpr uint32_t kLayout64KbUndefined = 2;       // XG_TEXTURE_LAYOUT_64KB: 64 KB, undefined swizzle
 constexpr uint32_t kLayoutSwizzleLinear = 0x100;   // XG_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR
 constexpr uint32_t kSwizzleModeLinear = 0;
 constexpr uint32_t kSwizzleMode64KbS = 9;          // XG_SWIZZLE_MODE_64KB_S
@@ -751,8 +752,10 @@ HRESULT LayoutComputer::create(const XgResourceDesc& d, XGTextureAddressComputer
         p.SizeBytes = cursor - p.BaseOffsetBytes;
         p.SliceSizeBytes = p.MipLayout[0].Slice2DSizeBytes;
     }
-    // The linear size itself. 64 KiB rounding is not part of a linear layout.
-    L.SizeBytes = cursor;
+    // The linear size itself: 64 KiB rounding is not part of a linear layout. A request for the
+    // 64 KB layout with an undefined swizzle keeps a whole number of 64 KiB tiles, since that is
+    // what the title asked to allocate.
+    L.SizeBytes = d.Layout == kLayout64KbUndefined ? align_up(cursor, kResourceAlign) : cursor;
     *out = c;
     return S_OK;
 }

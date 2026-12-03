@@ -24,6 +24,7 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **Three D3D12 conformance tests count each unimplemented call once (#802).** Since #799, a `stub_caller` line repeats the stub name next to the `unimpl_api` line. `test_d3d12_console_formats`, `test_d3d12_rect_list`, and `test_d3d12_unbacked_buffers` searched the log for that name, so each stub counted twice. They now count a line only when its event is `unimpl_api` and its detail is that stub.
 - **`test_veh_clwb` calls `XMemTransferMemory` with the GDK's arguments.** #768 gave the export the GDK's `(TransferType, TransferSize)` signature, but this test still declared the old `(dst, src, bytes, flags)` form. Its first argument, a pointer, was read as a transfer type and refused, so the test failed on every machine. It now checks that `XMemTransferMemory(XMemTransferTitleToSystem, 0)` succeeds, as `test_integration_boot` does.
 - **`d3d12_xs`: pipeline state streams are read with the GDK's subobject numbers.**
   - **Before:** the stream walker used the PC SDK's numbers, which match the GDK's only up to `VIEW_INSTANCING` (22). The GDK numbers AS 23 and MS 24, and has five Xbox-only subobjects at 25..29. A mesh shader (24) was therefore read as an amplification shader, an AS (23) was refused as unknown, and any Xbox-only subobject made the whole stream fail with `E_INVALIDARG`.

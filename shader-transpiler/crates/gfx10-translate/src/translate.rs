@@ -55,8 +55,8 @@ enum Prov {
     /// Loaded through a descriptor whose own origin is not modelled (sampler tables).
     Smp(String),
     VertexBuffer(u32),
-    /// A constant-buffer descriptor: entry `.1` of root parameter `.0`'s table.
-    ConstantBuffer(u32, u32),
+    /// A four-dword descriptor at byte offset `.1` of root table `.0`.
+    TableDescriptor(u32, u32),
     /// A texture descriptor: entry `.1` of root parameter `.0`'s table.
     Texture(u32, u32),
     CbWord(u32, u32, u32),
@@ -634,6 +634,7 @@ pub struct Translator {
     /// (root parameter, table entry) of every constant buffer and texture read.
     pub cbs: BTreeSet<(u32, u32)>,
     pub textures: BTreeSet<(u32, u32)>,
+    samplers: BTreeSet<(u32, u32)>,
     /// The image dimension each texture is read with (MIMG `dim`: 1 = 2D, 2 = 3D, 5 = 2D array).
     texture_dims: BTreeMap<(u32, u32), u8>,
     pub inputs: Vec<InputElement>,
@@ -676,6 +677,7 @@ impl Translator {
             sprov: HashMap::new(),
             cbs: BTreeSet::new(),
             textures: BTreeSet::new(),
+            samplers: BTreeSet::new(),
             texture_dims: BTreeMap::new(),
             inputs: Vec::new(),
             attrs: BTreeSet::new(),
@@ -1671,7 +1673,7 @@ impl Translator {
         let prov = if table == TableRef::VertexBuffers {
             Prov::VertexBuffer(off / 16)
         } else if ndw == 4 {
-            Prov::ConstantBuffer(root, off / 32)
+            Prov::TableDescriptor(root, off)
         } else if ndw == 8 {
             Prov::Texture(root, off / 32)
         } else {
@@ -1711,7 +1713,7 @@ impl Translator {
             return Ok(());
         }
         let (table, cb) = match self.sprov.get(&desc) {
-            Some(Prov::ConstantBuffer(t, cb)) => (*t, *cb),
+            Some(Prov::TableDescriptor(t, off)) => (*t, *off / 32),
             p => return refuse(format!("s_buffer_load from {p:?}")),
         };
         self.cbs.insert((table, cb));
@@ -1814,7 +1816,8 @@ impl Translator {
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        if let Some(Prov::ConstantBuffer(table, cb)) = self.sprov.get(&rsrc).cloned() {
+        if let Some(Prov::TableDescriptor(table, off)) = self.sprov.get(&rsrc).cloned() {
+            let cb = off / 32;
             // A load from a buffer bound through a root table: element i is 16 bytes.
             self.cbs.insert((table, cb));
             let cb = res_suffix(table, cb);
@@ -2365,8 +2368,24 @@ impl Translator {
         }
     }
 
+    fn image_sampler(&mut self, inst: &Inst) -> Result<String, Unsupported> {
+        if self.root.is_some()
+            && let Some((n, _)) = inst.ops.get(3).and_then(Operand::sgpr)
+            && let Some(&Prov::TableDescriptor(table, off)) = self.sprov.get(&n)
+        {
+            if off % 16 != 0 {
+                return refuse(format!("unaligned sampler descriptor in '{inst}'"));
+            }
+            let entry = off / 16;
+            self.samplers.insert((table, entry));
+            Ok(format!("smp_table{table}_{entry}"))
+        } else {
+            Ok("smp0".into())
+        }
+    }
+
     /// image_sample* on 1D, 2D, 3D, 1D-array and 2D-array textures (MIMG `dim` 0, 1, 2, 4, 5), with
-    /// the fixed sampler `smp0`. Comparison (`_c`) forms stay refused until a comparison sampler
+    /// a table sampler or the existing fallback for unmodelled descriptors. Comparison (`_c`) forms stay refused until a comparison sampler
     /// slot is added to the root-signature ABI and `d3d12_xs` `widen()`.
     fn image_sample(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         let (d, count) = inst.ops[0]
@@ -2463,11 +2482,12 @@ impl Translator {
             }
         };
 
+        let sampler = self.image_sampler(inst)?;
         let call = if has_lz {
             if has_b || has_l || has_d || has_cl {
                 return refuse(format!("'{inst}'"));
             }
-            let mut args = vec!["smp0".to_string(), coords, "0".to_string()];
+            let mut args = vec![sampler, coords, "0".to_string()];
             if let Some(ref o) = offset {
                 args.push(o.clone());
             }
@@ -2476,7 +2496,7 @@ impl Translator {
             if has_b || has_d || has_cl {
                 return refuse(format!("'{inst}'"));
             }
-            let mut args = vec!["smp0".to_string(), coords, lod_val];
+            let mut args = vec![sampler, coords, lod_val];
             if let Some(ref o) = offset {
                 args.push(o.clone());
             }
@@ -2485,15 +2505,15 @@ impl Translator {
             if has_d {
                 return refuse(format!("'{inst}'"));
             }
-            let mut args = vec!["smp0".to_string(), coords, bias_val];
+            let mut args = vec![sampler, coords, bias_val];
             tail(&mut args);
             format!("SampleBias({})", args.join(", "))
         } else if let Some((ddx, ddy)) = grads {
-            let mut args = vec!["smp0".to_string(), coords, ddx, ddy];
+            let mut args = vec![sampler, coords, ddx, ddy];
             tail(&mut args);
             format!("SampleGrad({})", args.join(", "))
         } else {
-            let mut args = vec!["smp0".to_string(), coords];
+            let mut args = vec![sampler, coords];
             tail(&mut args);
             format!("Sample({})", args.join(", "))
         };
@@ -2627,7 +2647,8 @@ impl Translator {
         let coord_regs = if inst.mods.dim == 5 { 3 } else { 2 };
         let coords = self.float_addr(inst, idx, coord_regs)?;
 
-        let mut args = vec!["smp0".to_string(), coords];
+        let sampler = self.image_sampler(inst)?;
+        let mut args = vec![sampler, coords];
         if let Some(o) = offset {
             args.push(o);
         }
@@ -2801,6 +2822,12 @@ uint f = u & 0x7fffffu; uint c = e == 0xffu ? (f != 0u ? ((f & 0x400000u) != 0u 
 : (e == 0u ? (f == 0u ? (n ? 5u : 6u) : (n ? 4u : 7u)) : (n ? 3u : 8u)); return ((m >> c) & 1u) != 0u; }"
                     .into(),
             );
+        }
+        for &(table, entry) in &self.samplers {
+            let space = 200 + table;
+            out.push(format!(
+                "SamplerState smp_table{table}_{entry} : register(s{entry}, space{space});"
+            ));
         }
         if !self.textures.is_empty() {
             // `d3d12_xs` widen() only binds one static sampler at s0, space100. Comparison
@@ -2986,6 +3013,9 @@ pub fn translate_pair_rooted(
     }
     for &tex in vt.textures.union(&pt.textures) {
         layout.push_str(&use_line("TEX", tex));
+    }
+    for &(table, entry) in vt.samplers.union(&pt.samplers) {
+        layout.push_str(&format!("USE SMP {table} {entry}\n"));
     }
     // Root descriptors and constants a stage reads, declared at the title's own registers.
     for param in vt.root_uses().union(&pt.root_uses()) {

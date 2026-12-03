@@ -50,6 +50,8 @@
 namespace {
 
 constexpr uint32_t kMarkerMagic = 0x31445842u;   // "BXD1"
+constexpr uint32_t kSamplerMagic = 0x31535842u;   // "BXS1"
+constexpr UINT kSamplerSize = 16;
 constexpr UINT kDescriptorSize = 32;             // console CBV/SRV/UAV descriptor
 constexpr UINT kTables = 8;                      // root parameters followed per list
 
@@ -80,6 +82,9 @@ std::mutex g_view_lock;
 std::vector<View> g_views(1);   // id 0 is never used
 std::vector<std::string> g_view_keys(1);
 std::unordered_map<std::string, uint32_t> g_view_ids;
+std::mutex g_sampler_lock;
+std::vector<D3D12_SAMPLER_DESC> g_samplers(1);
+std::unordered_map<std::string, uint32_t> g_sampler_ids;
 std::unordered_map<const ID3D12Resource*, std::vector<uint32_t>> g_views_of;   // resource -> ids of its views
 
 /* `owner`: the resource the view depends on, when the shim may release it early; an SRV's own
@@ -157,6 +162,29 @@ std::unordered_map<const void*, std::array<uint64_t, kTables>> g_tables;    // t
 std::atomic<uint64_t> g_resolved{0};
 std::atomic<uint64_t> g_unmarked{0};
 
+void resolve_sampler(ID3D12Device* device, const char* key, const BxConsoleUse& use, uint64_t entry) {
+    uint32_t words[4]{};
+    std::memcpy(words, reinterpret_cast<const void*>(entry), sizeof(words));
+    D3D12_SAMPLER_DESC desc{};
+    bool marked = false;
+    if (words[0] == kSamplerMagic && words[1] != 0 && words[2] == ~words[1]) {
+        std::lock_guard<std::mutex> guard(g_sampler_lock);
+        marked = words[1] < g_samplers.size();
+        if (marked) desc = g_samplers[words[1]];
+    }
+    if (marked) {
+        device->CreateSampler(&desc, bx_xbox_host_cpu_handle({static_cast<SIZE_T>(entry)}));
+        ++g_resolved;
+    } else {
+        uint64_t total = 0;
+        if (sampled(g_unmarked, &total)) {
+            log(BX_LOG_WARN, "console_descriptor",
+                "pipeline %s reads sampler entry %u of root parameter %u without a tracked sampler; left as the host heap has it; total=%llu",
+                key, use.entry, use.param, static_cast<unsigned long long>(total));
+        }
+    }
+}
+
 /* Writes the host view for one table entry a translated draw reads. */
 void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uint64_t entry, BxTextureUploads* uploads) {
     uint32_t words[8] = {};
@@ -174,8 +202,9 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
     uint64_t total = 0;
     // A view whose resource the shim has released (an implicit shadow the title replaced) resolves
     // to a null view: never to memory that is gone.
+    const bool texture = use.kind == BxConsoleUseKind::Texture;
     const bool released = ok && view.texture && !view.resource;
-    if (ok && !use.texture && !view.texture) {
+    if (ok && !texture && !view.texture) {
         D3D12_CONSTANT_BUFFER_VIEW_DESC copy{};
         // Fresh bytes from title memory when it can be read; otherwise the view as created, or a
         // null view when the buffer behind it has been released.
@@ -185,7 +214,7 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
             device->CreateConstantBufferView(view.cbv.BufferLocation ? &view.cbv : nullptr, host);
         }
         ++g_resolved;
-    } else if (ok && use.texture && view.texture && !(released && !view.has_srv_desc)) {
+    } else if (ok && texture && view.texture && !(released && !view.has_srv_desc)) {
         // A texture placed in title memory is read through a copy of its contents (#745).
         ID3D12Resource* contents = released ? nullptr : bx_xbox_texture_contents(view.resource, uploads);
         device->CreateShaderResourceView(contents, view.has_srv_desc ? &view.srv : nullptr, host);
@@ -194,7 +223,7 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
         log(BX_LOG_WARN, "console_descriptor",
             "pipeline %s reads %s entry %u of root parameter %u, which holds %s (%08x %08x %08x %08x); left as the host heap has it; "
             "total=%llu, resolved=%llu",
-            key, use.texture ? "texture" : "constant buffer", use.entry, use.param,
+            key, texture ? "texture" : "constant buffer", use.entry, use.param,
             ok ? "a view of the other kind" : "no view this layer created", words[0], words[1], words[2], words[3],
             static_cast<unsigned long long>(total), static_cast<unsigned long long>(g_resolved.load()));
     }
@@ -254,10 +283,24 @@ void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D1
     write_marker(title_handle, intern(key, view));
 }
 
-void bx_console_copy_title(uint64_t dest, uint64_t src, UINT count) {
+void bx_console_mark_sampler(uint64_t title_handle, const D3D12_SAMPLER_DESC& host_desc) {
+    if (!bx_console_shaders_enabled() || !bx_xbox_title_descriptors(title_handle, 1, kSamplerSize)) return;
+    uint32_t id;
+    {
+        const std::string key(reinterpret_cast<const char*>(&host_desc), sizeof(host_desc));
+        std::lock_guard<std::mutex> guard(g_sampler_lock);
+        auto [i, inserted] = g_sampler_ids.try_emplace(key, static_cast<uint32_t>(g_samplers.size()));
+        if (inserted) g_samplers.push_back(host_desc);
+        id = i->second;
+    }
+    const uint32_t words[4] = {kSamplerMagic, id, ~id, 0};
+    std::memcpy(reinterpret_cast<void*>(title_handle), words, sizeof(words));
+}
+
+void bx_console_copy_title(uint64_t dest, uint64_t src, UINT count, UINT stride) {
     if (!bx_console_shaders_enabled() || !count || dest == src) return;
-    if (!bx_xbox_title_descriptors(dest, count) || !bx_xbox_title_descriptors(src, count)) return;
-    std::memmove(reinterpret_cast<void*>(dest), reinterpret_cast<const void*>(src), static_cast<size_t>(kDescriptorSize) * count);
+    if (!bx_xbox_title_descriptors(dest, count, stride) || !bx_xbox_title_descriptors(src, count, stride)) return;
+    std::memmove(reinterpret_cast<void*>(dest), reinterpret_cast<const void*>(src), static_cast<size_t>(stride) * count);
 }
 
 void bx_console_note_table(ID3D12GraphicsCommandList* list, UINT param, uint64_t title_handle) {
@@ -374,10 +417,14 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
         if (!bx_console_pipeline_info(draw.pipeline.get(), &device, &uses, &use_count, &key)) continue;
         for (size_t u = 0; u < use_count; ++u) {
             if (uses[u].param >= kTables || !draw.tables[uses[u].param]) continue;
-            const uint64_t entry = draw.tables[uses[u].param] + static_cast<uint64_t>(kDescriptorSize) * uses[u].entry;
-            if (!bx_xbox_title_descriptors(entry, 1)) continue;
-            if (!done.insert(entry * 2 + (uses[u].texture ? 1 : 0)).second) continue;
-            resolve(device, key, uses[u], entry, uploads.list ? &uploads : nullptr);
+            const bool sampler = uses[u].kind == BxConsoleUseKind::Sampler;
+            const UINT stride = sampler ? kSamplerSize : kDescriptorSize;
+            const uint64_t entry = draw.tables[uses[u].param] + static_cast<uint64_t>(stride) * uses[u].entry;
+            if (!bx_xbox_title_descriptors(entry, 1, stride)) continue;
+            // All real entries are aligned; the low two bits can distinguish use kinds.
+            if (!done.insert(entry | static_cast<unsigned>(uses[u].kind)).second) continue;
+            if (sampler) resolve_sampler(device, key, uses[u], entry);
+            else resolve(device, key, uses[u], entry, uploads.list ? &uploads : nullptr);
         }
     }
     if (uploads.list) {

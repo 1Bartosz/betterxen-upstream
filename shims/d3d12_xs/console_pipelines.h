@@ -48,8 +48,9 @@ void bx_console_list_targets(ID3D12GraphicsCommandList* list, UINT count, const 
 void bx_console_list_forget(ID3D12GraphicsCommandList* list);
 
 /* A descriptor-table entry a translated pipeline's shaders read (a `USE` line of its layout). */
+enum class BxConsoleUseKind { Cbv, Texture, Sampler };
 struct BxConsoleUse {
-    bool texture;   // false: constant buffer
+    BxConsoleUseKind kind;
     UINT param;     // root parameter of the table
     UINT entry;     // index in the table
 };
@@ -69,7 +70,8 @@ void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D1
    referencing it. A marker of such a view resolves to a null view from then on. */
 void bx_console_forget_resource(ID3D12Resource* resource);
 /* Direct3D copied `count` descriptors between title handles: the title-side bytes follow. */
-void bx_console_copy_title(uint64_t dest, uint64_t src, UINT count);
+void bx_console_mark_sampler(uint64_t title_handle, const D3D12_SAMPLER_DESC& host_desc);
+void bx_console_copy_title(uint64_t dest, uint64_t src, UINT count, UINT stride);
 void bx_console_note_table(ID3D12GraphicsCommandList* list, UINT param, uint64_t title_handle);
 void bx_console_record_draw(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline);
 void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list);

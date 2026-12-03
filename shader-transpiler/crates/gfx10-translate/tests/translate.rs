@@ -1052,3 +1052,41 @@ fn f16_interpolation_refused() {
         "expected the 16-bit interpolation refusal, got: {err}"
     );
 }
+
+#[test]
+fn sampler_table_offsets_use_sixteen_byte_descriptors() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let root = RootLayout {
+        parameters: vec![
+            RootParameter {
+                kind: RootKind::Table,
+                values: 0,
+                register: 0,
+                space: 0,
+            };
+            2
+        ],
+        memory_based: false,
+    };
+    for (entry, byte_offset) in [(0, 0xfa00_0000u32), (1, 0xfa00_0010)] {
+        // GFX10.3: copy the sampler table pointer, load the texture and then the sampler.
+        let ps = decode(&words(&format!(
+            "be8c0309 be890380 be8d0380 f40c0004 fa000000 f4080606 {byte_offset:08x} \
+             7e0802ff 3fa00000 7e0a02f0 f09c0f08 00c00004 f800080f 03020100 bf810000"
+        )))
+        .unwrap();
+        let translated = translate_pair_rooted(&vs, &ps, Some(&root)).unwrap();
+        assert!(translated.ps_hlsl.contains(&format!(
+            "SamplerState smp_table1_{entry} : register(s{entry}, space201);"
+        )));
+        assert!(
+            translated
+                .ps_hlsl
+                .contains(&format!("tex0.SampleLevel(smp_table1_{entry},"))
+        );
+        assert_eq!(
+            translated.layout,
+            format!("FETCH 1\nUSE TEX 0\nUSE SMP 1 {entry}\n")
+        );
+    }
+}

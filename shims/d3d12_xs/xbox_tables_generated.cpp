@@ -56,10 +56,6 @@ static HRESULT STDMETHODCALLTYPE x_Device_13(void* self, D3D12_FEATURE a0, void 
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CheckFeatureSupport", hr);
     return hr;
 }
-static void STDMETHODCALLTYPE x_Device_22(void* self, const D3D12_SAMPLER_DESC * a0, D3D12_CPU_DESCRIPTOR_HANDLE a1) {
-    BX_D3D_TRACE("XboxDevice", "CreateSampler");
-    bx_xbox_host<ID3D12Device>(self)->CreateSampler(a0, bx_xbox_host_cpu_handle(a1));
-}
 static D3D12_HEAP_PROPERTIES STDMETHODCALLTYPE x_Device_26(void* self, UINT a0, D3D12_HEAP_TYPE a1) {
     BX_D3D_TRACE("XboxDevice", "GetCustomHeapProperties");
     D3D12_HEAP_PROPERTIES result{};
@@ -404,7 +400,7 @@ const void* const kDeviceTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_device_create_unordered_access_view),
     reinterpret_cast<const void*>(&bx_xbox_device_create_render_target_view),
     reinterpret_cast<const void*>(&bx_xbox_device_create_depth_stencil_view),
-    reinterpret_cast<const void*>(&x_Device_22),
+    reinterpret_cast<const void*>(&bx_xbox_device_create_sampler),
     reinterpret_cast<const void*>(&bx_xbox_device_copy_descriptors),
     reinterpret_cast<const void*>(&bx_xbox_device_copy_descriptors_simple),
     reinterpret_cast<const void*>(&bx_xbox_device_get_resource_allocation_info),
@@ -539,7 +535,7 @@ const IID kDeviceIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12Device11: 139 slots (50 forwarded, 48 shared, 41 stubs); hosted on ID3D12Device10. */
+/* ID3D12Device11: 139 slots (49 forwarded, 49 shared, 41 stubs); hosted on ID3D12Device10. */
 const IID kHostDevice = __uuidof(ID3D12Device10);
 
 static HRESULT STDMETHODCALLTYPE x_Resource_3(void* self, REFGUID a0, UINT * a1, void * a2) {
